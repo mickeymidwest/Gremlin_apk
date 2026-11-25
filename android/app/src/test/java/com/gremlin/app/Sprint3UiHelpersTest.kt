@@ -100,4 +100,20 @@ class Sprint3UiHelpersTest {
         assertTrue(expanded.startsWith("▾ "))
         assertNotNull(SseParser.parseLine("data: {\"type\":\"delta\",\"text\":\"hello\\n\"}"))
     }
+
+    @Test
+    fun overrideEndJsonParserHandlesKilledProcessesAndApprovals() {
+        val body = """{"ok":true,"action":"override_end","killed_processes":["pytest (pid 1234)","gradle (pid 5678)"],"cancelled_tasks":2,"cleared_approvals":1,"answer":"Override End: Killed 2 process group(s)."}"""
+        val summary = SseParser.parseOverrideEndSummary(body)
+        assertTrue(summary.ok)
+        assertEquals(2, summary.killedProcesses.size)
+        assertEquals("pytest (pid 1234)", summary.killedProcesses[0])
+        assertEquals(2, summary.cancelledTasks)
+        assertEquals(1, summary.clearedApprovals)
+        assertEquals("Stopped (killed 2 processes)", SseParser.formatOverrideEndToast(summary))
+
+        val idleBody = """{"ok":true,"killed_processes":[],"cancelled_tasks":0,"cleared_approvals":0,"answer":"No hung subprocesses active."}"""
+        val idleSummary = SseParser.parseOverrideEndSummary(idleBody)
+        assertEquals("Stopped active turn", SseParser.formatOverrideEndToast(idleSummary))
+    }
 }

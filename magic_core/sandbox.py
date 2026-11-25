@@ -65,6 +65,11 @@ class SecureExecutionSandbox:
         if not parsed_cmd:
             return SandboxResult(stdout="", stderr="empty command", exit_code=-1, timed_out=False)
 
+        from . import runtime_control as _rt
+        epoch = _rt.current_epoch()
+        if _rt.is_cancelled(epoch):
+            return SandboxResult(stdout="", stderr="Aborted by /override end.", exit_code=-1, timed_out=False)
+
         try:
             proc = await asyncio.create_subprocess_exec(
                 *parsed_cmd,
@@ -73,13 +78,17 @@ class SecureExecutionSandbox:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env={**os.environ, "PATH": "/usr/bin:/bin"},
+                start_new_session=True,
             )
         except Exception as e:
             # e.g. FileNotFoundError if the binary doesn't exist
             return SandboxResult(stdout="", stderr=str(e), exit_code=-1, timed_out=False)
 
+        _rt.register_process(proc, label=parsed_cmd[0])
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(input=stdin_data), timeout=self.timeout)
+            if _rt.is_cancelled(epoch):
+                return SandboxResult(stdout="", stderr="Aborted by /override end.", exit_code=-1, timed_out=False)
             return SandboxResult(
                 stdout=stdout.decode(errors="replace").strip(),
                 stderr=stderr.decode(errors="replace").strip(),
@@ -104,3 +113,5 @@ class SecureExecutionSandbox:
             except (ProcessLookupError, PermissionError, asyncio.TimeoutError):
                 pass
             raise
+        finally:
+            _rt.unregister_process(proc)
