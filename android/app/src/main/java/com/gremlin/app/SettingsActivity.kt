@@ -832,7 +832,7 @@ class SettingsActivity : AppCompatActivity() {
             - /do <task>     Live read-only system probe (/do learn distills skill)
             - /inspect <t>   Reverse-engineer binary, APK, JS/WASM, or URL
             - /defense <k>   Security audit: surface | updates | ssh | secrets | report
-            - /override <m>  Unfiltered local reply for one message
+            - /override <p> <ch> | end  Direct surgical edit to a Magic file, or kill hung task
 
             Build & Repair:
             - /build <spec>  Build a script, project, or Android APK on desktop

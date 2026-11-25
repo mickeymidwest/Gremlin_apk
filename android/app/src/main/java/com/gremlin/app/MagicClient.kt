@@ -170,6 +170,15 @@ data class ThreadSearchHit(
     val rank: Double,
 )
 
+data class OverrideEndResult(
+    val ok: Boolean,
+    val killedProcesses: List<String> = emptyList(),
+    val cancelledTasks: Int = 0,
+    val clearedApprovals: Int = 0,
+    val answer: String = "",
+    val error: String? = null,
+)
+
 class MagicClient(private val prefs: SharedPreferences, private val appContext: Context) {
 
     // Short connect timeout for the desktop attempt -- on the home LAN
@@ -292,6 +301,46 @@ class MagicClient(private val prefs: SharedPreferences, private val appContext: 
     ) {
         if (streamCancelled) onDone(ChatResult("", "stopped"))
         else onDone(chat(message, threadId = threadId, attachmentIds = attachmentIds))
+    }
+
+    /** Out-of-band emergency kill switch (`POST /override/end`) with short 5s timeout so
+     *  it never blocks behind an active SSE stream. */
+    fun postOverrideEnd(reason: String = "android stop"): OverrideEndResult {
+        val host = prefs.getString("host", null) ?: return OverrideEndResult(false, error = "Not paired with a desktop")
+        val port = prefs.getInt("port", 0)
+        val token = prefs.getString("token", null) ?: return OverrideEndResult(false, error = "Missing pairing token")
+        if (port == 0) return OverrideEndResult(false, error = "Invalid desktop port")
+        return try {
+            val c = (URL("http://$host:$port/override/end").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Content-Type", "application/json")
+                connectTimeout = 4_000
+                readTimeout = 5_000
+            }
+            OutputStreamWriter(c.outputStream).use {
+                it.write(JSONObject().put("reason", reason).toString())
+            }
+            val code = c.responseCode
+            val stream = if (code in 200..299) c.inputStream else c.errorStream
+            val text = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+            val parsed = SseParser.parseOverrideEndSummary(text)
+            if (code in 200..299 && parsed.ok) {
+                OverrideEndResult(
+                    ok = true,
+                    killedProcesses = parsed.killedProcesses,
+                    cancelledTasks = parsed.cancelledTasks,
+                    clearedApprovals = parsed.clearedApprovals,
+                    answer = parsed.answer,
+                )
+            } else {
+                val json = try { JSONObject(text) } catch (_: Exception) { JSONObject() }
+                OverrideEndResult(false, error = json.optString("error", "HTTP $code"))
+            }
+        } catch (e: Exception) {
+            OverrideEndResult(false, error = e.message ?: e.javaClass.simpleName)
+        }
     }
 
     /** Ends the reply in progress. Closing the connection stops the

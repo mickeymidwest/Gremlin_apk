@@ -219,18 +219,18 @@ class MainActivity : AppCompatActivity() {
         hologramView.loadUrl("file:///android_asset/hologram.html")
 
         messageInput.setOnFocusChangeListener { _, focused -> setHologramSmall(focused) }
-        findViewById<View>(R.id.drawer_button).setOnClickListener { openThreadDrawer() }
-        findViewById<View>(R.id.search_threads_button).setOnClickListener { openThreadDrawer(focusSearch = true) }
-        findViewById<View>(R.id.more_button).setOnClickListener { showMoreMenu(it) }
         findViewById<View>(R.id.builds_button).setOnClickListener {
             startActivity(Intent(this, BuildsActivity::class.java))
         }
-        findViewById<View>(R.id.chats_button).setOnClickListener { openThreadDrawer() }
+        findViewById<View>(R.id.chats_button).setOnClickListener {
+            if (drawerLayout.isDrawerOpen(GravityCompat.START)) {
+                drawerLayout.closeDrawer(GravityCompat.START)
+            } else {
+                openThreadDrawer()
+            }
+        }
         sendButton.setOnClickListener { if (busy) stopWork() else sendMessage() }
         findViewById<View>(R.id.settings_button).setOnClickListener { openSettings() }
-        findViewById<View>(R.id.input_attach_button).setOnClickListener {
-            attachLauncher.launch(arrayOf("*/*"))
-        }
         findViewById<View>(R.id.attach_button).setOnClickListener {
             attachLauncher.launch(arrayOf("*/*"))
         }
@@ -508,9 +508,10 @@ class MainActivity : AppCompatActivity() {
         setHologramState("idle")
     }
 
-    /** The send button doubles as Stop while Magic is working. */
+    /** The send button doubles as a high-contrast red Stop button while Magic is working. */
     private fun setBusy(value: Boolean) {
         busy = value
+        sendButton.setBackgroundResource(if (value) R.drawable.bg_send_stop else R.drawable.bg_send)
         sendButton.setImageResource(if (value) R.drawable.ic_stop else R.drawable.ic_send)
         sendButton.contentDescription = if (value) "Stop" else "Send"
     }
@@ -518,9 +519,49 @@ class MainActivity : AppCompatActivity() {
     private fun stopWork() {
         ThinkingKeepAliveService.stop(applicationContext)
         setHologramState("idle")
+        thinkingStatus.text = "Stopping…"
         Thread {
             magicClient.cancelStream()
-            if (!prefs.getString("admin_token", null).isNullOrBlank()) magicClient.abortJobs()
+            val ov = magicClient.postOverrideEnd("user stop button")
+            runOnUiThread {
+                setBusy(false)
+                thinkingStatus.visibility = View.GONE
+                val msg = if (ov.ok) {
+                    SseParser.formatOverrideEndToast(
+                        SseParser.OverrideEndSummary(
+                            ov.ok, ov.killedProcesses, ov.cancelledTasks, ov.clearedApprovals, ov.answer
+                        )
+                    )
+                } else {
+                    "Stopped active turn"
+                }
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+            }
+        }.start()
+    }
+
+    private fun triggerEmergencyKill() {
+        drawerLayout.closeDrawer(GravityCompat.START)
+        ThinkingKeepAliveService.stop(applicationContext)
+        setHologramState("idle")
+        Thread {
+            magicClient.cancelStream()
+            val ov = magicClient.postOverrideEnd("drawer kill button")
+            runOnUiThread {
+                setBusy(false)
+                thinkingStatus.visibility = View.GONE
+                if (ov.ok) {
+                    val toast = SseParser.formatOverrideEndToast(
+                        SseParser.OverrideEndSummary(
+                            ov.ok, ov.killedProcesses, ov.cancelledTasks, ov.clearedApprovals, ov.answer
+                        )
+                    )
+                    Toast.makeText(this@MainActivity, toast, Toast.LENGTH_SHORT).show()
+                    if (ov.answer.isNotBlank()) appendSystemTurn(ov.answer, false)
+                } else {
+                    Toast.makeText(this@MainActivity, ov.error ?: "Kill failed", Toast.LENGTH_SHORT).show()
+                }
+            }
         }.start()
     }
 
@@ -575,6 +616,9 @@ class MainActivity : AppCompatActivity() {
         menu.menu.add("Pair with QR code")
         menu.menu.add("Export chat")
         menu.setOnMenuItemClickListener { item ->
+            if (drawerLayout.isDrawerOpen(GravityCompat.START)) {
+                drawerLayout.closeDrawer(GravityCompat.START)
+            }
             val handledLocal = try {
                 Class.forName("com.gremlin.app.local.LocalExtras")
                     .getMethod("handleMoreMenuItem", android.app.Activity::class.java, String::class.java)
@@ -1537,6 +1581,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupThreadDrawer() {
         findViewById<Button>(R.id.drawer_new_chat_btn).setOnClickListener { createNewDrawerChat() }
+        findViewById<View>(R.id.drawer_clear_chat_btn).setOnClickListener {
+            drawerLayout.closeDrawer(GravityCompat.START)
+            clearChatScreenAndServer()
+        }
+        findViewById<View>(R.id.drawer_more_btn).setOnClickListener { showMoreMenu(it) }
+        findViewById<Button>(R.id.drawer_kill_task_btn).setOnClickListener { triggerEmergencyKill() }
         drawerNetsecPill.setOnClickListener {
             drawerLayout.closeDrawer(GravityCompat.START)
             val msg = "/defense alerts"

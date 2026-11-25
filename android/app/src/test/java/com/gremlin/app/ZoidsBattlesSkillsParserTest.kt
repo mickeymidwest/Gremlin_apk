@@ -91,4 +91,32 @@ class ZoidsBattlesSkillsParserTest {
         assertTrue(res.items[0].content.contains("status: active"))
         assertFalse(res.items[0].content.isEmpty())
     }
+
+    @Test
+    fun activityMainXmlHasSingleBottomBarAndNoDuplicateTopOrInputButtons() {
+        val candidates = listOf(
+            java.io.File("src/main/res/layout/activity_main.xml"),
+            java.io.File("app/src/main/res/layout/activity_main.xml"),
+            java.io.File("android/app/src/main/res/layout/activity_main.xml"),
+        )
+        val layoutFile = candidates.firstOrNull { it.isFile }
+        org.junit.Assert.assertNotNull("activity_main.xml must be readable from test working dir", layoutFile)
+        val xml = layoutFile!!.readText()
+
+        // Bottom bar must contain all 4 tabs
+        assertTrue(xml.contains("@+id/chats_button"))
+        assertTrue(xml.contains("android:text=\"Chats\""))
+        assertTrue(xml.contains("@+id/attach_button"))
+        assertTrue(xml.contains("android:text=\"Attach\""))
+        assertTrue(xml.contains("@+id/builds_button"))
+        assertTrue(xml.contains("android:text=\"Builds\""))
+        assertTrue(xml.contains("@+id/settings_button"))
+        assertTrue(xml.contains("android:text=\"Settings\""))
+
+        // None of the removed duplicate top-bar or inline input-bar buttons may exist
+        assertFalse("Top-left hamburger drawer_button must be removed", xml.contains("@+id/drawer_button"))
+        assertFalse("Top-right search_threads_button must be removed", xml.contains("@+id/search_threads_button"))
+        assertFalse("Top-right more_button overflow must be removed", xml.contains("@+id/more_button"))
+        assertFalse("Inline input_attach_button paperclip must be removed", xml.contains("@+id/input_attach_button"))
+    }
 }
