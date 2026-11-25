@@ -1875,4 +1875,23 @@ class MagicClient(private val prefs: SharedPreferences, private val appContext: 
         val counts = ZoidsJsonParser.parseMutationCounts(raw)
         return (count to counts) to null
     }
+
+    fun createSkill(
+        title: String,
+        purpose: String,
+        triggerWhen: String,
+        stepsText: String,
+        status: String = "active",
+    ): Pair<Pair<SkillCardItem, SkillsCounts>?, String?> {
+        val body = JSONObject().apply {
+            put("title", title.trim())
+            put("purpose", purpose.trim())
+            put("trigger_when", triggerWhen.trim())
+            put("steps", stepsText.trim())
+            put("status", status.trim())
+        }
+        val (raw, err) = requestDesktopRaw("POST", "/skills", body)
+        if (raw == null) return null to err
+        return ZoidsJsonParser.parseCreatedSkill(raw) to null
+    }
 }

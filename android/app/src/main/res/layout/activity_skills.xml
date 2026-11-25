@@ -37,6 +37,18 @@
             android:textColor="@color/magic_text_primary" />
 
         <Button
+            android:id="@+id/skills_new_btn"
+            style="@style/Widget.Magic.Button.Primary"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:minHeight="38dp"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:textSize="12sp"
+            android:layout_marginEnd="6dp"
+            android:text="+ New" />
+
+        <Button
             android:id="@+id/skills_scrap_failed_btn"
             android:layout_width="wrap_content"
             android:layout_height="38dp"

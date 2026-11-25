@@ -119,4 +119,35 @@ class ZoidsBattlesSkillsParserTest {
         assertFalse("Top-right more_button overflow must be removed", xml.contains("@+id/more_button"))
         assertFalse("Inline input_attach_button paperclip must be removed", xml.contains("@+id/input_attach_button"))
     }
+
+    @Test
+    fun parseCreatedSkillExtractsCreatedCardAndUpdatedCounts() {
+        val raw = """
+            {
+              "ok": true,
+              "counts": {"all": 10, "passed": 6, "failed": 1, "draft": 3, "trashed": 0},
+              "skill": {
+                "id": "verify-gradle.yaml",
+                "filename": "verify-gradle.yaml",
+                "title": "verify-gradle",
+                "status": "passed",
+                "raw_status": "active",
+                "category": "android",
+                "pass_count": 0,
+                "fail_count": 0,
+                "score": null,
+                "chars": 280,
+                "updated_at": 1795590000.0,
+                "preview": "Run compileDebugKotlin first",
+                "content": "name: verify-gradle"
+              }
+            }
+        """.trimIndent()
+        val (skill, counts) = ZoidsJsonParser.parseCreatedSkill(raw)
+        assertEquals("verify-gradle", skill.title)
+        assertEquals("passed", skill.status)
+        assertEquals("android", skill.category)
+        assertEquals(10, counts.all)
+        assertEquals(6, counts.passed)
+    }
 }

@@ -132,4 +132,26 @@ object ZoidsJsonParser {
         val f = SseParser.parseFlatObject(rawJson)
         return f["scrapped_count"]?.toIntOrNull() ?: 0
     }
+
+    fun parseCreatedSkill(rawJson: String): Pair<SkillCardItem, SkillsCounts> {
+        val counts = parseMutationCounts(rawJson)
+        val skillRaw = extractNestedBlock(rawJson, "skill", '{', '}')
+        val f = if (skillRaw.isNotEmpty()) SseParser.parseFlatObject(skillRaw) else emptyMap()
+        val item = SkillCardItem(
+            id = f["id"] ?: "",
+            filename = f["filename"] ?: "",
+            title = f["title"] ?: "",
+            status = f["status"] ?: "passed",
+            rawStatus = f["raw_status"] ?: "active",
+            category = f["category"] ?: "general",
+            passCount = f["pass_count"]?.toIntOrNull() ?: 0,
+            failCount = f["fail_count"]?.toIntOrNull() ?: 0,
+            score = optNullableDouble(f, "score"),
+            chars = f["chars"]?.toIntOrNull() ?: 0,
+            updatedAt = f["updated_at"]?.toDoubleOrNull() ?: 0.0,
+            preview = f["preview"] ?: "",
+            content = f["content"] ?: "",
+        )
+        return item to counts
+    }
 }

@@ -10,12 +10,15 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import time
 from typing import Any, Iterable, Optional
+import uuid
 
 import yaml
 
-from .store import invalidate_skills_cache
+from .store import invalidate_skills_cache, slug as _slug
 
 TRASH_DIR_NAME = ".trash"
 DEPRECATED_DIR_NAME = "_deprecated"
@@ -386,4 +389,104 @@ def scrap_failed_skills(project_root: str | Path) -> dict[str, Any]:
         "scrapped_count": len(scrapped_ids),
         "scrapped_ids": scrapped_ids,
         "counts": compute_counts(remaining, skills_dir),
+    }
+
+
+def _parse_procedure_steps(raw_proc: Any, fallback_text: str = "") -> list[str]:
+    lines: list[str] = []
+    if isinstance(raw_proc, list):
+        for item in raw_proc:
+            s = str(item or "").strip()
+            if s:
+                lines.append(s)
+    elif isinstance(raw_proc, str) and raw_proc.strip():
+        for ln in raw_proc.splitlines():
+            cleaned = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", ln).strip()
+            if cleaned:
+                lines.append(cleaned)
+    if not lines and fallback_text.strip():
+        for ln in fallback_text.splitlines():
+            cleaned = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", ln).strip()
+            if cleaned:
+                lines.append(cleaned)
+    return lines[:12]
+
+
+def create_skill(project_root: str | Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Create a new YAML skill card in `data/skills/` from in-app authoring."""
+    if not isinstance(payload, dict):
+        raise ValueError("JSON object required")
+
+    raw_title = str(payload.get("title") or payload.get("name") or "").strip()
+    raw_purpose = str(payload.get("purpose") or "").strip()
+    raw_trigger = str(payload.get("trigger_when") or payload.get("trigger") or "").strip()
+    raw_matcher = str(payload.get("trigger_matcher") or "").strip() or None
+    raw_proc = payload.get("procedure") if "procedure" in payload else payload.get("steps")
+    raw_status = str(payload.get("status") or "active").strip().lower()
+
+    steps = _parse_procedure_steps(raw_proc, fallback_text=raw_purpose)
+    purpose = raw_purpose or (steps[0] if steps else "")
+    if not purpose and not steps:
+        raise ValueError("Skill purpose or steps are required")
+    if not steps:
+        steps = [purpose]
+
+    base_name = _slug(raw_title or purpose[:48])
+    if not base_name or base_name == "unnamed-skill":
+        if not raw_title and not purpose:
+            raise ValueError("Skill title or purpose is required")
+        base_name = _slug(purpose[:40])
+
+    trigger_when = raw_trigger or f"When working on {base_name.replace('-', ' ')}"
+    yaml_status = "candidate" if raw_status in ("draft", "candidate", "pending") else "active"
+
+    skills_dir = _skills_root(project_root)
+    skills_dir.mkdir(parents=True, exist_ok=True)
+
+    card_name = base_name
+    target_path = _ensure_within(skills_dir, skills_dir / f"{card_name}.yaml")
+    suffix = 2
+    while target_path.exists():
+        card_name = f"{base_name}-{suffix}"
+        target_path = _ensure_within(skills_dir, skills_dir / f"{card_name}.yaml")
+        suffix += 1
+
+    card_id = "skill_" + uuid.uuid4().hex[:8]
+    now_ts = time.time()
+    ordered = {
+        "id": card_id,
+        "name": card_name,
+        "status": yaml_status,
+        "destination": "card",
+        "council_reviewed": True,
+        "purpose": purpose,
+        "trigger_when": trigger_when,
+        "trigger_matcher": raw_matcher,
+        "procedure": steps,
+        "supersedes": None,
+        "provenance": ["app"],
+        "created": now_ts,
+        "record": {
+            "uses": 0,
+            "wins": 0,
+            "losses": 0,
+            "score_deltas": [],
+            "last_used_battle": None,
+            "battles_available": 0,
+        },
+    }
+    tmp_path = target_path.with_suffix(f".{os.getpid()}.yaml.tmp")
+    try:
+        tmp_path.write_text(yaml.safe_dump(ordered, sort_keys=False, width=88), encoding="utf-8")
+        tmp_path.replace(target_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    invalidate_skills_cache(skills_dir)
+    all_cards = _scan_all_cards(skills_dir)
+    created_card = _parse_card(target_path, skills_dir, in_deprecated_dir=False)
+    return {
+        "ok": True,
+        "skill": _strip_internal(created_card) if created_card else {"id": f"{card_name}.yaml", "title": card_name, "status": normalize_skill_status(yaml_status)},
+        "counts": compute_counts(all_cards, skills_dir),
     }

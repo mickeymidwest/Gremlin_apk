@@ -219,3 +219,58 @@ def test_skill_admin_status_variants():
     assert skill_admin.normalize_skill_status("rejected") == "failed"
     assert skill_admin.normalize_skill_status("candidate", in_deprecated_dir=True) == "failed"
     assert skill_admin.normalize_skill_status("candidate") == "draft"
+
+
+def test_create_skill_endpoint_writes_valid_card_and_updates_counts(tmp_path):
+    root, app, loop, tok = _make_app_ctx(tmp_path)
+    hdr = {"Authorization": f"Bearer {tok}"}
+    try:
+        with app.test_client() as client:
+            # Missing purpose/steps -> HTTP 400
+            r_bad = client.post("/skills", headers=hdr, json={"title": "Empty"})
+            assert r_bad.status_code == 400
+
+            # Create active ("passed") skill with multi-line steps
+            r_ok = client.post(
+                "/skills",
+                headers=hdr,
+                json={
+                    "title": "Verify Gradle Incremental",
+                    "purpose": "Always run compileDebugKotlin before full assembleDebug",
+                    "trigger_when": "When editing Android Kotlin files",
+                    "steps": "1. Run compileDebugKotlin first\n2. Fix any type errors\n3. Run build_apk.sh",
+                    "status": "active",
+                },
+            )
+            assert r_ok.status_code == 200
+            data = r_ok.get_json()
+            assert data["ok"] is True
+            assert data["skill"]["title"] == "verify-gradle-incremental"
+            assert data["skill"]["status"] == "passed"
+            assert data["counts"]["passed"] == 1
+            assert data["counts"]["all"] == 1
+
+            # Create draft ("candidate") skill with same title -> auto-deduped slug (-2)
+            r_draft = client.post(
+                "/skills",
+                headers=hdr,
+                json={
+                    "title": "Verify Gradle Incremental",
+                    "purpose": "Draft variant",
+                    "steps": "- Step A\n- Step B",
+                    "status": "draft",
+                },
+            )
+            assert r_draft.status_code == 200
+            d2 = r_draft.get_json()
+            assert d2["skill"]["title"] == "verify-gradle-incremental-2"
+            assert d2["skill"]["status"] == "draft"
+            assert d2["counts"]["all"] == 2
+            assert d2["counts"]["passed"] == 1
+            assert d2["counts"]["draft"] == 1
+
+            # Store.read_skills() loads both newly created cards cleanly
+            loaded = Store(root).read_skills()
+            assert len(loaded) == 2
+    finally:
+        loop.close()

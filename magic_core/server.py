@@ -697,6 +697,18 @@ def create_app(
         q_arg = request.args.get("q", "")
         return jsonify(skill_admin.list_skills(project_root, status=status_arg, q=q_arg))
 
+    @app.route("/skills", methods=["POST"])
+    def skills_create():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        from .magic import skill_admin
+        body = request.get_json(silent=True) or {}
+        try:
+            return jsonify(skill_admin.create_skill(project_root, body))
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+
     @app.route("/skills/scrap-failed", methods=["POST"])
     def skills_scrap_failed():
         auth_error = _check_auth()

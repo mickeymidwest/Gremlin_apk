@@ -8,7 +8,10 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -58,6 +61,7 @@ class SkillsActivity : AppCompatActivity() {
         recycler = findViewById(R.id.skills_recycler)
 
         findViewById<Button>(R.id.skills_back_btn).setOnClickListener { finish() }
+        findViewById<Button>(R.id.skills_new_btn).setOnClickListener { showCreateSkillDialog() }
 
         adapter = SkillAdapter()
         recycler.layoutManager = LinearLayoutManager(this)
@@ -93,6 +97,93 @@ class SkillsActivity : AppCompatActivity() {
 
         styleChips()
         loadSkills()
+    }
+
+    private fun showCreateSkillDialog() {
+        val pad = (16 * resources.displayMetrics.density).toInt()
+        val gap = (10 * resources.displayMetrics.density).toInt()
+
+        val titleInput = EditText(this).apply {
+            hint = "Title (e.g. verify-gradle-build)"
+            setSingleLine(true)
+        }
+        val purposeInput = EditText(this).apply {
+            hint = "Purpose (one-line summary)"
+            setSingleLine(true)
+        }
+        val triggerInput = EditText(this).apply {
+            hint = "When to use (optional trigger)"
+            setSingleLine(true)
+        }
+        val stepsInput = EditText(this).apply {
+            hint = "Steps / procedure (one per line)"
+            minLines = 3
+            maxLines = 7
+        }
+        val activeCheck = CheckBox(this).apply {
+            text = "Activate immediately (Passed)"
+            isChecked = true
+        }
+
+        fun lp(): LinearLayout.LayoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = gap }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad / 2)
+            addView(titleInput, lp())
+            addView(purposeInput, lp())
+            addView(triggerInput, lp())
+            addView(stepsInput, lp())
+            addView(activeCheck)
+        }
+        val scroll = ScrollView(this).apply { addView(box) }
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("New Skill Card")
+            .setView(scroll)
+            .setPositiveButton("Create", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val title = titleInput.text?.toString()?.trim().orEmpty()
+                val purpose = purposeInput.text?.toString()?.trim().orEmpty()
+                val trigger = triggerInput.text?.toString()?.trim().orEmpty()
+                val steps = stepsInput.text?.toString()?.trim().orEmpty()
+                if (purpose.isEmpty() && steps.isEmpty()) {
+                    Toast.makeText(this, "Enter a purpose or steps for the skill", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val statusVal = if (activeCheck.isChecked) "active" else "draft"
+                dlg.dismiss()
+                statusLabel.text = "Creating skill card..."
+                Thread {
+                    val (created, err) = client.createSkill(
+                        title = title,
+                        purpose = purpose,
+                        triggerWhen = trigger,
+                        stepsText = steps,
+                        status = statusVal,
+                    )
+                    runOnUiThread {
+                        if (created == null) {
+                            Toast.makeText(this, err ?: "Failed to create skill", Toast.LENGTH_SHORT).show()
+                            loadSkills()
+                            return@runOnUiThread
+                        }
+                        val (skill, counts) = created
+                        updateCountLabels(counts)
+                        Toast.makeText(this, "Created '${skill.title}' (${skill.status.uppercase()})", Toast.LENGTH_SHORT).show()
+                        loadSkills()
+                    }
+                }.start()
+            }
+        }
+        dlg.show()
     }
 
     private fun styleChips() {
