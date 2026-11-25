@@ -37,6 +37,12 @@ class SettingsActivity : AppCompatActivity() {
     // back the "Test voice" button here, scoped to this activity's own
     // lifecycle rather than reaching into MainActivity's instance.
     private var testTts: TextToSpeech? = null
+    private var refreshBattlesUiFn: (() -> Unit)? = null
+
+    override fun onResume() {
+        super.onResume()
+        refreshBattlesUiFn?.invoke()
+    }
 
     override fun onDestroy() {
         super.onDestroy()
@@ -108,6 +114,7 @@ class SettingsActivity : AppCompatActivity() {
 
         setUpVoiceSection(prefs)
         setUpTuningControls(prefs)
+        setUpBattlesAndSkillsCard(prefs)
 
         if (host.isNotEmpty()) {
             loadStatus(host, port, token)
@@ -723,6 +730,96 @@ class SettingsActivity : AppCompatActivity() {
                 if (checked) "Enabling CPU reranker..." else "Disabling CPU reranker..."
             )
         }
+    }
+
+    private fun setUpBattlesAndSkillsCard(prefs: SharedPreferences) {
+        val digestLabel = findViewById<TextView>(R.id.battles_digest_label)
+        val activeBtn = findViewById<Button>(R.id.battles_mode_active)
+        val skipBtn = findViewById<Button>(R.id.battles_mode_skip)
+        val pausedBtn = findViewById<Button>(R.id.battles_mode_paused)
+        val manageBtn = findViewById<Button>(R.id.open_skills_manager_button)
+        val modeButtons = listOf(activeBtn, skipBtn, pausedBtn)
+        val client = MagicClient(prefs, applicationContext)
+
+        fun styleModes(activeBtnNow: Button) {
+            modeButtons.forEach { btn ->
+                val sel = btn === activeBtnNow
+                btn.setBackgroundResource(if (sel) R.drawable.bg_btn_primary else R.drawable.bg_btn)
+                btn.alpha = if (sel) 1.0f else 0.72f
+            }
+        }
+
+        fun renderBattleStatus(st: BattleStatusSnapshot) {
+            val active = when (st.mode) {
+                "skip_tonight" -> skipBtn
+                "paused" -> pausedBtn
+                else -> activeBtn
+            }
+            styleModes(active)
+            val stateLine = when (st.mode) {
+                "skip_tonight" -> "Skipping until ${st.pausedUntil ?: "24h"}"
+                "paused" -> "Paused indefinitely"
+                else -> "Active (nightly idle-guarded)"
+            }
+            val runSummary = if (st.boutsAttempted > 0) {
+                val pct = ((st.passRate ?: 0.0) * 100.0).roundToInt()
+                "Last run: ${st.boutsPassed}/${st.boutsAttempted} passed ($pct%) · ${st.verifiedExemplars} exemplars"
+            } else {
+                "Last run: none yet · ${st.verifiedExemplars} exemplars"
+            }
+            digestLabel.text = "$stateLine\n$runSummary"
+        }
+
+        fun refreshAll() {
+            if (creds(prefs) == null) {
+                digestLabel.text = "Pair with a desktop to manage Zoids battles & skill cards."
+                modeButtons.forEach { it.isEnabled = false }
+                manageBtn.text = "Manage Skill Cards"
+                return
+            }
+            modeButtons.forEach { it.isEnabled = true }
+            Thread {
+                val (bst, _) = client.getBattleStatus()
+                val (sk, _) = client.getSkills(status = "all", query = "")
+                runOnUiThread {
+                    bst?.let { renderBattleStatus(it) }
+                    sk?.let {
+                        val c = it.counts
+                        manageBtn.text = "Manage Skill Cards · ${c.passed} Passed · ${c.failed} Failed · ${c.draft} Draft"
+                    }
+                }
+            }.start()
+        }
+
+        fun applyMode(mode: String) {
+            if (creds(prefs) == null) {
+                Toast.makeText(this, "Pair with a desktop first", Toast.LENGTH_SHORT).show()
+                return
+            }
+            modeButtons.forEach { it.isEnabled = false }
+            Thread {
+                val (updated, err) = client.setBattlePause(mode)
+                runOnUiThread {
+                    modeButtons.forEach { it.isEnabled = true }
+                    if (updated != null) {
+                        renderBattleStatus(updated)
+                        Toast.makeText(this, "Battles: ${updated.mode}", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this, err ?: "Failed to update pause state", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }.start()
+        }
+
+        activeBtn.setOnClickListener { applyMode("active") }
+        skipBtn.setOnClickListener { applyMode("skip_tonight") }
+        pausedBtn.setOnClickListener { applyMode("paused") }
+        manageBtn.setOnClickListener {
+            startActivity(Intent(this, SkillsActivity::class.java))
+        }
+
+        refreshBattlesUiFn = { refreshAll() }
+        refreshAll()
     }
 
     /** Just a reference -- consolidated chat commands + desktop admin

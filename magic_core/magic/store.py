@@ -41,6 +41,15 @@ def _hashid(text: str) -> str:
     return hashlib.sha1(text.encode()).hexdigest()[:8]
 
 
+def invalidate_skills_cache(skills_dir: Optional[str | os.PathLike] = None) -> None:
+    """Drop cached YAML skill snapshots so scrap/restore take effect immediately."""
+    with _SKILLS_CACHE_LOCK:
+        if skills_dir is None:
+            _SKILLS_CACHE.clear()
+        else:
+            _SKILLS_CACHE.pop(str(Path(skills_dir).resolve()), None)
+
+
 def slug(s: str) -> str:
     return _SLUG_RE.sub("-", s.lower()).strip("-") or "unnamed-skill"
 

@@ -60,6 +60,49 @@ data class ThreadMessage(
     val createdAt: Double,
 )
 
+data class BattleStatusSnapshot(
+    val paused: Boolean,
+    val mode: String,
+    val pausedUntil: String?,
+    val reason: String,
+    val lastDigest: String,
+    val boutsAttempted: Int,
+    val boutsPassed: Int,
+    val passRate: Double?,
+    val firstTryPasses: Int,
+    val repairedPasses: Int,
+    val verifiedExemplars: Int,
+)
+
+data class SkillsCounts(
+    val all: Int,
+    val passed: Int,
+    val failed: Int,
+    val draft: Int,
+    val trashed: Int = 0,
+)
+
+data class SkillCardItem(
+    val id: String,
+    val filename: String,
+    val title: String,
+    val status: String,
+    val rawStatus: String,
+    val category: String,
+    val passCount: Int,
+    val failCount: Int,
+    val score: Double?,
+    val chars: Int,
+    val updatedAt: Double,
+    val preview: String,
+    val content: String,
+)
+
+data class SkillsListResult(
+    val counts: SkillsCounts,
+    val items: List<SkillCardItem>,
+)
+
 data class UploadedAttachment(
     val attachmentId: String,
     val filename: String,
@@ -1704,5 +1747,83 @@ class MagicClient(private val prefs: SharedPreferences, private val appContext: 
         val parts = candidates.getJSONObject(0).optJSONObject("content")?.optJSONArray("parts")
         if (parts == null || parts.length() == 0) return "[empty response]"
         return parts.getJSONObject(0).optString("text", "[empty response]")
+    }
+
+    private fun requestDesktopRaw(
+        method: String,
+        path: String,
+        body: JSONObject? = null,
+        readTimeoutMs: Int = 15_000,
+    ): Pair<String?, String?> {
+        val host = prefs.getString("host", null) ?: return null to "Not paired with a desktop"
+        val port = prefs.getInt("port", 0)
+        val token = prefs.getString("token", null) ?: return null to "Missing pairing token"
+        if (port == 0) return null to "Invalid desktop port"
+        return try {
+            val c = (URL("http://$host:$port$path").openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                setRequestProperty("Authorization", "Bearer $token")
+                connectTimeout = desktopConnectTimeoutMs
+                readTimeout = readTimeoutMs
+                if (body != null) {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+            }
+            if (body != null) {
+                OutputStreamWriter(c.outputStream).use { it.write(body.toString()) }
+            }
+            val code = c.responseCode
+            val stream = if (code in 200..299) c.inputStream else c.errorStream
+            val text = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+            val (okFlag, errMsg) = ZoidsJsonParser.parseOkAndError(text)
+            if (code in 200..299 && okFlag) text to null
+            else null to errMsg.ifEmpty { "HTTP $code" }
+        } catch (e: Exception) {
+            null to (e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    fun getBattleStatus(): Pair<BattleStatusSnapshot?, String?> {
+        val (raw, err) = requestDesktopRaw("GET", "/battles/status")
+        if (raw == null) return null to err
+        return ZoidsJsonParser.parseBattleStatus(raw) to null
+    }
+
+    fun setBattlePause(mode: String): Pair<BattleStatusSnapshot?, String?> {
+        val body = JSONObject().put("mode", mode)
+        val (raw, err) = requestDesktopRaw("POST", "/battles/pause", body)
+        if (raw == null) return null to err
+        return ZoidsJsonParser.parseBattleStatus(raw) to null
+    }
+
+    fun getSkills(status: String = "all", query: String = ""): Pair<SkillsListResult?, String?> {
+        val encStatus = URLEncoder.encode(status, "UTF-8")
+        val encQuery = URLEncoder.encode(query, "UTF-8")
+        val (raw, err) = requestDesktopRaw("GET", "/skills?status=$encStatus&q=$encQuery")
+        if (raw == null) return null to err
+        return ZoidsJsonParser.parseSkillsList(raw) to null
+    }
+
+    fun scrapSkill(skillId: String): Pair<SkillsCounts?, String?> {
+        val enc = URLEncoder.encode(skillId, "UTF-8")
+        val (raw, err) = requestDesktopRaw("DELETE", "/skills/$enc")
+        if (raw == null) return null to err
+        return ZoidsJsonParser.parseMutationCounts(raw) to null
+    }
+
+    fun restoreSkill(skillId: String): Pair<SkillsCounts?, String?> {
+        val enc = URLEncoder.encode(skillId, "UTF-8")
+        val (raw, err) = requestDesktopRaw("POST", "/skills/$enc/restore", JSONObject())
+        if (raw == null) return null to err
+        return ZoidsJsonParser.parseMutationCounts(raw) to null
+    }
+
+    fun scrapFailedSkills(): Pair<Pair<Int, SkillsCounts>?, String?> {
+        val (raw, err) = requestDesktopRaw("POST", "/skills/scrap-failed", JSONObject())
+        if (raw == null) return null to err
+        val count = ZoidsJsonParser.parseScrappedCount(raw)
+        val counts = ZoidsJsonParser.parseMutationCounts(raw)
+        return (count to counts) to null
     }
 }

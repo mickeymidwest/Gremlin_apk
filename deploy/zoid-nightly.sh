@@ -22,13 +22,50 @@ mkdir -p data/zoid
 exec >>"$LOG" 2>&1
 echo "==================== $(date) start (bouts=${MAX_BOUTS}, wall=${MINUTES}m, min_idle=${MIN_IDLE_S}s) ===================="
 
+# Pre-flight app pause check before touching magic.service or running idle checks
+TOKEN_VAL="${MAGIC_TOKEN:-}"
+if [ -z "$TOKEN_VAL" ] && [ -r "data/server_token.txt" ]; then
+  TOKEN_VAL="$(tr -d '\r\n' < data/server_token.txt 2>/dev/null || true)"
+fi
+
+APP_PAUSED="0"
+if systemctl --user is-active --quiet magic.service 2>/dev/null; then
+  PAUSE_JSON=""
+  if [ -n "$TOKEN_VAL" ]; then
+    PAUSE_JSON="$(curl -fsS --max-time 5 -H "Authorization: Bearer $TOKEN_VAL" http://127.0.0.1:8765/status 2>/dev/null || true)"
+  else
+    PAUSE_JSON="$(curl -fsS --max-time 5 http://127.0.0.1:8765/status 2>/dev/null || true)"
+  fi
+  if [ -n "$PAUSE_JSON" ]; then
+    APP_PAUSED="$(venv/bin/python -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    print("1" if d.get("battles", {}).get("paused") else "0")
+except Exception:
+    print("0")
+' <<<"$PAUSE_JSON" 2>/dev/null || echo "0")"
+  fi
+fi
+
+if [ "$APP_PAUSED" = "0" ] && [ -z "${PAUSE_JSON:-}" ]; then
+  APP_PAUSED="$(venv/bin/python -c '
+try:
+    from magic_core.state_db import get_state_db
+    print("1" if get_state_db(".").get_battles_pause().get("paused") else "0")
+except Exception:
+    print("0")
+' 2>/dev/null || echo "0")"
+fi
+
+if [ "$APP_PAUSED" = "1" ]; then
+  echo "[zoid-nightly] Paused from app; skipping run."
+  echo "==================== $(date) skipped (app paused) ===================="
+  exit 0
+fi
+
 # Pre-flight idle check before touching magic.service
 if systemctl --user is-active --quiet magic.service 2>/dev/null; then
-  TOKEN_VAL="${MAGIC_TOKEN:-}"
-  if [ -z "$TOKEN_VAL" ] && [ -r "data/server_token.txt" ]; then
-    TOKEN_VAL="$(tr -d '\r\n' < data/server_token.txt 2>/dev/null || true)"
-  fi
-
   attempt=1
   while [ "$attempt" -le "$IDLE_MAX_CHECKS" ]; do
     STATUS_JSON=""

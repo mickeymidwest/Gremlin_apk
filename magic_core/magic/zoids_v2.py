@@ -976,7 +976,48 @@ def battle_status_summary(project_root: str | Path, *, state_store=None) -> dict
     except Exception:
         v_cnt = 0
     summary["total_verified_exemplars"] = int(v_cnt)
+    try:
+        pause_st = state_store.get_battles_pause() if state_store is not None else {
+            "paused": False, "mode": "active", "paused_until": None, "reason": "",
+        }
+    except Exception:
+        pause_st = {"paused": False, "mode": "active", "paused_until": None, "reason": ""}
+    summary["paused"] = bool(pause_st.get("paused", False))
+    summary["mode"] = str(pause_st.get("mode") or "active")
+    summary["paused_until"] = pause_st.get("paused_until")
     return summary
+
+
+def get_battles_status_payload(project_root: str | Path, *, state_store=None) -> dict[str, Any]:
+    """Build payload for `GET /battles/status` and `POST /battles/pause`."""
+    if state_store is None:
+        from ..state_db import get_state_db
+        state_store = get_state_db(project_root)
+    pause_st = state_store.get_battles_pause()
+    bsum = battle_status_summary(project_root, state_store=state_store)
+    latest = read_latest_battle_digest(project_root)
+    last_digest = format_morning_digest(latest) if latest else (
+        format_morning_digest(bsum) if bsum.get("last_run_at") else "No Zoids battle runs recorded yet."
+    )
+    return {
+        "ok": True,
+        "paused": bool(pause_st["paused"]),
+        "mode": str(pause_st["mode"]),
+        "paused_until": pause_st["paused_until"],
+        "reason": str(pause_st.get("reason") or ""),
+        "last_digest": last_digest,
+        "last_run": {
+            "total_runs": int(bsum.get("total_runs") or 0),
+            "bouts_attempted": int(bsum.get("bouts_attempted") or 0),
+            "bouts_passed": int(bsum.get("bouts_passed") or 0),
+            "pass_rate": bsum.get("pass_rate"),
+            "first_try_passes": int(bsum.get("first_try_passes") or 0),
+            "repaired_passes": int(bsum.get("repaired_passes") or 0),
+            "weakest_category": bsum.get("weakest_category"),
+            "last_run_at": bsum.get("last_run_at"),
+        },
+        "verified_exemplars": int(bsum.get("total_verified_exemplars") or 0),
+    }
 
 
 def format_morning_digest(digest: Optional[dict[str, Any]]) -> str:

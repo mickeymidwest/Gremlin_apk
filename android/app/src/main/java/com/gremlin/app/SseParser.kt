@@ -100,7 +100,7 @@ object SseParser {
         return "$arrow ${labels.joinToString(" • ")}$durPart"
     }
 
-    private fun findMatchingBracket(s: String, start: Int, open: Char, close: Char): Int {
+    internal fun findMatchingBracket(s: String, start: Int, open: Char, close: Char): Int {
         var depth = 0
         var inStr = false
         var i = start

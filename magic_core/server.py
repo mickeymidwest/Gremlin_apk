@@ -664,6 +664,73 @@ def create_app(
         ok, summary, checks = _res.doctor_report(str(project_root))
         return jsonify({"ok": ok, "summary": summary, "checks": checks})
 
+    @app.route("/battles/status", methods=["GET"])
+    def battles_status():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        from .magic import zoids_v2 as _zv2
+        return jsonify(_zv2.get_battles_status_payload(project_root, state_store=state_store))
+
+    @app.route("/battles/pause", methods=["POST"])
+    def battles_pause():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        body = request.get_json(silent=True) or {}
+        mode = str(body.get("mode") or "").strip().lower()
+        reason = str(body.get("reason") or "").strip()
+        try:
+            state_store.set_battles_pause(mode, reason=reason)
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        from .magic import zoids_v2 as _zv2
+        return jsonify(_zv2.get_battles_status_payload(project_root, state_store=state_store))
+
+    @app.route("/skills", methods=["GET"])
+    def skills_list():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        from .magic import skill_admin
+        status_arg = request.args.get("status", "all")
+        q_arg = request.args.get("q", "")
+        return jsonify(skill_admin.list_skills(project_root, status=status_arg, q=q_arg))
+
+    @app.route("/skills/scrap-failed", methods=["POST"])
+    def skills_scrap_failed():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        from .magic import skill_admin
+        return jsonify(skill_admin.scrap_failed_skills(project_root))
+
+    @app.route("/skills/<path:skill_id>", methods=["DELETE"])
+    def skills_scrap_one(skill_id: str):
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        from .magic import skill_admin
+        try:
+            return jsonify(skill_admin.scrap_skill(project_root, skill_id))
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        except LookupError as e:
+            return jsonify({"ok": False, "error": str(e)}), 404
+
+    @app.route("/skills/<path:skill_id>/restore", methods=["POST"])
+    def skills_restore_one(skill_id: str):
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        from .magic import skill_admin
+        try:
+            return jsonify(skill_admin.restore_skill(project_root, skill_id))
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        except LookupError as e:
+            return jsonify({"ok": False, "error": str(e)}), 404
+
     def _active_primary_backend():
         active_name = registry.primary_model_name()
         be = registry.get(active_name) if active_name else None
