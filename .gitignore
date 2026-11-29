@@ -125,3 +125,5 @@ data/magic/provider_keys.json
 data/magic/zoids_live_status.json
 # Pre-cleanup backups of skill cards / LoRA exemplars (never commit)
 data/magic/backups/
+# LoRA dataset exports (scripts/export_lora_dataset.py; regenerable, never commit)
+data/magic/lora_export/

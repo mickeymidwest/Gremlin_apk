@@ -252,6 +252,33 @@ _UNCLOSED_OPEN_THOUGHT_RE = re.compile(r"(?:<(?:think|thinking)\b[^>]*>|<\|chann
 _GEMMA4_CTRL_RE = re.compile(r"<\|?turn\|?>|<turn\|>|<\|turn>|<\|channel>|<channel\|>|<eos>", re.IGNORECASE)
 
 
+_REASONING_MAX = 600
+
+
+def _note_reasoning(transcript, raw: str) -> None:
+    """Keep a COMPACT excerpt of the model's thinking (Gemma 4 channel thought
+    or <think> blocks) on the transcript before it is stripped from the turn,
+    so verified exemplars can carry a short reasoning summary. Bounded: the
+    last 3 excerpts of <= 600 chars each."""
+    try:
+        parts = [m.group(0) for m in _THINK_BLOCK_RE.finditer(raw or "")]
+        parts += [m.group(0) for m in _CHANNEL_BLOCK_RE.finditer(raw or "")]
+        text = " ".join(re.sub(r"<[^>]{1,40}>", " ", p) for p in parts)
+        text = re.sub(r"\s+", " ", text.replace("<|channel>", " ").replace("<channel|>", " ")).strip()
+        if text.lower().startswith("thought "):
+            text = text[8:]
+        if not text:
+            return
+        buf = getattr(transcript, "_reasoning", None)
+        if buf is None:
+            buf = []
+            transcript._reasoning = buf
+        buf.append(text[:_REASONING_MAX])
+        del buf[:-3]
+    except Exception:
+        pass
+
+
 def _strip_thought_blocks(text: str) -> str:
     """Strip matched/unmatched `<|channel>thought...<channel|>` and `<think>...</think>`
     blocks plus Gemma 4 turn markers before parsing ReAct ACTION/DONE."""
@@ -712,7 +739,8 @@ def run_battle(task: Task, repo_path: str, model: Model,
                prior_failure: str = "",
                think: bool = False,
                escalate=None,
-               turn_lookahead: bool = False) -> Transcript:
+               turn_lookahead: bool = False,
+               skill_statuses: Sequence[str] = ("active",)) -> Transcript:
     """on_done: optional `() -> (passed: bool, signal: str)` run when the
     agent says DONE -- False rejects the DONE and feeds the signal back.
     lessons: one-line takeaways from past lost battles on similar tasks
@@ -723,7 +751,14 @@ def run_battle(task: Task, repo_path: str, model: Model,
     escalate(task_prompt, signal, repo_path, check) once the local model has
     failed 2 CONSECUTIVE deterministic verifications. Its diff only counts if
     the same deterministic check passes; None (the default, and every Zoids /
-    campaign caller) keeps the battle fully local."""
+    campaign caller) keeps the battle fully local.
+    skill_statuses: which card statuses may be injected. Default: Passed
+    ("active") only -- real /fix, /build, /do work never sees unproven Draft
+    cards. Evaluation loops (Zoids v2, Campaign) pass ("active", "candidate")
+    so Drafts can earn promotion. Failed ("deprecated") cards are never
+    injected, whatever is passed."""
+    _allowed_status = {st for st in skill_statuses if st != "deprecated"}
+    skills = [s for s in skills if getattr(s, "status", "candidate") in _allowed_status]
     _forged = None
     if forged_root:
         try:
@@ -954,6 +989,7 @@ def run_battle(task: Task, repo_path: str, model: Model,
         # tool output. Cut the turn at the first action's JSON fence (or the
         # first fake RESULT / role marker) so only the real tool result,
         # appended below, ever feeds the next turn.
+        _note_reasoning(transcript, reply.text)
         clean = _trim_to_first_action(reply.text)
         transcript.steps.append(StepRecord(kind="model", content=clean))
         messages.append({"role": "assistant", "content": clean})

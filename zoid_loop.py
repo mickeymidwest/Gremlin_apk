@@ -320,7 +320,8 @@ def one_battle(store: Store, model, tgt: dict, best: dict, log) -> float:
                             step_budget=tgt["step_budget"], max_tokens=tgt.get("max_tokens", 3072),
                             plan=True, phase_gate=True, time_budget_s=tgt.get("time_budget", 1500.0),
                             on_done=on_done, lessons=lessons,
-                            protect_glob=tgt.get("protect_glob"))
+                            protect_glob=tgt.get("protect_glob"),
+                            skill_statuses=("active", "candidate"))
         finally:
             model.complete = _oc
             _b.ShellToolHost.run = _orun

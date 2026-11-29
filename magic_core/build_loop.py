@@ -1282,11 +1282,22 @@ async def run_step_with_battle(
         on_step=lambda ev: log(f"  [battle step {ev.get('step')}] {ev.get('kind')}: {ev.get('detail')}"),
     )
     ok = not (tr.final_message or "").startswith("(gave up")
+    # Only a deterministic verifier (on_done gating DONE on pytest/QA) makes a
+    # step's success trustworthy enough to learn from.
+    verified = ok and on_done is not None
     try:
-        if tr.skills_invoked:
-            Store(mem_root).record_skill_outcome(tr.skills_invoked, ok, task.id)
+        from .magic import lifecycle as _lc
+        _lc.record_injected_outcome(Store(mem_root), list(tr.skills_available or []), ok, task.id)
     except Exception:
         pass
+    if verified:
+        try:
+            from .magic.exemplar_harvest import battle_diff, save_coding_exemplar
+            save_coding_exemplar(mem_root, source="build", prompt=f"[build] {step_goal}", transcript=tr,
+                                 diff=battle_diff(root), verified_note=f"{verify_cmd} passed",
+                                 head=getattr(getattr(be, "info", None), "name", "") or "", tags=["build"])
+        except Exception:
+            pass
     if not ok:
         try:
             from . import error_ledger

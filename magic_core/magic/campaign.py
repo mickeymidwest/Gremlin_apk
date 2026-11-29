@@ -120,6 +120,7 @@ class Campaign:
             time_budget_s=self.time_budget_s, on_done=on_done,
             lessons=lessons, protect_glob=self.protect_glob,
             forged_root=str(self.store.root),
+            skill_statuses=("active", "candidate"),   # evaluation loop: Drafts may earn promotion
         )
         _restore_protected()
         score = self.verifier.score(task, str(work), transcript)

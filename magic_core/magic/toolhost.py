@@ -1258,7 +1258,8 @@ class ShellToolHost:
             return ToolResult(False, "skill_view needs a 'name'")
         try:
             from .store import Store
-            skills = Store(str(self.root)).read_skills()
+            # Failed (deprecated) cards are retired advice -- never serve them
+            skills = [s for s in Store(str(self.root)).read_skills() if s.status != "deprecated"]
         except Exception as e:
             return ToolResult(False, f"couldn't load skills: {e}")
         low = name.strip().lower()

@@ -700,14 +700,17 @@ def test_gemma4_fix1_look_wants_fix2_skip_post_stream_factcheck_fix3_static_skil
     pre1_str = chatfmt.render_prefix(pre1_msgs, chat_format="gemma4", think=False)
     pre2_str = chatfmt.render_prefix(pre2_msgs, chat_format="gemma4", think=False)
 
-    assert "Core learned skill cards" in pre1_str
-    assert "core-skill-1" in pre1_str
+    # Cards no longer ride in the static prefix (that put the same top cards
+    # into EVERY turn, relevant or not) -- the prefix stays byte-identical.
+    assert "Core learned skill cards" not in pre1_str and "core-skill-1" not in pre1_str
     assert pre1_str == pre2_str
     assert prefix_cache.prefix_sha256(pre1_str) == prefix_cache.prefix_sha256(pre2_str)
-    # Core skills already in static prefix are NOT duplicated into dynamic suffix
+    # Relevant Passed cards are injected in the DYNAMIC part, only when the message matches
+    dyn1 = "\n".join(m["content"] for m in hist1[len(pre1_msgs) - 1:])
     dyn2 = "\n".join(m["content"] for m in hist2[len(pre2_msgs) - 1:])
-    assert "core-skill-1" not in dyn2
-    # And editing/adding a higher-priority skill invalidates the static R5 hash cleanly
+    assert "core-skill-1" in dyn2
+    assert "core-skill" not in dyn1          # "Say ready in one word." matches no card
+    # ...and editing/adding cards no longer invalidates the static R5 hash at all
     st.write_skills(
         [
             store_mod.Skill(
@@ -724,4 +727,4 @@ def test_gemma4_fix1_look_wants_fix2_skip_post_stream_factcheck_fix3_static_skil
     _p3, hist3, _ = reply_mod._build_prompt("Say ready in one word.", str(s_root), "")
     m3 = [sys_msg] + hist3 + [{"role": "user", "content": "Say ready in one word."}]
     pre3_str = chatfmt.render_prefix(chatfmt.extract_static_prefix(m3), chat_format="gemma4", think=False)
-    assert prefix_cache.prefix_sha256(pre3_str) != prefix_cache.prefix_sha256(pre1_str)
+    assert prefix_cache.prefix_sha256(pre3_str) == prefix_cache.prefix_sha256(pre1_str)

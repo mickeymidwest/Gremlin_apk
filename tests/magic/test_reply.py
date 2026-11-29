@@ -60,7 +60,16 @@ def test_matching_skill_cards_fold_into_the_chat_prompt(tmp_path, monkeypatch):
         return None, ""
 
     monkeypatch.setattr(autoresearch, "gather", _no_web)
+    monkeypatch.setenv("MAGIC_RERANKER", "0")   # deterministic: exercise the lexical fallback
     seed(str(tmp_path))
+    # chat only injects Passed ("active") cards -- seeds start as Drafts, so
+    # promote them the way battles do on a real box
+    from magic_core.magic.store import Store
+    _st = Store(str(tmp_path))
+    _cards = _st.read_skills()
+    for _c in _cards:
+        _c.status = "active"
+    _st.write_skills(_cards)
     be = Backend(FakeR("checking the logs now"))
     asyncio.run(reply.answer(be, "the jellyfin container keeps crashing", str(tmp_path)))
     prompt = be.calls[0]

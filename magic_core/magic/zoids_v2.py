@@ -668,27 +668,15 @@ def yield_if_foreground_busy(
 # ---------------------------------------------------------------------------
 
 def _format_verified_reply(transcript: Transcript, work_dir: Path, outcome: VerificationOutcome) -> str:
-    """Format a compact verified solution summary + git diff / final actions."""
-    parts: list[str] = []
-    if transcript.final_message:
-        parts.append(transcript.final_message.strip())
-    # Capture concise unified diff inside isolated sandbox git repo if initialized
-    try:
-        diff_res = subprocess.run(
-            ["git", "-C", str(work_dir), "diff", "magic-start..HEAD"],
-            capture_output=True, text=True, timeout=10,
-        )
-        diff_txt = (diff_res.stdout or "").strip()
-        if diff_txt:
-            parts.append("```diff\n" + diff_txt[:3500] + "\n```")
-    except Exception:
-        pass
-    if len(parts) == 0:
-        model_turns = [st.content.strip() for st in transcript.steps if st.kind == "model" and st.content.strip()]
-        if model_turns:
-            parts.append(model_turns[-1][:2500])
-    parts.append(f"Verified score={outcome.score.value:.2f} ({outcome.verdict_status}).")
-    return "\n\n".join(parts).strip()
+    """Final message + compact reasoning summary + the verified diff (tracked
+    AND new untracked files). Returns "" when there is no diff at all, so the
+    harvester never saves a patch-less "Fixed it." exemplar."""
+    from .exemplar_harvest import battle_diff, format_coding_reply
+    diff = battle_diff(work_dir)
+    if not diff:
+        return ""
+    return format_coding_reply(transcript, diff,
+                               verified_note=f"score={outcome.score.value:.2f} ({outcome.verdict_status})")
 
 
 def harvest_verified_exemplar(
@@ -718,7 +706,7 @@ def harvest_verified_exemplar(
         return {"ok": False, "saved": False, "reason": "unverified_or_failed"}
     reply_text = _format_verified_reply(transcript, work_dir, outcome)
     if not reply_text:
-        return {"ok": False, "saved": False, "reason": "empty_reply"}
+        return {"ok": False, "saved": False, "reason": "empty_diff"}
     tgt = str(target or "").strip() or _sd.exemplar_target({"meta": {"battle_id": battle_id}}) or task.id
     cap = _sd.MAX_PER_TARGET if max_per_target is None else int(max_per_target)
     try:
@@ -898,6 +886,8 @@ class BoutReport:
     compact_error: str = ""
     unclear_turns: int = 0
     attempt_deadline_hits: int = 0
+    cards_injected: int = 0
+    card_updates: list[str] = field(default_factory=list)
 
 
 def run_tiered_bout(
@@ -940,6 +930,7 @@ def run_tiered_bout(
     max_r5_tokens = 0
     total_unclear_turns = 0
     attempt_deadline_hits = 0
+    injected_ids: set[str] = set()
     think_flags: list[bool] = []
     passed = False
     first_try = False
@@ -998,8 +989,10 @@ def run_tiered_bout(
                     grammar_constrained=bool(tgt.get("grammar_constrained", True)),
                     escalate=escalate,
                     turn_lookahead=True,
+                    skill_statuses=("active", "candidate"),
                 )
                 last_transcript = transcript
+                injected_ids.update(transcript.skills_available or [])
                 tmeta = getattr(transcript, "_telemetry", {}) or {}
                 total_r5_hits += int(tmeta.get("prefix_cache_hits") or 0)
                 max_r5_tokens = max(max_r5_tokens, int(tmeta.get("prefix_cached_tokens") or 0))
@@ -1038,6 +1031,20 @@ def run_tiered_bout(
                     log(f"  [{name}] circuit breaker aborted after attempt {attempt}: {trip_why}")
                     break
 
+            # Card tracking: credit/blame ONLY the cards injected into this bout,
+            # once per bout, with its verified outcome; apply promote/demote.
+            card_updates: list[str] = []
+            if injected_ids:
+                try:
+                    from . import lifecycle as _lc
+                    card_updates = _shielded_call(_lc.record_injected_outcome, store, sorted(injected_ids),
+                                                  passed, bid) or []
+                    for ch in card_updates:
+                        log(f"  [{name}] skill card {ch}")
+                except ZoidStopRequested:
+                    raise
+                except Exception as e:
+                    log(f"  [{name}] card tracking skipped: {type(e).__name__}: {e}")
             exemplar_saved = False
             distilled_name: Optional[str] = None
             if passed and last_outcome is not None and last_transcript is not None:
@@ -1097,6 +1104,8 @@ def run_tiered_bout(
                 compact_error=bounded_err,
                 unclear_turns=total_unclear_turns,
                 attempt_deadline_hits=attempt_deadline_hits,
+                cards_injected=len(injected_ids),
+                card_updates=card_updates,
             )
     finally:
         if sandbox_root is None:

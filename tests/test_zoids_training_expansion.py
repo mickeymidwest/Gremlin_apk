@@ -118,6 +118,11 @@ def test_prune_script_backs_up_moves_to_trash_and_dedupes_exemplars(tmp_path):
 def _harvest(root, battle_id, diff_line, target="toy"):
     work = root / f"w_{battle_id}"
     work.mkdir(parents=True, exist_ok=True)
+    (work / "m.py").write_text("def f(a, b):\n    return a - b\n")
+    for args in (["init", "-q"], ["add", "-A"], ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "s"],
+                 ["tag", "magic-start"]):
+        subprocess.run(["git", "-C", str(work), *args], check=True, capture_output=True)
+    (work / "m.py").write_text(f"def f(a, b):\n    return {diff_line}\n")
     tr = zoids_v2.Transcript(task_id="toy", final_message=f"Fixed with {diff_line}.")
     out = zoids_v2.VerificationOutcome(verified=True, score=zoids_v2.Score(value=1.0), verdict_status="verified")
     return zoids_v2.harvest_verified_exemplar(
