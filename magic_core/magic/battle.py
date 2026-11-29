@@ -722,6 +722,17 @@ def _call_model_complete(model: Model, messages, *, system=None, max_tokens: int
     return model.complete(messages, system=system, max_tokens=max_tokens, grammar=grammar)
 
 
+def _on_done_wants_answer(fn) -> bool:
+    """True if an on_done callback takes (transcript, final_answer)."""
+    import inspect as _insp
+    try:
+        params = [p for p in _insp.signature(fn).parameters.values()
+                  if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.default is p.empty]
+    except (TypeError, ValueError):
+        return False
+    return len(params) >= 2
+
+
 def run_battle(task: Task, repo_path: str, model: Model,
                skills: Sequence[Skill], facts: Sequence[Fact],
                step_budget: int = 12, max_tokens: int = 4096,
@@ -998,14 +1009,26 @@ def run_battle(task: Task, repo_path: str, model: Model,
 
         if kind == "done":
             if on_done is not None:
+                # an on_done may take (transcript, final_answer) -- e.g. the /do
+                # oracle checking the answer against the probes -- or nothing
+                _od = (lambda _f=final: on_done(transcript, _f)) if _on_done_wants_answer(on_done) else on_done
                 try:
-                    passed, signal = on_done()
+                    passed, signal = _od()
                 except Exception as e:  # noqa
                     passed, signal = False, f"(verify raised: {type(e).__name__}: {e})"
+                if not passed and readonly:
+                    transcript.steps.append(StepRecord(
+                        kind="note", content=f"DONE rejected -- answer not backed by the probes:\n{signal}"))
+                    messages.append({"role": "user", "content":
+                        "REJECTED -- your answer isn't backed by the commands you actually ran:\n\n" + signal +
+                        "\n\nRun the missing probe(s), or rewrite the answer so every command you cite was "
+                        "run and every number appears in a probe's output. Then say DONE again."})
+                    unclear_strikes = 0
+                    continue
                 if not passed:
                     transcript.steps.append(StepRecord(
                         kind="note", content=f"DONE rejected -- check still failing:\n{signal}"))
-                    _esc = _maybe_escalate(signal, on_done)
+                    _esc = _maybe_escalate(signal, _od)
                     if _esc is not None and _esc.get("verified"):
                         _emit("done", "cloud-assist fix verified", ok=True)
                         transcript.final_message = (

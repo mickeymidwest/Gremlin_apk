@@ -224,19 +224,181 @@ def image_mime(path: str | os.PathLike) -> str:
             ".tif": "image/tiff", ".tiff": "image/tiff", ".heic": "image/heic"}.get(ext, "image/jpeg")
 
 
-def ocr_image(path: str | os.PathLike, timeout: float = 45.0) -> str:
-    """Verbatim OCR via tesseract (offline). '' if tesseract is missing/fails."""
+OCR_VERSION = 4            # bump to invalidate cached OCR when the pipeline changes
+OCR_MIN_EDGE = 1400        # small images are upscaled to about this before tesseract
+VISION_MAX_EDGE = 1024     # longest edge of the copy a NATIVE vision model sees
+VISION_FALLBACK_MAX_EDGE = 896   # ...and the swap-in fallback VLM (CPU CLIP: tokens are slow)
+OCR_LANG = "eng"
+_OCR_TOKEN_RE = re.compile(r"[A-Za-z0-9]")
+_OCR_LANG_OK: Optional[bool] = None
+
+
+def ocr_available() -> tuple[bool, str]:
+    """(ok, reason). Tesseract without its English data fails on EVERY call
+    ("Failed loading language 'eng'") -- which looks exactly like an image
+    with no text, so say so instead."""
+    global _OCR_LANG_OK
     exe = shutil.which("tesseract")
     if not exe:
-        return ""
+        return False, "tesseract is not installed (sudo pacman -S tesseract tesseract-data-eng)"
+    if _OCR_LANG_OK is None:
+        try:
+            out = subprocess.run([exe, "--list-langs"], capture_output=True, text=True, timeout=10,
+                                 stdin=subprocess.DEVNULL)
+            langs = (out.stdout or "") + (out.stderr or "")
+            _OCR_LANG_OK = any(ln.strip() == OCR_LANG for ln in langs.splitlines())
+        except (OSError, subprocess.TimeoutExpired):
+            _OCR_LANG_OK = False
+    if not _OCR_LANG_OK:
+        return False, "tesseract has no English data (sudo pacman -S tesseract-data-eng)"
+    return True, ""
+
+
+def _tesseract(exe: str, img_path: str, psm: str, timeout: float) -> str:
     try:
-        r = subprocess.run([exe, str(Path(path).resolve()), "-", "--psm", "3"],
-                           capture_output=True, text=True, timeout=timeout,
-                           stdin=subprocess.DEVNULL)
+        r = subprocess.run([exe, img_path, "-", "-l", OCR_LANG, "--psm", psm], capture_output=True,
+                           text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return ""
-    txt = (r.stdout or "").replace("\x0c", "").strip()
-    return re.sub(r"\n{3,}", "\n\n", txt)
+    return (r.stdout or "").replace("\x0c", "")
+
+
+def clean_ocr_line(line: str, *, strict: bool = True) -> str:
+    """'' for OCR noise, else the trimmed line. Strict mode (sparse /
+    inverted passes over photos) keeps lines with a digit, mostly-uppercase
+    labels (USB, AUX, MP5/RADIO PLAYER), or real multi-word text -- and drops
+    the 'eee', 'Dae', 'wtf', '| ~' speckle those passes also produce."""
+    t = re.sub(r"\s+", " ", (line or "")).strip(" |_~-=:;'\".,`")
+    if not t:
+        return ""
+    alnum = len(_OCR_TOKEN_RE.findall(t))
+    if alnum < 2 or alnum / max(1, len(t.replace(" ", ""))) < 0.5:
+        return ""
+    if not strict:
+        return t
+    letters = [c for c in t if c.isalpha()]
+    upper = sum(c.isupper() for c in letters)
+    words = re.findall(r"[A-Za-z]{3,}", t)
+    tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9/._-]*", t)
+    # a code/number line needs one real token (JSD-3001, 380-3001, 2402) --
+    # not '7t', '3i%', '5o 8' speckle
+    if any(c.isdigit() for c in t) and any(len(tk) >= 3 and any(c.isdigit() for c in tk) for tk in tokens):
+        return t
+    # a label line needs a 3+ letter uppercase word (USB, AUX, OFF) -- not 'TP', 'VA'
+    if letters and upper / len(letters) >= 0.7 and re.search(r"[A-Z]{3,}", t):
+        return t
+    if len(words) >= 2 and sum(len(w) >= 4 for w in words) >= 1:
+        return t
+    return ""
+
+
+def _ocr_key(t: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", t.lower())
+
+
+def merge_ocr_lines(*passes: str, strict: bool = True, accepted: str = "") -> str:
+    """Union of the passes' meaningful lines in first-seen order; near-duplicate
+    readings of the same label ('MPS/RADIO PLAYER' vs 'MP5/RADIO PLAYER') are
+    kept once."""
+    import difflib
+    keys: list[str] = []
+    out: list[str] = []
+    for ln in (accepted or "").splitlines():   # already-cleaned lines (lenient pass)
+        k = _ocr_key(ln)
+        if ln.strip() and k and k not in keys:
+            keys.append(k)
+            out.append(ln.strip())
+    for text in passes:
+        for ln in (text or "").splitlines():
+            t = clean_ocr_line(ln, strict=strict)
+            k = _ocr_key(t)
+            if not t or not k:
+                continue
+            if any(k == o or (len(k) >= 5 and difflib.SequenceMatcher(None, k, o).ratio() >= 0.8)
+                   for o in keys):
+                continue
+            keys.append(k)
+            out.append(t)
+    return "\n".join(out)
+
+
+def _ocr_variants(path: Path, tmpdir: str) -> list[tuple[str, str]]:
+    """[(png_path, psm)] tuned on real hardware photos (white print on a black
+    car stereo): plain autocontrast for dark-on-light, then INVERTED grayscale
+    (+ an unsharp mask, which is what pulled 'USB', 'AUX' and the model code
+    out of a 1600 px dashboard photo) at 1x / 2x / 3x, all --psm 11 (sparse)."""
+    try:
+        from PIL import Image, ImageFilter, ImageOps
+    except ImportError:
+        return []
+    try:
+        with Image.open(path) as im:
+            im = ImageOps.exif_transpose(im)
+            g = ImageOps.grayscale(im)
+    except Exception:
+        return []
+    longest = max(g.size)
+    if 0 < longest < OCR_MIN_EDGE:
+        k = OCR_MIN_EDGE / longest
+        g = g.resize((max(1, int(g.width * k)), max(1, int(g.height * k))), Image.LANCZOS)
+
+    def scaled(f):
+        return g if f == 1 else g.resize((int(g.width * f), int(g.height * f)), Image.LANCZOS)
+
+    sharpen = ImageFilter.UnsharpMask(radius=2, percent=150, threshold=3)
+    plan = [
+        ("norm", ImageOps.autocontrast(g, cutoff=1), "11"),
+        ("inv_sharp_1x", ImageOps.autocontrast(ImageOps.invert(g), cutoff=1).filter(sharpen), "11"),
+        ("inv_sharp_2x", ImageOps.autocontrast(ImageOps.invert(scaled(2)), cutoff=1).filter(sharpen), "11"),
+        ("inv_3x", ImageOps.autocontrast(ImageOps.invert(scaled(3)), cutoff=1), "11"),
+    ]
+    out = []
+    for name, img, psm in plan:
+        f = os.path.join(tmpdir, f"{name}.png")
+        img.save(f)
+        out.append((f, psm))
+    return out
+
+
+def ocr_image(path: str | os.PathLike, timeout: float = 45.0) -> str:
+    """Verbatim OCR via tesseract (offline), tuned for hardware photos AND
+    screenshots: one structured pass (--psm 3) over the original for normal
+    text, then the sparse normal + INVERTED passes from _ocr_variants (white
+    print on black plastic / PCBs), merged and de-garbaged. '' when tesseract
+    or its English data is missing (see ocr_available)."""
+    ok, _why = ocr_available()
+    if not ok:
+        return ""
+    exe = shutil.which("tesseract") or "tesseract"
+    src = Path(path).resolve()
+    structured = merge_ocr_lines(_tesseract(exe, str(src), "3", timeout), strict=False)
+    with tempfile.TemporaryDirectory(prefix="magic-ocr-") as td:
+        variants = _ocr_variants(src, td)
+        sparse = [_tesseract(exe, f, psm, timeout) for f, psm in variants]
+    return merge_ocr_lines(*sparse, strict=True, accepted=structured) if sparse else structured
+
+
+def vision_copy(raw: bytes, max_edge: int = VISION_MAX_EDGE) -> tuple[bytes, str]:
+    """The copy of an image the vision LLM sees: EXIF-upright, longest edge
+    <= max_edge, JPEG 90. CLIP runs on the CPU here and its encode time grows
+    steeply with image tokens (a 1204x1596 photo = 2451 tokens = 429 s), so
+    the full-res original stays on disk for OCR/archive and only this copy is
+    sent. Returns (bytes, mime); the input unchanged if Pillow can't read it."""
+    try:
+        import io
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(raw)) as im:
+            upright = im.getexif().get(274, 1) in (0, 1)   # 274 = EXIF Orientation
+            if max(im.size) <= max_edge and (im.format or "").upper() == "JPEG" and upright:
+                return raw, "image/jpeg"
+            im = ImageOps.exif_transpose(im)
+            im = im.convert("RGB")
+            im.thumbnail((max_edge, max_edge), Image.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=90)
+            return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return raw, ""
 
 
 VISION_SCAN_PROMPT = (
@@ -592,7 +754,152 @@ def grounded_system_prompt(session: ReaSession, *, has_web: bool = False) -> str
             "which REA command chip (e.g. `decompile <Class>`, `classes <query>`, `strings`, `resources`, "
             "`hardening`, `exports`, or `search <query>`) will extract it."
         )
-    if has_web:
+    if has_web and a.get("kind") == "image":
+        rules += (" Live Internet Search Results were retrieved for the product named by the scan's PRINTED text "
+                  "(or the name the user gave). For what the product IS and how it works, these verified results "
+                  "OVERRIDE any speculative category guess in the vision summary -- say so if the guess was wrong. "
+                  "For what is physically visible in THIS photo (markings, buttons, ports, colours), still use only "
+                  "the scan evidence; never claim a feature is visible because a web page mentions it. Cite sources.")
+    elif has_web:
         rules += (" Use the Live Internet Search Results only for facts about the target's packages, domains, "
                   "CVEs or components, and cite them.")
     return base + rules
+
+
+# ------------------------------------------------- main-engine REA turns
+# REA Q&A runs through main Magic's chat engine (reply.answer under
+# reply.scoped_turn) on the dedicated "rea" thread. The engine adds its own
+# static context (persona, profile, pitfalls, skills, memory), so the REA
+# pieces get tighter budgets than the old standalone prompt.
+PINNED_TARGET_BUDGET = 7000
+PINNED_EXTRA_BUDGET = 8000
+THREAD_HISTORY_BUDGET = 4200
+
+
+def pinned_context(session: ReaSession, extra_parts: Optional[list[str]] = None, *,
+                   has_web: bool = False) -> str:
+    """The pinned REA block for this turn: grounding rules + the active
+    target's evidence + extra evidence (strings / decompiled code)."""
+    rules = grounded_system_prompt(session, has_web=has_web)
+    blocks = ["=== REA MODE (pinned for this thread) ===\n" + rules]
+    tb = session.target_block(PINNED_TARGET_BUDGET)
+    if tb:
+        blocks.append(tb)
+    used = 0
+    for part in extra_parts or []:
+        if not part:
+            continue
+        room = PINNED_EXTRA_BUDGET - used
+        if room < 200:
+            break
+        piece = clip_text(part, room)
+        blocks.append(piece)
+        used += len(piece)
+    return "\n\n".join(blocks)
+
+
+def thread_history_text(session: ReaSession, turns: int = HISTORY_PROMPT_TURNS,
+                        budget: int = THREAD_HISTORY_BUDGET) -> str:
+    """The active target's last turns in main chat's history format."""
+    blk = session.history_block(turns=turns, budget=budget)
+    return blk.replace("=== Earlier in this REA thread (same target) ===\n",
+                       "Earlier in this REA thread (same target, most recent last):\n")
+
+
+# ------------------------------------------ web grounding for scanned objects
+# What is physically IN the photo stays strictly local (vision + OCR). But an
+# identification / how-it-works / spec / manual / repair / teardown question
+# about the object needs the web -- and the query must come from what is
+# PRINTED on it (VISIBLE TEXT, codes, OCR) or a product name the user typed,
+# never from the vision model's unverified category guess ("water filter" for
+# a Fernway "The Travel Filter").
+_IMG_WEB_INTENT_RE = re.compile(
+    r"(?i)(\bhow\s+(?:does|do|did|would|can|to|should)\b.*\b(?:work|works|use|used|install|clean|"
+    r"replace|fix|repair|open|disassemble|reset|charge|pair|set\s*up|maintain|operate)\b"
+    r"|\bhow\s+it\s+works\b|\bwhat\s+(?:is|are)\s+(?:this|it|that|these|those)\b|\bwhat'?s\s+(?:this|it|that)\b"
+    r"|\bwhat\s+(?:brand|model|make|kind|type|company)\b|\bwho\s+(?:makes|made|sells)\b|\bidentify\s+(?:this|it)\b"
+    r"|\bspecs?\b|\bspecifications?\b|\bdatasheet\b|\bmanual\b|\binstructions?\b|\bteardown\b"
+    r"|\brepair\b|\breplace(?:ment)?\b|\bprice\b|\bcost\b|\bwhere\s+(?:can|to)\s+(?:i\s+)?buy\b|\breviews?\b"
+    r"|\bcompatib\w*|\blifespan\b|\bhow\s+long\s+does\b|\bcapacity\b|\bwattage\b|\bvoltage\b"
+    r"|\bwhat\s+does\s+(?:it|this|that)\s+do\b|\bpurpose\b|\bused\s+for\b|\bsafe\s+to\b|\brecall\b)")
+_IMG_VISUAL_ONLY_RE = re.compile(
+    r"(?i)\b(?:colou?r|read\s+(?:the|this|that)|what\s+does\s+(?:the|this|that)\s+(?:label|text|sign|screen)\s+say|"
+    r"what\s+(?:ports?|buttons?|text|words?|numbers?|markings?)\s+(?:do\s+you|can\s+you)\s+see|"
+    r"how\s+many|which\s+side|left|right|top|bottom|what\s+do\s+you\s+see)\b")
+_NAME_STOP = set("""What How Why Who Where When Which Is Are Does Do Did Can Could Would Should The This That
+These Those It Its My Your A An And Or But For With Please Tell Show Explain Search Look Find Label
+I Me We You Our Hey Ok OK""".split())
+_USER_NAME_RE = re.compile(r"\b([A-Z][A-Za-z0-9]+(?:[ -][A-Z0-9][A-Za-z0-9-]*){0,3})\b")
+_MODEL_RE = re.compile(r"\b[A-Za-z]{1,6}[-_ ]?\d{2,}[A-Za-z0-9-]*\b")
+
+
+def image_needs_web(question: str) -> bool:
+    q = question or ""
+    if not _IMG_WEB_INTENT_RE.search(q):
+        return False
+    # "what colour is it" / "read the label" are about the photo itself
+    return not (_IMG_VISUAL_ONLY_RE.search(q) and not re.search(r"(?i)\bhow\b|\bspec|\bmanual|\bwhat\s+is\s+(?:this|it)\b", q))
+
+
+def user_named_products(*texts: str) -> list[str]:
+    """Product names the USER typed ("inside of my Pixel 5", "JSD-3001")."""
+    out: list[str] = []
+    for t in texts:
+        for m in _USER_NAME_RE.finditer(t or ""):
+            words = [w for w in re.split(r"[ ]", m.group(1)) if w]
+            while words and words[0] in _NAME_STOP:
+                words.pop(0)
+            name = " ".join(words).strip()
+            if len(name) >= 3 and name not in _NAME_STOP and name not in out:
+                out.append(name)
+        for m in _MODEL_RE.finditer(t or ""):
+            v = m.group(0)
+            if v not in out and any(c.isdigit() for c in v):
+                out.append(v)
+    return out[:4]
+
+
+def _printed_terms(a: dict, limit: int = 4) -> list[str]:
+    """Salient printed lines from the scan: VISIBLE TEXT first, then codes, then OCR."""
+    out: list[str] = []
+    src = [ln for ln in (a.get("visible_text") or "").splitlines()]
+    src += list(a.get("codes") or [])
+    src += [ln for ln in (a.get("ocr_text") or "").splitlines()]
+    for ln in src:
+        t = re.sub(r"^[\s*•\-–]+", "", str(ln)).strip().strip("\"'")
+        if not t or len(t) < 3 or len(t) > 60 or not re.search(r"[A-Za-z0-9]{2,}", t):
+            continue
+        if t.lower().startswith(("http://", "https://")):
+            continue
+        if any(t.lower() == o.lower() for o in out):
+            continue
+        out.append(t)
+        if len(out) >= limit:
+            break
+    return out
+
+
+_INTENT_SUFFIXES = (
+    (re.compile(r"(?i)\bhow\b.*\bworks?\b|\bhow\s+it\s+works\b"), "how it works"),
+    (re.compile(r"(?i)\bteardown\b|\bdisassembl|\bopen\b|\binside\b"), "teardown"),
+    (re.compile(r"(?i)\brepair|\bfix\b|\breplace"), "repair replacement"),
+    (re.compile(r"(?i)\bmanual\b|\binstructions?\b|\bset\s*up\b|\binstall"), "manual instructions"),
+    (re.compile(r"(?i)\bspecs?\b|\bspecifications?\b|\bdatasheet\b|\bcapacity|\bwattage|\bvoltage"), "specifications"),
+    (re.compile(r"(?i)\bprice|\bcost|\bbuy\b|\breviews?\b"), "price review"),
+)
+
+
+def image_web_query(a: dict, question: str, recent_user_turns: Optional[list[str]] = None) -> str:
+    """Search query for a scanned object: user-named product + printed text +
+    the question's intent. '' when nothing verifiable names the object."""
+    names = user_named_products(question, *(recent_user_turns or []))
+    printed = _printed_terms(a)
+    terms: list[str] = []
+    for t in names + printed:
+        if not any(t.lower() in o.lower() or o.lower() in t.lower() for o in terms):
+            terms.append(t)
+    if not terms:
+        return ""
+    suffix = next((s for rx, s in _INTENT_SUFFIXES if rx.search(question or "")), "")
+    q = " ".join(terms)[:110].strip()
+    return f"{q} {suffix}".strip()

@@ -21,6 +21,12 @@ class _FakeReaWebBackend(ModelBackend):
         return True
 
     async def generate(self, prompt, system=None, max_tokens=512, temperature=0.3, history=None):
+        if prompt.startswith("User's request:"):   # main engine's review pass, not the answer
+            return GenerationResult(model="magic", text='{"needs_work": false}')
+        # REA answers run through main Magic's engine: pinned target evidence
+        # arrives as prior messages, so record history + prompt together
+        hist = "\n\n".join(str(m.get("content", "")) for m in (history or []) if isinstance(m, dict))
+        prompt = (hist + "\n\n" + prompt) if hist else prompt
         self.prompts.append((prompt, system))
         if self._reply_fn is not None:
             txt = self._reply_fn(prompt, system, len(self.prompts))
@@ -194,8 +200,8 @@ def test_rea_natural_language_web_search_with_and_without_target(monkeypatch, tm
         assert "com.example.tracker" in gather_calls[0]
         last_prompt, last_sys = be.prompts[-1]
         assert "=== REA Report for Active Target (tracker.apk) ===" in last_prompt
-        assert "=== Live Internet Search Results" in last_prompt
-        assert "live internet search" in (last_sys or "").lower()
+        assert "com.example.tracker is an analytics SDK" in last_prompt   # web evidence reached the engine
+        assert "live internet search" in last_prompt.lower()   # pinned REA rules
         assert "docs.example.com" in dw["answer"]
         assert dw["web"][0]["url"] == "https://docs.example.com/tracker"
     finally:

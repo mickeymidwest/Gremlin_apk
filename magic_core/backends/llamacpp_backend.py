@@ -231,9 +231,21 @@ class LlamaCppBackend(ModelBackend):
         temperature: Optional[float] = None,
         top_p: Optional[float] = None,
         top_k: Optional[int] = None,
+        # Native multimodal: the model's own vision projector (GGUF mmproj).
+        # mmproj_offload=False == llama-server's --no-mmproj-offload: the
+        # projector lives in system RAM and encodes on the CPU, so it costs
+        # no VRAM and doesn't shrink n_ctx. Loaded lazily on the first image.
+        mmproj_path: Optional[str] = None,
+        mmproj_offload: bool = False,
     ):
         super().__init__(info)
         self.model_path = model_path
+        self.mmproj_path = mmproj_path or None
+        self.mmproj_offload = bool(mmproj_offload)
+        self._mm_handler = None        # llama_cpp MTMD/Gemma4 chat handler, bound to self._llm
+        self._mm_llm_id = None         # id() of the Llama the handler was initialised against
+        self._mm_error: Optional[str] = None
+        self._mm_last: dict = {}
         self.n_ctx = n_ctx
         self.n_gpu_layers = n_gpu_layers
         self.n_threads = n_threads if n_threads is not None else info.n_threads
@@ -1137,6 +1149,7 @@ class LlamaCppBackend(ModelBackend):
         use -- an idle timeout, not "unload immediately," so a model
         used twice in quick succession doesn't pay reload cost twice."""
         async with self._lock:
+            self._drop_mm_handler()
             self._llm = None
             self._cvec_keepalive = None
 
@@ -1150,5 +1163,95 @@ class LlamaCppBackend(ModelBackend):
         return time.monotonic() - self._last_used
 
     async def close(self) -> None:
+        self._drop_mm_handler()
         self._llm = None
         self._executor.shutdown(wait=False)
+
+    # ------------------------------------------------------------ vision
+    def supports_vision(self) -> bool:
+        """True when this model has a usable vision projector configured."""
+        return bool(self.mmproj_path) and os.path.isfile(self.mmproj_path) and not self._mm_error
+
+    def native_vision_status(self) -> dict:
+        return {"mmproj": self.mmproj_path or "", "offload_to_gpu": self.mmproj_offload,
+                "loaded": self._mm_handler is not None, "error": self._mm_error or "",
+                "last": dict(self._mm_last)}
+
+    def _drop_mm_handler(self) -> None:
+        h, self._mm_handler, self._mm_llm_id = self._mm_handler, None, None
+        if h is not None:
+            try:
+                h._exit_stack.close()   # frees the mtmd context before the model goes
+            except Exception:
+                pass
+
+    def _mm_handler_for(self, llm):
+        if self._mm_handler is not None and self._mm_llm_id == id(llm):
+            return self._mm_handler
+        self._drop_mm_handler()
+        from llama_cpp import llama_chat_format as lcf
+        cls = getattr(lcf, "Gemma4ChatHandler", None) if self.chat_format == "gemma4" else None
+        cls = cls or getattr(lcf, "MTMDChatHandler")
+        self._mm_handler = cls(clip_model_path=self.mmproj_path, verbose=False,
+                               use_gpu=self.mmproj_offload)
+        self._mm_llm_id = id(llm)
+        return self._mm_handler
+
+    async def generate_with_images(
+        self,
+        prompt: str,
+        images: list[bytes],
+        system: Optional[str] = None,
+        max_tokens: int = 1536,
+        temperature: float = 0.2,
+        image_mime: str = "image/jpeg",
+    ) -> GenerationResult:
+        """Look at images with THIS (already-loaded) model through its own
+        mmproj -- no second model, no VRAM swap. Same contract as
+        VisionBackend.generate_with_images; never raises."""
+        import base64
+        if not self.supports_vision():
+            return GenerationResult(model=self.info.name, text="",
+                                    error=self._mm_error or "no vision projector (mmproj) configured")
+        content: list[dict] = [
+            {"type": "image_url",
+             "image_url": {"url": f"data:{image_mime};base64,{base64.b64encode(raw).decode('ascii')}"}}
+            for raw in images
+        ]
+        content.append({"type": "text", "text": prompt})
+        messages: list[dict] = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": content})
+        try:
+            async with self._lock:
+                await self._ensure_loaded()
+                self._last_used = time.monotonic()
+                llm = self._llm
+
+                def _run():
+                    t0 = time.monotonic()
+                    try:
+                        handler = self._mm_handler_for(llm)
+                        out = handler(llama=llm, messages=messages, max_tokens=max_tokens,
+                                      temperature=temperature, stream=False)
+                    finally:
+                        # the image turn overwrote the KV cache: the next text
+                        # turn must not reuse it (prefix snapshots stay valid)
+                        self._reset_llm_caches(llm)
+                    self._mm_last = {"secs": round(time.monotonic() - t0, 2), "images": len(images)}
+                    return out
+
+                loop = asyncio.get_running_loop()
+                result = await loop.run_in_executor(self._executor, _run)
+                self._last_used = time.monotonic()
+            text = (result["choices"][0]["message"]["content"] or "").strip()
+            if self.strip_reasoning:
+                text = re.sub(r"(?is)<think>.*?</think>", "", text).strip()
+            return GenerationResult(model=self.info.name, text=text,
+                                    meta={"images": len(images), "native_vision": True, **self._mm_last})
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            if isinstance(e, ValueError) and ("mtmd" in str(e) or "Vision is not supported" in str(e)):
+                self._mm_error = msg   # projector unusable: callers fall back to the vision swap
+            return GenerationResult(model=self.info.name, text="", error=msg)

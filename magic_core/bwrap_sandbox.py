@@ -363,3 +363,55 @@ def run_mcp_tool_sandboxed(
     finally:
         client.stop()
 
+
+
+# ------------------------------------------------- read-only /do shell jail
+# `/do` answers live-state questions (df, ps, systemctl status, journalctl,
+# nvidia-smi, file/strings/readelf on a target) with a read-only shell. The
+# jail -- not the token deny-list -- is the primary guarantee now:
+#   * the whole filesystem read-only (--ro-bind / /, plus $HOME explicitly),
+#     so ANY write -- a redirect, cp, sed -i, a script the deny-list never
+#     heard of -- fails with "Read-only file system";
+#   * a private tmpfs /tmp (scratch that vanishes with the command);
+#   * no network (--unshare-net);
+#   * host /proc stays visible (ps / top / free see the real box) and only
+#     the GPU device nodes are passed through (nvidia-smi).
+# Unix sockets on the read-only mounts (docker.sock, the systemd bus) stay
+# reachable -- that is how `docker ps` / `systemctl status` work -- so
+# toolhost's deny-list still runs first as a second layer against
+# `docker rm` / `systemctl restart`.
+
+def readonly_jail_argv(cmd: str, cwd: str, home: "str | None" = None) -> list:
+    home = os.path.abspath(home or os.path.expanduser("~"))
+    argv = ["bwrap", "--ro-bind", "/", "/"]
+    if os.path.isdir(home):
+        argv += ["--ro-bind", home, home]
+    argv += ["--dev", "/dev"]
+    for dev in sorted(_glob_nvidia()):
+        argv += ["--dev-bind", dev, dev]
+    argv += ["--tmpfs", "/tmp"]
+    # a home / working dir that lives under /tmp would be hidden by the private
+    # tmpfs: layer it back on top, still read-only
+    for keep in dict.fromkeys(os.path.abspath(x) for x in (home, cwd) if x):
+        if keep.startswith("/tmp/") and os.path.isdir(keep):
+            argv += ["--ro-bind", keep, keep]
+    argv += ["--unshare-net", "--unshare-ipc", "--unshare-uts",
+             "--die-with-parent", "--new-session",
+             "--chdir", cwd if os.path.isdir(cwd) else home,
+             "/bin/sh", "-c", cmd]
+    return argv
+
+
+def _glob_nvidia() -> list:
+    import glob
+    return [d for d in glob.glob("/dev/nvidia*") if not os.path.isdir(d)]
+
+
+def run_readonly_shell(cmd: str, *, cwd: str, env: "dict | None" = None,
+                       timeout: float = 60.0, home: "str | None" = None) -> subprocess.CompletedProcess:
+    """Run `cmd` in the read-only jail. Raises RuntimeError if bwrap is missing
+    (callers decide whether to fall back)."""
+    if not HAVE_BWRAP:
+        raise RuntimeError("bubblewrap (bwrap) is not installed")
+    return subprocess.run(readonly_jail_argv(cmd, cwd, home), capture_output=True, text=True,
+                          timeout=timeout, env=env, stdin=subprocess.DEVNULL)

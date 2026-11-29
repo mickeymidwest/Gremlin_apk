@@ -1119,14 +1119,22 @@ async def _do_single(args: str, ctx: CommandContext) -> dict:
     # reaches the whole box but readonly mode blocks every write verb.
     do_root = str(Path.home())
 
+    from . import do_oracle
+
     def run():
+        # on_done: the deterministic oracle (no LLM) rejects a DONE whose answer
+        # cites a probe that never ran / printed nothing, or states a figure no
+        # probe output contains; the shell itself runs in the read-only bwrap jail
         tr = run_battle(task, do_root, model,
                         skills=lifecycle.loadable(skills), facts=facts,
                         step_budget=10 if learn else 8, plan=False, readonly=True,
-                        forged_root=ctx.project_root)
+                        forged_root=ctx.project_root, on_done=do_oracle.on_done_for(args))
         cmds = [f"$ {s.tool_args.get('cmd', '')}" for s in tr.steps
                 if s.kind == "tool" and s.tool_name == "run_shell"]
-        ans = (tr.final_message or "(no answer)") + (
+        verdict = do_oracle.check(tr.final_message or "", do_oracle.probes_from_transcript(tr), args)
+        note = ("\n\n[verified against probe output]" if verdict.passed
+                else "\n\n[unverified -- " + verdict.signal.replace("\n", " ").replace("- ", "", 1) + "]")
+        ans = (tr.final_message or "(no answer)") + (note if tr.final_message else "") + (
             "\n\n" + "\n".join(cmds) if cmds else "")
         learned: list[str] = []
         if learn and len([s for s in tr.steps if s.kind == "tool"]) >= 3:

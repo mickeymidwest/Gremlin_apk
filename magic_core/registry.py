@@ -130,6 +130,8 @@ class ModelRegistry:
                     temperature=entry.get("temperature"),
                     top_p=entry.get("top_p"),
                     top_k=entry.get("top_k"),
+                    mmproj_path=entry.get("mmproj_path"),
+                    mmproj_offload=entry.get("mmproj_offload", False),
                 )
             elif entry["type"] == "local_vlm":
                 # A vision-language model: two files, weights + mmproj
