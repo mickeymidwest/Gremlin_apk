@@ -28,7 +28,13 @@ from .types import BattleResult, Fact, Score, Skill, Task, Transcript
 from . import verdict as _verdict_mod
 
 DEFAULT_MAX_ATTEMPTS = 3
-DEFAULT_BOUT_TIMEOUT_S = 180.0
+# Total bout budget vs per-attempt deadline: a 2-attempt bout on gemma4-26b-a4b
+# needs room for Attempt 1 (think=False, capped at DEFAULT_ATTEMPT_TIMEOUT_S)
+# AND Attempt 2 (think=True, gets the rest, ~240s). Before this split the whole
+# 180s bout budget went to Attempt 1, which then tripped `timeout` before the
+# think=True repair attempt ever ran.
+DEFAULT_BOUT_TIMEOUT_S = 420.0
+DEFAULT_ATTEMPT_TIMEOUT_S = 180.0
 DEFAULT_REPEAT_ERROR_LIMIT = 2
 DEFAULT_MAX_BOUTS = 8
 DEFAULT_MAX_WALL_MINUTES = 90.0
@@ -746,6 +752,7 @@ class BoutReport:
     elapsed_s: float = 0.0
     compact_error: str = ""
     unclear_turns: int = 0
+    attempt_deadline_hits: int = 0
 
 
 def run_tiered_bout(
@@ -755,6 +762,7 @@ def run_tiered_bout(
     *,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     bout_timeout_s: float = DEFAULT_BOUT_TIMEOUT_S,
+    attempt_timeout_s: float = DEFAULT_ATTEMPT_TIMEOUT_S,
     repeat_error_limit: int = DEFAULT_REPEAT_ERROR_LIMIT,
     fg_busy_fn: Optional[Callable[[], bool]] = None,
     wait_fn: Optional[Callable[[float], bool]] = None,
@@ -786,6 +794,7 @@ def run_tiered_bout(
     total_r5_hits = 0
     max_r5_tokens = 0
     total_unclear_turns = 0
+    attempt_deadline_hits = 0
     think_flags: list[bool] = []
     passed = False
     first_try = False
@@ -819,7 +828,11 @@ def run_tiered_bout(
                     out = verify_bout_workspace(verifier, task, work, protect_glob=protect_glob)
                     return out.verified, out.compact_error[:1500]
 
-                per_attempt_budget = max(10.0, breaker.remaining_s())
+                # Per-attempt deadline (checked between turns inside run_battle,
+                # with lookahead) so a stalled attempt stops near its cap and
+                # hands off to the next (think=True) attempt instead of eating
+                # the whole bout budget.
+                per_attempt_budget = max(10.0, min(float(attempt_timeout_s), breaker.remaining_s()))
                 transcript = run_battle(
                     task,
                     str(work),
@@ -839,12 +852,17 @@ def run_tiered_bout(
                     think=use_think,
                     grammar_constrained=bool(tgt.get("grammar_constrained", True)),
                     escalate=escalate,
+                    turn_lookahead=True,
                 )
                 last_transcript = transcript
                 tmeta = getattr(transcript, "_telemetry", {}) or {}
                 total_r5_hits += int(tmeta.get("prefix_cache_hits") or 0)
                 max_r5_tokens = max(max_r5_tokens, int(tmeta.get("prefix_cached_tokens") or 0))
                 total_unclear_turns += int(tmeta.get("unclear_turns") or 0)
+                if tmeta.get("time_budget_exhausted"):
+                    attempt_deadline_hits += 1
+                    log(f"  [{name}] attempt {attempt} hit its {per_attempt_budget:.0f}s deadline "
+                        f"({breaker.remaining_s():.0f}s bout budget left)")
 
                 outcome = verify_bout_workspace(
                     verifier, task, work, protect_glob=protect_glob, transcript=transcript,
@@ -930,6 +948,7 @@ def run_tiered_bout(
                 elapsed_s=round(time.monotonic() - t0, 2),
                 compact_error=bounded_err,
                 unclear_turns=total_unclear_turns,
+                attempt_deadline_hits=attempt_deadline_hits,
             )
     finally:
         if sandbox_root is None:
@@ -1098,6 +1117,7 @@ def run_nightly_v2(
     max_wall_minutes: float = DEFAULT_MAX_WALL_MINUTES,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     bout_timeout_s: float = DEFAULT_BOUT_TIMEOUT_S,
+    attempt_timeout_s: float = DEFAULT_ATTEMPT_TIMEOUT_S,
     repeat_error_limit: int = DEFAULT_REPEAT_ERROR_LIMIT,
     fg_busy_fn: Optional[Callable[[], bool]] = None,
     wait_fn: Optional[Callable[[float], bool]] = None,
@@ -1147,6 +1167,7 @@ def run_nightly_v2(
                 tgt,
                 max_attempts=max_attempts,
                 bout_timeout_s=bout_timeout_s,
+                attempt_timeout_s=attempt_timeout_s,
                 repeat_error_limit=repeat_error_limit,
                 fg_busy_fn=fg_busy_fn,
                 wait_fn=wait_fn,

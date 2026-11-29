@@ -628,3 +628,133 @@ def test_scheduler_and_digest_persist_trip_reason_and_bounded_error(tmp_path, mo
     assert bout_rec["think_flags"] == [False, True]
     assert isinstance(bout_rec["compact_error"], str) and 0 < len(bout_rec["compact_error"]) <= 500
 
+
+
+def _fake_clock(monkeypatch, start: float):
+    """Swap the `time` module seen by battle.py and zoids_v2.py for one whose
+    monotonic() is a hand-advanced clock (everything else is real)."""
+    import time as _real_time
+    from magic_core.magic import battle as battle_mod
+
+    clock = {"t": float(start)}
+    shim = SimpleNamespace(**{k: getattr(_real_time, k) for k in dir(_real_time) if not k.startswith("_")})
+    shim.monotonic = lambda: clock["t"]
+    monkeypatch.setattr(battle_mod, "time", shim)
+    monkeypatch.setattr(zoids_v2, "time", shim)
+    return clock
+
+
+def test_bout_and_attempt_budgets_are_split():
+    assert zoids_v2.DEFAULT_BOUT_TIMEOUT_S == 420.0
+    assert zoids_v2.DEFAULT_ATTEMPT_TIMEOUT_S == 180.0
+    # Attempt 1's cap must leave Attempt 2 (think=True) at least as much room.
+    assert zoids_v2.DEFAULT_BOUT_TIMEOUT_S - zoids_v2.DEFAULT_ATTEMPT_TIMEOUT_S >= zoids_v2.DEFAULT_ATTEMPT_TIMEOUT_S
+    # The nightly timer runs zoid_loop.py without --bout-timeout, so its CLI
+    # defaults are the live budgets -- they must not drift back to 180/none.
+    import re
+    src = (Path(__file__).resolve().parents[1] / "zoid_loop.py").read_text(encoding="utf-8")
+    assert re.search(r'"--bout-timeout", type=float, default=420\.0', src)
+    assert re.search(r'"--attempt-timeout", type=float, default=180\.0', src)
+    assert "attempt_timeout_s=args.attempt_timeout" in src
+
+
+def test_attempt1_deadline_hands_off_to_think_attempt2(tmp_path, monkeypatch):
+    """A stalled Attempt 1 (think=False, 70s turns that never fix anything)
+    must stop near the 180s per-attempt deadline -- with lookahead, before a
+    turn that would overrun it -- and hand off to Attempt 2 (think=True),
+    instead of eating the whole bout budget and tripping `timeout` before the
+    repair attempt runs (graph-paths / csv-report, 2026-11-29)."""
+    import time as _real_time
+
+    store = Store(tmp_path / "store")
+    repo = _make_buggy_repo(tmp_path / "repo")
+    clock = _fake_clock(monkeypatch, _real_time.monotonic())
+    t_start = clock["t"]
+    calls: list[dict] = []
+    logs: list[str] = []
+
+    class _SlowThenThinkModel:
+        name = "gemma4-26b-a4b"
+
+        def complete(self, messages, system=None, max_tokens=4096, grammar=None, think=None):
+            calls.append({"think": bool(think), "t": clock["t"] - t_start})
+            if not think:
+                clock["t"] += 70.0  # each Attempt 1 turn burns 70s and only reads
+                return ModelReply(text='ACTION: read_file\n```json\n{"path": "mod.py"}\n```', meta={})
+            clock["t"] += 20.0
+            if any("AUTO-CHECK after your edit (all green)" in m.get("content", "") for m in messages):
+                return ModelReply(text="DONE\nFixed add() to return a + b.", meta={})
+            return ModelReply(
+                text='ACTION: edit_file\n```json\n{"path": "mod.py", "search": "return a - b", "replace": "return a + b"}\n```',
+                meta={},
+            )
+
+    tgt = {
+        "name": "slow-mod",
+        "repo": repo,
+        "verifier": PytestVerifier(),
+        "step_budget": 10,
+        "phase_gate": False,
+        "grammar_constrained": False,
+        "task": Task(id="slow", prompt="Fix add in mod.py", verify_cmd="python -m pytest -q"),
+    }
+    report = zoids_v2.run_tiered_bout(store, _SlowThenThinkModel(), tgt, max_attempts=3, log=logs.append)
+
+    a1 = [c for c in calls if not c["think"]]
+    a2 = [c for c in calls if c["think"]]
+    # Attempt 1: turns at t=0 and t=70; a 3rd turn (140 + 70 > 180) is refused.
+    assert len(a1) == 2
+    assert a2, "Attempt 2 (think=True) never ran -- Attempt 1 starved it"
+    assert a2[0]["t"] <= zoids_v2.DEFAULT_ATTEMPT_TIMEOUT_S  # handed off at ~140s, not 210s+
+    assert report.attempt_think_flags == [False, True]
+    assert report.passed and report.repaired and not report.first_try
+    assert not report.circuit_breaker_tripped and report.trip_reason == ""
+    assert report.attempt_deadline_hits == 1
+    assert any("attempt 1 hit its 180s deadline" in m for m in logs)
+
+
+def test_per_attempt_cap_never_exceeds_remaining_bout_budget(tmp_path, monkeypatch):
+    """The per-attempt cap is min(attempt_timeout, bout remaining): with a
+    tight total bout budget, the bout still trips `timeout` cleanly instead
+    of granting a full attempt window it does not have."""
+    import time as _real_time
+
+    store = Store(tmp_path / "store")
+    repo = _make_buggy_repo(tmp_path / "repo")
+    clock = _fake_clock(monkeypatch, _real_time.monotonic())
+    seen_budgets: list[float] = []
+    real_run_battle = zoids_v2.run_battle
+
+    def _spy(*a, **kw):
+        seen_budgets.append(kw["time_budget_s"])
+        assert kw.get("turn_lookahead") is True
+        return real_run_battle(*a, **kw)
+
+    monkeypatch.setattr(zoids_v2, "run_battle", _spy)
+
+    class _SlowModel:
+        name = "gemma4-26b-a4b"
+
+        def complete(self, messages, system=None, max_tokens=4096, grammar=None, think=None):
+            clock["t"] += 60.0
+            return ModelReply(text='ACTION: read_file\n```json\n{"path": "mod.py"}\n```', meta={})
+
+    tgt = {
+        "name": "tight-mod",
+        "repo": repo,
+        "verifier": PytestVerifier(),
+        "step_budget": 10,
+        "phase_gate": False,
+        "grammar_constrained": False,
+        "task": Task(id="tight", prompt="Fix add in mod.py", verify_cmd="python -m pytest -q"),
+    }
+    report = zoids_v2.run_tiered_bout(
+        store, _SlowModel(), tgt, max_attempts=3, bout_timeout_s=200.0, attempt_timeout_s=180.0,
+        repeat_error_limit=5,
+    )
+    assert seen_budgets[0] == 180.0
+    assert all(b <= 200.0 for b in seen_budgets)
+    if len(seen_budgets) > 1:
+        assert seen_budgets[1] < 180.0  # only what is left of the 200s bout
+    assert not report.passed
+    assert report.circuit_breaker_tripped and report.trip_reason == "timeout"

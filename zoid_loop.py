@@ -678,7 +678,10 @@ def main() -> None:
     ap.add_argument("--rounds", type=int, default=100)
     ap.add_argument("--max-bouts", type=int, default=8)
     ap.add_argument("--max-attempts", type=int, default=3)
-    ap.add_argument("--bout-timeout", type=float, default=180.0)
+    # Defaults mirror zoids_v2.DEFAULT_BOUT_TIMEOUT_S / DEFAULT_ATTEMPT_TIMEOUT_S --
+    # the nightly timer passes neither flag, so these ARE the live budgets.
+    ap.add_argument("--bout-timeout", type=float, default=420.0)
+    ap.add_argument("--attempt-timeout", type=float, default=180.0)
     ap.add_argument("--model", type=str, default=None)
     ap.add_argument("--v2", action="store_true", help="Run Zoids v2 adaptive tiered loop")
     ap.add_argument("--legacy", action="store_true", help="Force legacy round-robin loop")
@@ -725,6 +728,7 @@ def main() -> None:
             max_wall_minutes=args.minutes,
             max_attempts=args.max_attempts,
             bout_timeout_s=args.bout_timeout,
+            attempt_timeout_s=args.attempt_timeout,
             log=log,
         )
         if digest.get("bouts_attempted", 0) > 0:

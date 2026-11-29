@@ -711,7 +711,8 @@ def run_battle(task: Task, repo_path: str, model: Model,
                static_system: bool = False,
                prior_failure: str = "",
                think: bool = False,
-               escalate=None) -> Transcript:
+               escalate=None,
+               turn_lookahead: bool = False) -> Transcript:
     """on_done: optional `() -> (passed: bool, signal: str)` run when the
     agent says DONE -- False rejects the DONE and feeds the signal back.
     lessons: one-line takeaways from past lost battles on similar tasks
@@ -893,10 +894,24 @@ def run_battle(task: Task, repo_path: str, model: Model,
     _prefix_cached_tokens = 0
     _unclear_turns = 0
     _is_gemma4 = _is_channel_thought_model(model)
+    # turn_lookahead (opt-in, Zoids v2): also stop BEFORE a turn that the
+    # previous turn's duration says would overrun the budget. The plain check
+    # only fires between turns, so one slow final turn could overrun by 100s+
+    # (graph-paths ran 286s on a 180s budget) and starve the next attempt.
+    _time_budget_hit = False
+    _turn_t0: Optional[float] = None
+    _last_turn_s = 0.0
     for _ in range(step_budget):
-        if time.monotonic() - _start > time_budget_s:
+        _now = time.monotonic()
+        if _turn_t0 is not None:
+            _last_turn_s = _now - _turn_t0
+        _elapsed = _now - _start
+        if _elapsed > time_budget_s or (
+                turn_lookahead and _last_turn_s > 0 and _elapsed + _last_turn_s > time_budget_s):
             transcript.final_message = "(gave up: time budget exhausted)"
+            _time_budget_hit = True
             break
+        _turn_t0 = _now
         # Keep the running transcript inside n_ctx (HARNESS-SURVEY #7):
         # fold older turns before they push the task + plan off the front.
         messages, _folded = _condense_messages(messages)
@@ -1237,5 +1252,6 @@ def run_battle(task: Task, repo_path: str, model: Model,
         "think": bool(think),
         "static_system": bool(static_system),
         "unclear_turns": _unclear_turns,
+        "time_budget_exhausted": _time_budget_hit,
     }
     return transcript
