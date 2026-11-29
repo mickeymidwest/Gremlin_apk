@@ -683,6 +683,89 @@ def create_app(
         ok, summary, checks = _res.doctor_report(str(project_root))
         return jsonify({"ok": ok, "summary": summary, "checks": checks})
 
+    # ---- On-demand Zoids battles (Settings -> Start / Stop Battle) -------
+    # magic.service stays up (unlike the 4 AM run, which heavy.sh stops it
+    # for) so the phone keeps its connection and its Stop button. See
+    # magic_core/zoids_runner.py for the gate / unload / subprocess model.
+    from . import zoids_runner as _zr
+
+    def _zoids_unload_gpu() -> None:
+        from .magic import vram as _vram_mod
+        run_coro(loop, _vram_mod.ensure_only(registry, None), timeout=90.0)
+
+    def _zoids_vram_used() -> Optional[float]:
+        from .magic import zoids_v2 as _zv2
+        return _zv2.sample_vram_used_mb()
+
+    zoids_manual = _zr.ManualRunner(project_root, unload_gpu=_zoids_unload_gpu,
+                                    vram_used_mb=_zoids_vram_used)
+    app.config["ZOIDS_MANUAL_RUNNER"] = zoids_manual
+
+    def _zoids_payload(**extra) -> dict:
+        out = _zr.status_payload(project_root, state_store=state_store, runner=zoids_manual)
+        out.update(extra)
+        return out
+
+    @app.route("/zoids/status", methods=["GET"])
+    def zoids_status():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        return jsonify(_zoids_payload())
+
+    @app.route("/zoids/schedule", methods=["POST"])
+    def zoids_schedule():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        body = request.get_json(silent=True) or {}
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            return jsonify({"ok": False, "error": "body must be {\"enabled\": true|false}"}), 400
+        state_store.set_zoids_schedule_enabled(enabled)
+        return jsonify(_zoids_payload())
+
+    @app.route("/zoids/start", methods=["POST"])
+    def zoids_start():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        body = request.get_json(silent=True) or {}
+        max_bouts = body.get("max_bouts")
+        if max_bouts is not None and (isinstance(max_bouts, bool) or not isinstance(max_bouts, int)):
+            return jsonify({"ok": False, "error": "max_bouts must be an integer"}), 400
+        if state_machine.state.value != "idle":
+            return jsonify(_zoids_payload(ok=False, error="Magic is busy with a request -- try again when it finishes")), 409
+        try:
+            started = zoids_manual.start(max_bouts=max_bouts)
+        except _zr.BattleAlreadyRunning as e:
+            return jsonify(_zoids_payload(ok=False, error=str(e))), 409
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        except Exception as e:  # unload / spawn failure: gate already cleared
+            return jsonify(_zoids_payload(ok=False, error=f"could not start battle: {type(e).__name__}: {e}")), 500
+        return jsonify(_zoids_payload(started=started))
+
+    @app.route("/zoids/stop", methods=["POST"])
+    def zoids_stop():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        result = zoids_manual.stop()
+        return jsonify(_zoids_payload(stop=result))
+
+    def _zoids_chat_gate():
+        """Chat while a manual battle owns the GPU -> a clean busy reply
+        instead of contending for VRAM. Also records the user's chat time
+        for the 4 AM active-chat guard."""
+        try:
+            state_store.note_user_chat()
+        except Exception:
+            pass
+        if _zr.battle_running():
+            return jsonify({"error": _zr.BUSY_MESSAGE, "busy": "zoids_battle"}), 409
+        return None
+
     @app.route("/battles/status", methods=["GET"])
     def battles_status():
         auth_error = _check_auth()
@@ -1752,6 +1835,10 @@ def create_app(
         if auth_error:
             return auth_error
 
+        _zgate = _zoids_chat_gate()
+        if _zgate is not None:
+            return _zgate
+
         body = request.get_json(silent=True) or {}
         message = body.get("message", "").strip()
         if _is_override_end_msg(message):
@@ -2423,6 +2510,10 @@ def create_app(
         auth_error = _check_auth()
         if auth_error:
             return auth_error
+
+        _zgate = _zoids_chat_gate()
+        if _zgate is not None:
+            return _zgate
 
         body = request.get_json(silent=True) or {}
         raw_msg = body.get("message", "").strip()

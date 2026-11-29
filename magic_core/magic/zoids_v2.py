@@ -14,9 +14,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Optional, Sequence
 
@@ -40,6 +42,72 @@ DEFAULT_MAX_BOUTS = 8
 DEFAULT_MAX_WALL_MINUTES = 90.0
 
 MAX_DISTILLED_SKILLS = 40
+
+
+# ---------------------------------------------------------------------------
+# Graceful SIGTERM (Stop Battle from the app)
+# ---------------------------------------------------------------------------
+# SIGTERM ends the in-flight bout by raising ZoidStopRequested -- a
+# BaseException, so the harness's many `except Exception` blocks can't swallow
+# it, while `finally:` sandbox cleanup and subprocess.run's kill-on-exception
+# still run. Writes that must not be torn (scheduler JSON, digest JSONL,
+# exemplars, live status) run inside _stop_shield(): a SIGTERM there is
+# deferred to the end of the shielded block. A second SIGTERM only re-sets
+# the flag, so the partial-digest write itself can't be interrupted.
+
+class ZoidStopRequested(BaseException):
+    """Raised (from the SIGTERM handler) to end the active bout early."""
+
+
+_STOP: dict[str, Any] = {"requested": False, "shield": 0, "pending": False}
+
+
+def stop_requested() -> bool:
+    return bool(_STOP["requested"])
+
+
+def _reset_stop_state() -> None:
+    _STOP.update(requested=False, shield=0, pending=False)
+
+
+@contextmanager
+def _stop_shield():
+    _STOP["shield"] += 1
+    try:
+        yield
+    finally:
+        _STOP["shield"] -= 1
+    if _STOP["pending"] and _STOP["shield"] == 0:
+        _STOP["pending"] = False
+        raise ZoidStopRequested()
+
+
+def _shielded_call(fn: Callable[..., Any], *a: Any, **kw: Any) -> Any:
+    with _stop_shield():
+        return fn(*a, **kw)
+
+
+def _sigterm_handler(signum, frame) -> None:  # noqa: ARG001
+    first = not _STOP["requested"]
+    _STOP["requested"] = True
+    if not first:
+        return
+    if _STOP["shield"] > 0:
+        _STOP["pending"] = True
+        return
+    raise ZoidStopRequested()
+
+
+def _live(root: Any, **fields: Any) -> None:
+    """Best-effort live progress (data/magic/zoids_live_status.json)."""
+    try:
+        from .. import zoids_runner as _zr
+        with _stop_shield():
+            _zr.write_live_status(root, **fields)
+    except ZoidStopRequested:
+        raise
+    except Exception:
+        pass
 MAX_SKILL_PURPOSE_CHARS = 120
 MAX_SKILL_STEP_CHARS = 120
 MAX_SKILL_STEPS = 5
@@ -896,7 +964,8 @@ def run_tiered_bout(
             exemplar_saved = False
             distilled_name: Optional[str] = None
             if passed and last_outcome is not None and last_transcript is not None:
-                ex = harvest_verified_exemplar(
+                ex = _shielded_call(
+                    harvest_verified_exemplar,
                     store.root,
                     task=task,
                     category=cat,
@@ -910,7 +979,8 @@ def run_tiered_bout(
                 )
                 exemplar_saved = bool(ex.get("saved") and not ex.get("duplicate"))
                 if repaired:
-                    sk = distill_verified_repair_skill(
+                    sk = _shielded_call(
+                        distill_verified_repair_skill,
                         store,
                         task=task,
                         category=cat,
@@ -1122,6 +1192,7 @@ def run_nightly_v2(
     fg_busy_fn: Optional[Callable[[], bool]] = None,
     wait_fn: Optional[Callable[[float], bool]] = None,
     log: Callable[[str], None] = lambda *_: None,
+    install_signal_handlers: bool = True,
 ) -> dict[str, Any]:
     """Run one budgeted Zoids v2 session across adaptively scheduled targets."""
     sched = load_scheduler_state(store)
@@ -1141,6 +1212,18 @@ def run_nightly_v2(
 
     reports: list[BoutReport] = []
     stop_file = Path(store.root) / "data" / "zoid_stop"
+    _reset_stop_state()
+    prev_handler = None
+    if install_signal_handlers and threading.current_thread() is threading.main_thread():
+        try:
+            prev_handler = signal.signal(signal.SIGTERM, _sigterm_handler)
+        except (ValueError, OSError):
+            prev_handler = None
+    stopped_early = False
+    n_passed = n_failed = 0
+    _live(store.root, running=True, pid=os.getpid(), source=os.environ.get("ZOID_SOURCE", "nightly"),
+          started_at=time.time(), current_bout=0, total_bouts=len(ordered), current_target="",
+          passed=0, failed=0, stop_requested=False, stopped_early=False, finished_at=None)
     # Nightly Zoids are LOCAL-ONLY unless BOTH cloud_coding_config.allow_zoids
     # is true AND ZOID_ALLOW_CLOUD=1 is set (zoid_escalator returns None otherwise).
     try:
@@ -1151,7 +1234,11 @@ def run_nightly_v2(
     if _zoid_escalator is not None:
         log("cloud assist ENABLED for this Zoids session (allow_zoids + ZOID_ALLOW_CLOUD=1)")
 
-    for tgt in ordered:
+    try:
+      for bout_idx, tgt in enumerate(ordered, 1):
+        if _STOP["requested"]:
+            stopped_early = True
+            break
         if stop_file.exists():
             log("stop file present -- halting zoids v2 session")
             stop_file.unlink(missing_ok=True)
@@ -1160,6 +1247,8 @@ def run_nightly_v2(
             log("nightly wall budget exhausted -- halting cleanly")
             break
         yield_if_foreground_busy(fg_busy_fn=fg_busy_fn, wait_fn=wait_fn, log=log)
+        _live(store.root, current_bout=bout_idx,
+              current_target=str(tgt.get("name") or getattr(tgt.get("task"), "id", "")))
         try:
             rep = run_tiered_bout(
                 store,
@@ -1175,7 +1264,10 @@ def run_nightly_v2(
                 escalate=_zoid_escalator,
             )
             reports.append(rep)
-            update_scheduler_target(
+            n_passed += 1 if rep.passed else 0
+            n_failed += 0 if rep.passed else 1
+            _shielded_call(
+                update_scheduler_target,
                 store,
                 rep.target_name,
                 category=rep.category,
@@ -1185,12 +1277,18 @@ def run_nightly_v2(
                 trip_reason=rep.trip_reason,
                 last_error=rep.compact_error,
             )
+            _live(store.root, passed=n_passed, failed=n_failed)
             v_cur = sample_vram_used_mb()
             if v_cur is not None:
                 vram_samples.append(v_cur)
         except QuotaExhausted as qe:
             log(f"quota exhausted -- halting zoids v2 cleanly: {qe}")
             break
+    except ZoidStopRequested:
+        stopped_early = True
+    if stopped_early or _STOP["requested"]:
+        stopped_early = True
+        log(f"SIGTERM -- stopped early after {len(reports)} completed bout(s); writing partial digest")
 
     swap_after = sample_swap_used_mb()
     swap_delta = (
@@ -1231,7 +1329,19 @@ def run_nightly_v2(
         "peak_vram_mb": peak_vram,
         "swap_delta_mb": swap_delta,
         "bouts": [asdict(r) for r in reports],
+        "stopped_early": stopped_early,
+        "source": os.environ.get("ZOID_SOURCE", "nightly"),
     }
-    write_battle_digest(store.root, digest)
+    _STOP["requested"] = True  # any SIGTERM from here on only sets the flag
+    with _stop_shield():
+        write_battle_digest(store.root, digest)
+    _live(store.root, running=False, passed=n_passed, failed=n_failed, current_target="",
+          stop_requested=stopped_early, stopped_early=stopped_early, finished_at=time.time())
+    if prev_handler is not None:
+        try:
+            signal.signal(signal.SIGTERM, prev_handler)
+        except (ValueError, OSError):
+            pass
+    _reset_stop_state()
     log(format_morning_digest(digest))
     return digest

@@ -154,4 +154,60 @@ object ZoidsJsonParser {
         )
         return item to counts
     }
+
+    /** `GET /zoids/status` (also the body of /zoids/schedule, /start, /stop). */
+    fun parseZoidsStatus(rawJson: String): ZoidsLiveStatus {
+        val f = SseParser.parseFlatObject(rawJson)
+        fun int(k: String) = f[k]?.toDoubleOrNull()?.toInt() ?: 0
+        return ZoidsLiveStatus(
+            running = f["running"] == "true",
+            source = optNullableString(f, "source") ?: "",
+            currentBout = int("current_bout"),
+            totalBouts = int("total_bouts"),
+            currentTarget = optNullableString(f, "current_target") ?: "",
+            passed = int("passed"),
+            failed = int("failed"),
+            elapsedS = optNullableDouble(f, "elapsed_s"),
+            stopRequested = f["stop_requested"] == "true",
+            scheduleEnabled = f["schedule_enabled"] != "false",   // absent -> default ON
+            pauseMode = optNullableString(f, "pause_mode") ?: "active",
+            pausedUntil = optNullableString(f, "paused_until"),
+            guardMinutes = optNullableDouble(f, "active_chat_guard_min")?.toInt() ?: 15,
+            lastDigestSummary = optNullableString(f, "last_digest_summary") ?: "",
+            error = optNullableString(f, "error") ?: "",
+        )
+    }
+
+    /** Inline status under the Start/Stop button. */
+    fun liveStatusLine(st: ZoidsLiveStatus): String {
+        if (!st.running) return "Idle"
+        if (st.stopRequested) return "Stopping\u2026"
+        val bout = if (st.totalBouts > 0) "bout ${maxOf(st.currentBout, 1)}/${st.totalBouts}" else "bout ${maxOf(st.currentBout, 1)}"
+        val tgt = if (st.currentTarget.isNotEmpty()) " \u2014 ${st.currentTarget}" else ""
+        val src = if (st.source == "nightly") " (4 AM run)" else ""
+        return "Running $bout$tgt (${st.passed} passed)$src"
+    }
+
+    fun scheduleSubtitle(st: ZoidsLiveStatus): String = when {
+        st.pauseMode == "skip_tonight" -> "Skipping the next run (until ${st.pausedUntil ?: "24h"})"
+        else -> "Skips automatically if you chatted in the last ${st.guardMinutes} min"
+    }
 }
+
+data class ZoidsLiveStatus(
+    val running: Boolean,
+    val source: String,
+    val currentBout: Int,
+    val totalBouts: Int,
+    val currentTarget: String,
+    val passed: Int,
+    val failed: Int,
+    val elapsedS: Double?,
+    val stopRequested: Boolean,
+    val scheduleEnabled: Boolean,
+    val pauseMode: String,
+    val pausedUntil: String?,
+    val guardMinutes: Int,
+    val lastDigestSummary: String,
+    val error: String,
+)

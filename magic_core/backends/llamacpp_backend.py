@@ -348,6 +348,12 @@ class LlamaCppBackend(ModelBackend):
         returning and the actual inference call reading it)."""
         if self._llm is not None:
             return
+        if self.n_gpu_layers != 0:
+            # A server-managed Zoids battle owns the GPU: refuse to pull a
+            # model back onto the card (process-local gate; the battle
+            # subprocess itself is unaffected). See magic_core/zoids_runner.py.
+            from .. import zoids_runner as _zr
+            _zr.check_gpu_gate()
         if Llama is None:
             raise RuntimeError(
                 "llama-cpp-python is not installed. Run: "

@@ -121,3 +121,5 @@ data/skills/.trash/
 
 # Cloud coding provider key vault (chmod 0600; never commit)
 data/magic/provider_keys.json
+# Live Zoids battle progress (runtime, rewritten every bout; see magic_core/zoids_runner.py)
+data/magic/zoids_live_status.json

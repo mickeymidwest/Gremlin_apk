@@ -684,6 +684,9 @@ def main() -> None:
     ap.add_argument("--attempt-timeout", type=float, default=180.0)
     ap.add_argument("--model", type=str, default=None)
     ap.add_argument("--v2", action="store_true", help="Run Zoids v2 adaptive tiered loop")
+    ap.add_argument("--no-commit", action="store_true",
+                    help="Don't git commit/push learned skills afterwards (manual runs from the app; "
+                         "the next nightly run commits them)")
     ap.add_argument("--legacy", action="store_true", help="Force legacy round-robin loop")
     args = ap.parse_args()
 
@@ -731,7 +734,7 @@ def main() -> None:
             attempt_timeout_s=args.attempt_timeout,
             log=log,
         )
-        if digest.get("bouts_attempted", 0) > 0:
+        if digest.get("bouts_attempted", 0) > 0 and not args.no_commit:
             commit_progress(int(digest.get("round") or 1), log)
         return
 

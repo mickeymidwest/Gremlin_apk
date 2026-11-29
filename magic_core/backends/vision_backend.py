@@ -86,6 +86,8 @@ class VisionBackend(ModelBackend):
         """Caller must already hold self._lock."""
         if self._llm is not None:
             return
+        from .. import zoids_runner as _zr
+        _zr.check_gpu_gate()  # a server-managed Zoids battle owns the GPU
 
         def _load():
             from llama_cpp import Llama

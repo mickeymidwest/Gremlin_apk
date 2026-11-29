@@ -1835,6 +1835,11 @@ class MagicClient(private val prefs: SharedPreferences, private val appContext: 
         val stream = if (responseCode in 200..299) connection.inputStream else connection.errorStream
         val json = JSONObject(stream.bufferedReader().use { it.readText() })
 
+        if (responseCode == 409 && json.optString("busy") == "zoids_battle") {
+            // A Zoids battle owns the desktop GPU: show the server's busy note
+            // instead of throwing, which would fall through to away-mode (cloud).
+            return DesktopReply(json.optString("error", "Zoids battle is running"), null, "zoids")
+        }
         if (responseCode !in 200..299) {
             throw RuntimeException(json.optString("error", "HTTP $responseCode"))
         }
@@ -1980,6 +1985,36 @@ class MagicClient(private val prefs: SharedPreferences, private val appContext: 
         val (raw, err) = requestDesktopRaw("POST", "/battles/pause", body)
         if (raw == null) return null to err
         return ZoidsJsonParser.parseBattleStatus(raw) to null
+    }
+
+    // ---- Zoids on-demand battles (GET /zoids/status, POST schedule/start/stop)
+
+    fun getZoidsStatus(): Pair<ZoidsLiveStatus?, String?> {
+        val (raw, err) = requestDesktopRaw("GET", "/zoids/status")
+        if (raw == null) return null to err
+        return ZoidsJsonParser.parseZoidsStatus(raw) to null
+    }
+
+    fun setZoidsSchedule(enabled: Boolean): Pair<ZoidsLiveStatus?, String?> {
+        val (raw, err) = requestDesktopRaw("POST", "/zoids/schedule", JSONObject().put("enabled", enabled))
+        if (raw == null) return null to err
+        return ZoidsJsonParser.parseZoidsStatus(raw) to null
+    }
+
+    fun startZoidsBattle(maxBouts: Int? = null): Pair<ZoidsLiveStatus?, String?> {
+        val body = JSONObject()
+        if (maxBouts != null) body.put("max_bouts", maxBouts)
+        // Start unloads the GPU models first -- allow for that.
+        val (raw, err) = requestDesktopRaw("POST", "/zoids/start", body, readTimeoutMs = 120_000)
+        if (raw == null) return null to err
+        return ZoidsJsonParser.parseZoidsStatus(raw) to null
+    }
+
+    fun stopZoidsBattle(): Pair<ZoidsLiveStatus?, String?> {
+        // SIGTERM + up to 10s grace + SIGKILL + VRAM release wait.
+        val (raw, err) = requestDesktopRaw("POST", "/zoids/stop", JSONObject(), readTimeoutMs = 45_000)
+        if (raw == null) return null to err
+        return ZoidsJsonParser.parseZoidsStatus(raw) to null
     }
 
     fun getSkills(status: String = "all", query: String = ""): Pair<SkillsListResult?, String?> {

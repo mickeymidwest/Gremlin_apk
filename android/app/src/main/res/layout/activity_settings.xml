@@ -349,44 +349,76 @@
                     android:alpha="0.82"
                     android:layout_marginBottom="10dp" />
 
+                <!-- Auto 4 AM Schedule (replaces the old Active / Paused pills) -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:orientation="horizontal"
-                    android:layout_marginBottom="12dp">
+                    android:gravity="center_vertical"
+                    android:layout_marginBottom="8dp">
 
-                    <Button
-                        android:id="@+id/battles_mode_active"
-                        android:textColor="@color/pill_text"
+                    <LinearLayout
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:minHeight="38dp"
-                        android:textSize="12sp"
-                        android:layout_marginEnd="6dp"
-                        android:text="Active" />
+                        android:orientation="vertical">
 
-                    <Button
-                        android:id="@+id/battles_mode_skip"
-                        android:textColor="@color/pill_text"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:minHeight="38dp"
-                        android:textSize="12sp"
-                        android:layout_marginEnd="6dp"
-                        android:text="Skip 24h" />
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Auto 4 AM Schedule"
+                            android:textColor="@color/magic_text_primary"
+                            android:textSize="14sp" />
 
-                    <Button
-                        android:id="@+id/battles_mode_paused"
-                        android:textColor="@color/pill_text"
-                        android:layout_width="0dp"
+                        <TextView
+                            android:id="@+id/battles_schedule_subtitle"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Skips automatically if you chatted in the last 15 min"
+                            android:textColor="@color/magic_text_primary"
+                            android:alpha="0.72"
+                            android:textSize="11sp" />
+                    </LinearLayout>
+
+                    <com.google.android.material.switchmaterial.SwitchMaterial
+                        android:id="@+id/battles_schedule_switch"
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:minHeight="38dp"
-                        android:textSize="12sp"
-                        android:text="Paused" />
+                        android:contentDescription="Auto 4 AM Schedule" />
                 </LinearLayout>
+
+                <Button
+                    android:id="@+id/battles_mode_skip"
+                    android:textColor="@color/pill_text"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:minHeight="36dp"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="14dp"
+                    android:textSize="12sp"
+                    android:layout_marginBottom="10dp"
+                    android:text="Skip next run" />
+
+                <Button
+                    android:id="@+id/battles_start_stop"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="44dp"
+                    android:textStyle="bold"
+                    android:textSize="14sp"
+                    android:background="@drawable/bg_btn_primary"
+                    android:textColor="@color/magic_bg"
+                    android:text="Start Battle Now" />
+
+                <TextView
+                    android:id="@+id/battles_live_status"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Idle"
+                    android:textColor="@color/magic_text_primary"
+                    android:textSize="12sp"
+                    android:layout_marginTop="6dp"
+                    android:layout_marginBottom="12dp" />
 
                 <Button
                     android:id="@+id/open_skills_manager_button"

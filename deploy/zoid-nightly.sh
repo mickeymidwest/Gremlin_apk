@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Overnight: run the Zoids Battle v2 loop once the desktop server is idle.
-# Pre-flight idle-guard defers up to 60m if the user is actively chatting;
+# Skips immediately (exit 0, magic.service untouched) when the Settings Auto
+# 4 AM Schedule is OFF/paused, a manual battle is running, or the user chatted
+# in the last ZOID_ACTIVE_CHAT_GUARD_MIN (15) minutes. The idle-guard then
+# defers up to 60m for any other in-flight work;
 # `scripts/heavy.sh --gpu` stops magic.service + timers cleanly for VRAM and
 # restores them automatically when the run finishes.
 #
@@ -9,7 +12,10 @@
 #               /home/mickey/Downloads/gremlin/deploy/zoid-nightly.sh
 # Stop it early:  touch /home/mickey/Downloads/gremlin/data/zoid_stop
 set -u
-cd /home/mickey/Downloads/gremlin
+ROOT="${ZOID_ROOT:-/home/mickey/Downloads/gremlin}"
+cd "$ROOT" || exit 1
+PY="${ZOID_PYTHON:-venv/bin/python}"
+export PYTHONPATH="${ZOID_PYTHONPATH:-$ROOT}${PYTHONPATH:+:$PYTHONPATH}"
 
 MINUTES="${ZOID_MAX_WALL_MINUTES:-${ZOID_MINUTES:-45}}"
 MAX_BOUTS="${ZOID_MAX_BOUTS:-8}"
@@ -22,45 +28,45 @@ mkdir -p data/zoid
 exec >>"$LOG" 2>&1
 echo "==================== $(date) start (bouts=${MAX_BOUTS}, wall=${MINUTES}m, min_idle=${MIN_IDLE_S}s) ===================="
 
-# Pre-flight app pause check before touching magic.service or running idle checks
 TOKEN_VAL="${MAGIC_TOKEN:-}"
 if [ -z "$TOKEN_VAL" ] && [ -r "data/server_token.txt" ]; then
   TOKEN_VAL="$(tr -d '\r\n' < data/server_token.txt 2>/dev/null || true)"
 fi
 
-APP_PAUSED="0"
-if systemctl --user is-active --quiet magic.service 2>/dev/null; then
-  PAUSE_JSON=""
-  if [ -n "$TOKEN_VAL" ]; then
-    PAUSE_JSON="$(curl -fsS --max-time 5 -H "Authorization: Bearer $TOKEN_VAL" http://127.0.0.1:8765/status 2>/dev/null || true)"
-  else
-    PAUSE_JSON="$(curl -fsS --max-time 5 http://127.0.0.1:8765/status 2>/dev/null || true)"
-  fi
-  if [ -n "$PAUSE_JSON" ]; then
-    APP_PAUSED="$(venv/bin/python -c '
-import json, sys
+# Pre-flight (SQLite only -- runs BEFORE systemctl/curl/heavy.sh, so a skip
+# never touches magic.service): Settings' Auto 4 AM Schedule switch / app
+# pause, a manual battle already running, and the active-chat guard (user
+# chatted within ZOID_ACTIVE_CHAT_GUARD_MIN minutes, default 15).
+# A preflight error falls through to "run" (the old idle-guard still applies).
+PREFLIGHT="$("$PY" -c '
+import sys
 try:
-    d = json.loads(sys.stdin.read())
-    print("1" if d.get("battles", {}).get("paused") else "0")
-except Exception:
-    print("0")
-' <<<"$PAUSE_JSON" 2>/dev/null || echo "0")"
-  fi
-fi
+    from magic_core import zoids_runner
+    d, why = zoids_runner.nightly_preflight(sys.argv[1])
+    print(d + " " + why)
+except Exception as e:
+    print("run preflight-error " + type(e).__name__)
+' "$ROOT" 2>/dev/null || echo "run preflight-error")"
+DECISION="${PREFLIGHT%% *}"
+DETAIL="${PREFLIGHT#* }"
+case "$DECISION" in
+  schedule_disabled)
+    echo "[zoid-nightly] skipped: schedule disabled (${DETAIL})"
+    echo "==================== $(date) skipped (schedule disabled) ===================="
+    exit 0 ;;
+  already_running)
+    echo "[zoid-nightly] skipped: ${DETAIL}"
+    echo "==================== $(date) skipped (battle already running) ===================="
+    exit 0 ;;
+  user_active)
+    echo "[zoid-nightly] skipped: user active in chat (${DETAIL})"
+    echo "==================== $(date) skipped (user active in chat) ===================="
+    exit 0 ;;
+esac
+echo "-- [preflight] ${PREFLIGHT} --"
 
-if [ "$APP_PAUSED" = "0" ] && [ -z "${PAUSE_JSON:-}" ]; then
-  APP_PAUSED="$(venv/bin/python -c '
-try:
-    from magic_core.state_db import get_state_db
-    print("1" if get_state_db(".").get_battles_pause().get("paused") else "0")
-except Exception:
-    print("0")
-' 2>/dev/null || echo "0")"
-fi
-
-if [ "$APP_PAUSED" = "1" ]; then
-  echo "[zoid-nightly] Paused from app; skipping run."
-  echo "==================== $(date) skipped (app paused) ===================="
+if [ "${ZOID_DRY_RUN:-0}" = "1" ]; then
+  echo "[zoid-nightly] dry-run: would start battle"
   exit 0
 fi
 
@@ -80,7 +86,7 @@ if systemctl --user is-active --quiet magic.service 2>/dev/null; then
       break
     fi
 
-    CHECK_OUT="$(venv/bin/python -c '
+    CHECK_OUT="$("$PY" -c '
 import json, sys
 try:
     d = json.loads(sys.stdin.read())
