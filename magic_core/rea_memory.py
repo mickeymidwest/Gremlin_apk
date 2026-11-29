@@ -224,7 +224,7 @@ def image_mime(path: str | os.PathLike) -> str:
             ".tif": "image/tiff", ".tiff": "image/tiff", ".heic": "image/heic"}.get(ext, "image/jpeg")
 
 
-OCR_VERSION = 3            # bump to invalidate cached OCR when the pipeline changes
+OCR_VERSION = 4            # bump to invalidate cached OCR when the pipeline changes
 OCR_MIN_EDGE = 1400        # small images are upscaled to about this before tesseract
 VISION_MAX_EDGE = 1024     # longest edge of the copy a NATIVE vision model sees
 VISION_FALLBACK_MAX_EDGE = 896   # ...and the swap-in fallback VLM (CPU CLIP: tokens are slow)
@@ -279,9 +279,13 @@ def clean_ocr_line(line: str, *, strict: bool = True) -> str:
     letters = [c for c in t if c.isalpha()]
     upper = sum(c.isupper() for c in letters)
     words = re.findall(r"[A-Za-z]{3,}", t)
-    if any(c.isdigit() for c in t) and alnum >= 2:
+    tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9/._-]*", t)
+    # a code/number line needs one real token (JSD-3001, 380-3001, 2402) --
+    # not '7t', '3i%', '5o 8' speckle
+    if any(c.isdigit() for c in t) and any(len(tk) >= 3 and any(c.isdigit() for c in tk) for tk in tokens):
         return t
-    if letters and upper / len(letters) >= 0.7 and len(letters) >= 2:
+    # a label line needs a 3+ letter uppercase word (USB, AUX, OFF) -- not 'TP', 'VA'
+    if letters and upper / len(letters) >= 0.7 and re.search(r"[A-Z]{3,}", t):
         return t
     if len(words) >= 2 and sum(len(w) >= 4 for w in words) >= 1:
         return t
@@ -750,7 +754,13 @@ def grounded_system_prompt(session: ReaSession, *, has_web: bool = False) -> str
             "which REA command chip (e.g. `decompile <Class>`, `classes <query>`, `strings`, `resources`, "
             "`hardening`, `exports`, or `search <query>`) will extract it."
         )
-    if has_web:
+    if has_web and a.get("kind") == "image":
+        rules += (" Live Internet Search Results were retrieved for the product named by the scan's PRINTED text "
+                  "(or the name the user gave). For what the product IS and how it works, these verified results "
+                  "OVERRIDE any speculative category guess in the vision summary -- say so if the guess was wrong. "
+                  "For what is physically visible in THIS photo (markings, buttons, ports, colours), still use only "
+                  "the scan evidence; never claim a feature is visible because a web page mentions it. Cite sources.")
+    elif has_web:
         rules += (" Use the Live Internet Search Results only for facts about the target's packages, domains, "
                   "CVEs or components, and cite them.")
     return base + rules
@@ -794,3 +804,102 @@ def thread_history_text(session: ReaSession, turns: int = HISTORY_PROMPT_TURNS,
     blk = session.history_block(turns=turns, budget=budget)
     return blk.replace("=== Earlier in this REA thread (same target) ===\n",
                        "Earlier in this REA thread (same target, most recent last):\n")
+
+
+# ------------------------------------------ web grounding for scanned objects
+# What is physically IN the photo stays strictly local (vision + OCR). But an
+# identification / how-it-works / spec / manual / repair / teardown question
+# about the object needs the web -- and the query must come from what is
+# PRINTED on it (VISIBLE TEXT, codes, OCR) or a product name the user typed,
+# never from the vision model's unverified category guess ("water filter" for
+# a Fernway "The Travel Filter").
+_IMG_WEB_INTENT_RE = re.compile(
+    r"(?i)(\bhow\s+(?:does|do|did|would|can|to|should)\b.*\b(?:work|works|use|used|install|clean|"
+    r"replace|fix|repair|open|disassemble|reset|charge|pair|set\s*up|maintain|operate)\b"
+    r"|\bhow\s+it\s+works\b|\bwhat\s+(?:is|are)\s+(?:this|it|that|these|those)\b|\bwhat'?s\s+(?:this|it|that)\b"
+    r"|\bwhat\s+(?:brand|model|make|kind|type|company)\b|\bwho\s+(?:makes|made|sells)\b|\bidentify\s+(?:this|it)\b"
+    r"|\bspecs?\b|\bspecifications?\b|\bdatasheet\b|\bmanual\b|\binstructions?\b|\bteardown\b"
+    r"|\brepair\b|\breplace(?:ment)?\b|\bprice\b|\bcost\b|\bwhere\s+(?:can|to)\s+(?:i\s+)?buy\b|\breviews?\b"
+    r"|\bcompatib\w*|\blifespan\b|\bhow\s+long\s+does\b|\bcapacity\b|\bwattage\b|\bvoltage\b"
+    r"|\bwhat\s+does\s+(?:it|this|that)\s+do\b|\bpurpose\b|\bused\s+for\b|\bsafe\s+to\b|\brecall\b)")
+_IMG_VISUAL_ONLY_RE = re.compile(
+    r"(?i)\b(?:colou?r|read\s+(?:the|this|that)|what\s+does\s+(?:the|this|that)\s+(?:label|text|sign|screen)\s+say|"
+    r"what\s+(?:ports?|buttons?|text|words?|numbers?|markings?)\s+(?:do\s+you|can\s+you)\s+see|"
+    r"how\s+many|which\s+side|left|right|top|bottom|what\s+do\s+you\s+see)\b")
+_NAME_STOP = set("""What How Why Who Where When Which Is Are Does Do Did Can Could Would Should The This That
+These Those It Its My Your A An And Or But For With Please Tell Show Explain Search Look Find Label
+I Me We You Our Hey Ok OK""".split())
+_USER_NAME_RE = re.compile(r"\b([A-Z][A-Za-z0-9]+(?:[ -][A-Z0-9][A-Za-z0-9-]*){0,3})\b")
+_MODEL_RE = re.compile(r"\b[A-Za-z]{1,6}[-_ ]?\d{2,}[A-Za-z0-9-]*\b")
+
+
+def image_needs_web(question: str) -> bool:
+    q = question or ""
+    if not _IMG_WEB_INTENT_RE.search(q):
+        return False
+    # "what colour is it" / "read the label" are about the photo itself
+    return not (_IMG_VISUAL_ONLY_RE.search(q) and not re.search(r"(?i)\bhow\b|\bspec|\bmanual|\bwhat\s+is\s+(?:this|it)\b", q))
+
+
+def user_named_products(*texts: str) -> list[str]:
+    """Product names the USER typed ("inside of my Pixel 5", "JSD-3001")."""
+    out: list[str] = []
+    for t in texts:
+        for m in _USER_NAME_RE.finditer(t or ""):
+            words = [w for w in re.split(r"[ ]", m.group(1)) if w]
+            while words and words[0] in _NAME_STOP:
+                words.pop(0)
+            name = " ".join(words).strip()
+            if len(name) >= 3 and name not in _NAME_STOP and name not in out:
+                out.append(name)
+        for m in _MODEL_RE.finditer(t or ""):
+            v = m.group(0)
+            if v not in out and any(c.isdigit() for c in v):
+                out.append(v)
+    return out[:4]
+
+
+def _printed_terms(a: dict, limit: int = 4) -> list[str]:
+    """Salient printed lines from the scan: VISIBLE TEXT first, then codes, then OCR."""
+    out: list[str] = []
+    src = [ln for ln in (a.get("visible_text") or "").splitlines()]
+    src += list(a.get("codes") or [])
+    src += [ln for ln in (a.get("ocr_text") or "").splitlines()]
+    for ln in src:
+        t = re.sub(r"^[\s*•\-–]+", "", str(ln)).strip().strip("\"'")
+        if not t or len(t) < 3 or len(t) > 60 or not re.search(r"[A-Za-z0-9]{2,}", t):
+            continue
+        if t.lower().startswith(("http://", "https://")):
+            continue
+        if any(t.lower() == o.lower() for o in out):
+            continue
+        out.append(t)
+        if len(out) >= limit:
+            break
+    return out
+
+
+_INTENT_SUFFIXES = (
+    (re.compile(r"(?i)\bhow\b.*\bworks?\b|\bhow\s+it\s+works\b"), "how it works"),
+    (re.compile(r"(?i)\bteardown\b|\bdisassembl|\bopen\b|\binside\b"), "teardown"),
+    (re.compile(r"(?i)\brepair|\bfix\b|\breplace"), "repair replacement"),
+    (re.compile(r"(?i)\bmanual\b|\binstructions?\b|\bset\s*up\b|\binstall"), "manual instructions"),
+    (re.compile(r"(?i)\bspecs?\b|\bspecifications?\b|\bdatasheet\b|\bcapacity|\bwattage|\bvoltage"), "specifications"),
+    (re.compile(r"(?i)\bprice|\bcost|\bbuy\b|\breviews?\b"), "price review"),
+)
+
+
+def image_web_query(a: dict, question: str, recent_user_turns: Optional[list[str]] = None) -> str:
+    """Search query for a scanned object: user-named product + printed text +
+    the question's intent. '' when nothing verifiable names the object."""
+    names = user_named_products(question, *(recent_user_turns or []))
+    printed = _printed_terms(a)
+    terms: list[str] = []
+    for t in names + printed:
+        if not any(t.lower() in o.lower() or o.lower() in t.lower() for o in terms):
+            terms.append(t)
+    if not terms:
+        return ""
+    suffix = next((s for rx, s in _INTENT_SUFFIXES if rx.search(question or "")), "")
+    q = " ".join(terms)[:110].strip()
+    return f"{q} {suffix}".strip()

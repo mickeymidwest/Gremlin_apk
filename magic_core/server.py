@@ -3746,6 +3746,22 @@ def create_app(
             return auth_error
         return jsonify(_rea_status_payload())
 
+    @app.route("/rea/annotated/<name>", methods=["GET"])
+    def rea_annotated_route(name: str):
+        """An annotated (part-labeled) scan from data/magic/rea_cache/annotated/."""
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        import re as _re2
+        from . import inspect as inspect_mod
+        if not _re2.fullmatch(r"[A-Za-z0-9_-]{1,64}\.jpg", name or ""):
+            return jsonify({"error": "bad name"}), 400
+        f = inspect_mod._cache(str(project_root)).dir / "annotated" / name
+        if not f.is_file():
+            return jsonify({"error": "not found"}), 404
+        from flask import send_file
+        return send_file(str(f), mimetype="image/jpeg")
+
     @app.route("/rea", methods=["POST"])
     def rea_route():
         """REA MODE cockpit endpoint:
@@ -3765,6 +3781,8 @@ def create_app(
         from pathlib import Path as _Path
         from . import inspect as inspect_mod
         from . import mcp_bridge
+        from . import rea_label as _rea_label, autoresearch as _ar_l
+        from . import hardware_re as _hw
         from .magic import commands as cmd_mod
 
         body = request.get_json(silent=True) or {}
@@ -3876,6 +3894,183 @@ def create_app(
                 return True, vis_txt.strip() + tail
             body_txt = img_report if (rec["ocr_text"] or not ocr_ok) else "No text found by OCR either."
             return bool(rec["ocr_text"]), f"{vis_note}\n\n{body_txt}{tail}"
+
+        def _rea_engine_reply(question: str, ev_parts: list, web_sources, web_ev: str, *,
+                              instructions: str = "", extra_payload: Optional[dict] = None):
+            """Answer a REA turn with MAIN Magic's chat engine (reply.answer:
+            persona, memory, skills, grounding/honesty/web fact checks,
+            bookkeeping) on the dedicated "rea" thread, as a SCOPED turn: active
+            target + grounding rules (+ action instructions) + extra evidence are
+            pinned into the turn context, the target's own thread is the history,
+            and the engine's off-target side trips are skipped."""
+            web_ok = bool(web_sources and web_ev)
+            local_parts = [ev for ev in ev_parts if not str(ev).startswith("=== Live Internet Search Results")]
+            pinned = _rea_memory.pinned_context(rea_sess, local_parts, has_web=web_ok)
+            if instructions:
+                pinned += "\n\n=== TASK ===\n" + instructions
+            rea_history = _rea_memory.thread_history_text(rea_sess)
+            magic_be = registry.get("magic") or registry.get(registry.primary_model_name())
+            if magic_be is None:
+                fb = "\n\n".join(str(e) for e in ev_parts) or "No chat model available."
+                return jsonify({**_rea_status_payload(), "ok": bool(ev_parts), "answer": fb}), 200
+
+            async def _rea_turn():
+                from .magic import vram
+                p_name = registry.primary_model_name()
+                if p_name:
+                    await vram.ensure_only(registry, keep=p_name)
+                with magic_reply.scoped_turn(pinned, web_sources=web_sources if web_ok else None,
+                                             web_ev=web_ev if web_ok else ""):
+                    return await magic_reply.answer(magic_be, question, root, history=rea_history, fallback=None)
+
+            try:
+                res = run_coro(loop, _in_phase(agent_state.AgentState.REASONING, _rea_turn()), timeout=300.0)
+                ans = (res.get("answer") or "").strip() or ("\n\n".join(str(e) for e in ev_parts)
+                                                            or "I couldn't generate an answer -- try a command chip.")
+                rea_sess.record_turn(question, ans, kind="qa")
+                try:
+                    conversation_history.record("rea", question, ans, source="rea")
+                except Exception:
+                    pass
+                out = {**_rea_status_payload(), "ok": True, "answer": ans}
+                if web_ok:
+                    out["web"] = web_sources
+                if extra_payload:
+                    out.update(extra_payload)
+                return jsonify(out), 200
+            except Exception as e:
+                ev_block = "\n\n".join(str(x) for x in ev_parts)
+                return jsonify({**_rea_status_payload(), "ok": bool(ev_block),
+                                "answer": ev_block or f"REA AI analysis hit an error ({type(e).__name__}: {e})."}), 200
+
+        def _rea_web(query: str):
+            if not query:
+                return None, ""
+            try:
+                ws, wev = _rea_gather_web(query, loop=loop)
+            except Exception:
+                return None, ""
+            if not ws or not wev or _ar_l.is_no_source(wev):
+                return None, ""
+            return ws, wev
+
+        def _rea_hardware(action: str, question: str, img_path: str):
+            """Route one of hardware_re.ACTIONS for the active photo or a named device."""
+            import requests as _rq
+            from . import web_search as _wsearch
+            a_img = rea_sess.active if rea_sess.is_image() else {}
+            recent = [t.get("q", "") for t in rea_sess.history()[-6:]]
+            ident = _hw.identify(a_img, question, recent)
+            device = ident["device"]
+            free_text = _hw.strip_command(question)
+            if action == "hw_label_parts":
+                if not (rea_sess.is_image() and img_path):
+                    return jsonify({**_rea_status_payload(), "ok": False, "answer":
+                                    "Label Parts needs a photo: snap or pick a picture of the (opened) device first."}), 200
+                q_l = free_text if _rea_label.wants_labels(free_text) else ("label the parts " + free_text).strip()
+                return _rea_label_parts(rea_sess.active, img_path, q_l)
+            if not ident["names"] and not ident["fcc_ids"]:
+                msg = ("I can't tell which device this is yet -- no brand/model text was read from the scan. "
+                       "Name it (e.g. `hw_teardown Pixel 5`) or scan its label / back panel.")
+                rea_sess.record_turn(question, msg, kind="hardware")
+                return jsonify({**_rea_status_payload(), "ok": False, "answer": msg}), 200
+
+            if action == "hw_fcc":
+                fid = ident["fcc_ids"][0] if ident["fcc_ids"] else ""
+                if not fid:
+                    ws, wev = _rea_web(f"{device} FCC ID")
+                    found = _hw.extract_fcc_ids(wev)
+                    fid = found[0] if found else ""
+                if not fid:
+                    msg = (f"No FCC ID is visible on the scan and none turned up for {device!r}. "
+                           "Scan the label on the back/underside (it reads `FCC ID: ...`).")
+                    rea_sess.record_turn(question, msg, kind="hardware")
+                    return jsonify({**_rea_status_payload(), "ok": False, "answer": msg}), 200
+                info = _hw.fcc_lookup(fid, fetch_text=lambda u: _wsearch.fetch_text(u, max_chars=12000))
+                txt = _hw.format_fcc(info)
+                rea_sess.record_turn(question, txt, kind="hardware")
+                return jsonify({**_rea_status_payload(), "ok": True, "answer": txt, "fcc": info}), 200
+
+            if action == "hw_teardown":
+                td = _hw.ifixit_teardown(device, http_get=_rq.get)
+                fcc_l = _hw.fcc_links(ident["fcc_ids"][0]) if ident["fcc_ids"] else []
+                if td.get("ok"):
+                    cache_dir = inspect_mod._cache(root).dir / "teardown"
+                    imgs = _hw.fetch_images(td.get("images") or [], _rq.get, cache_dir)
+                    txt = _hw.format_teardown(td, device, fcc_l)
+                    if imgs:
+                        txt += f"\n\n[{len(imgs)} internal photo{'s' if len(imgs) != 1 else ''} from the guide below -- tap to zoom.]"
+                    rea_sess.record_turn(question, txt, kind="hardware")
+                    rea_sess.add_vision_note(question, txt[:800])
+                    return jsonify({**_rea_status_payload(), "ok": True, "answer": txt, "teardown": {
+                        k: td.get(k) for k in ("title", "url", "difficulty", "time", "tools")},
+                        "images": [{"b64": _b64.b64encode(i["jpeg"]).decode("ascii"), "mime": "image/jpeg",
+                                    "caption": f"Step {i['step']}"} for i in imgs]}), 200
+                ws, wev = _rea_web(_hw.search_query("hw_teardown", ident))
+                instr = ("HARDWARE TEARDOWN (iFixit unavailable: " + td.get("error", "") + "): from the web results, "
+                         "give the opening procedure step by step, the tools, difficulty, and gotchas (adhesive, "
+                         "hidden screws/clips, fragile flex cables, battery). Say which steps are confirmed by a "
+                         "source. " + (f"FCC internal photos: {' '.join(fcc_l)}" if fcc_l else ""))
+                return _rea_engine_reply(question, [f"Device: {device}"], ws, wev, instructions=instr)
+
+            # identify / parts / system map -> main engine with web (+ iFixit) evidence
+            ws, wev = _rea_web(_hw.search_query(action, ident))
+            extra = [f"=== Device under analysis === {device}"
+                     + (f" · FCC ID {', '.join(ident['fcc_ids'])}" if ident["fcc_ids"] else "")]
+            if action in ("hw_parts", "hw_system_map"):
+                td = _hw.ifixit_teardown(device, http_get=_rq.get)
+                if td.get("ok"):
+                    steps = "\n".join(f"{st['n']}. {st.get('title', '')}: {st.get('text', '')[:220]}"
+                                      for st in td.get("steps", [])[:14])
+                    extra.append(f"=== iFixit teardown (verified): {td.get('title')} {td.get('url')} ===\n{steps}")
+            return _rea_engine_reply(question, extra, ws, wev, instructions=_hw.INSTRUCTIONS[action])
+
+        def _rea_label_parts(a_img: dict, img_path: str, question: str):
+            """Localise parts on the active scan with the vision model (Gemma
+            0-1000 [y1,x1,y2,x2] JSON), draw boxes + numbered tags on a copy,
+            return it with a legend."""
+            target = _rea_label.label_target(question)
+            recent_users = [t.get("q", "") for t in rea_sess.history()[-6:]]
+            ident_l = _hw.identify(a_img, question, recent_users)
+            # only a real model name (user-named, or a code with digits) -- never a
+            # port/label like "USB" -- drives the teardown lookup
+            device = ident_l["device"] if (ident_l["user_named"] or re.search(r"\d", ident_l["device"] or "")) else ""
+            hints = ""
+            if device:   # a quick teardown lookup so the model knows the real part names
+                try:
+                    _ws, _wev = _rea_gather_web(f"{device} teardown components layout", loop=loop)
+                    if _ws and _wev and not _ar_l.is_no_source(_wev):
+                        hints = _wev[:1500]
+                except Exception:
+                    hints = ""
+            prompt_l = _rea_label.build_label_prompt(target, device=device, part_hints=hints)
+            raw_l = _Path(img_path).read_bytes()
+            try:
+                vres_l = _run_vision(prompt_l, _b64.b64encode(raw_l).decode("ascii"), _rea_memory.image_mime(img_path))
+            except Exception as e:
+                vres_l = {"ok": False, "answer": "", "error": f"{type(e).__name__}: {e}"}
+            dets = _rea_label.parse_detections(vres_l.get("answer") or "") if vres_l.get("ok") else []
+            if not dets:
+                why = vres_l.get("error") or ("the model found nothing matching" if vres_l.get("ok") else "vision unavailable")
+                msg = (f"I couldn't place {'\'' + target + '\'' if target else 'any parts'} on this scan ({why}). "
+                       "Try a closer, well-lit photo, or name the part (e.g. `where is the battery connector?`).")
+                rea_sess.record_turn(question, msg, kind="label")
+                return jsonify({**_rea_status_payload(), "ok": False, "answer": msg}), 200
+            ann_dir = inspect_mod._cache(root).dir / "annotated"
+            import hashlib as _hl
+            tag = _hl.sha256((question + json.dumps(dets)).encode()).hexdigest()[:10]
+            out_name = f"{(a_img.get('sha256') or 'scan')[:16]}-{tag}.jpg"
+            jpeg = _rea_label.render_annotations(img_path, dets, ann_dir / out_name)
+            leg = _rea_label.legend(dets)
+            head = (f"Labeled {len(dets)} part{'s' if len(dets) != 1 else ''}"
+                    f"{' matching ' + repr(target) if target else ''} on {a_img.get('name')}"
+                    f"{' (' + device + ')' if device else ''}:")
+            answer_l = f"{head}\n{leg}\n\n[Boxes are the vision model's estimate -- check them against the photo.]"
+            rea_sess.add_vision_note(question, leg)
+            rea_sess.record_turn(question, answer_l, kind="label")
+            return jsonify({**_rea_status_payload(), "ok": True, "answer": answer_l,
+                            "image_b64": _b64.b64encode(jpeg).decode("ascii"), "image_mime": "image/jpeg",
+                            "annotated": out_name, "detections": dets}), 200
 
         # --- 1. Camera / Screenshot scan: saved, OCR'd, described, made the sticky target ---
         if image_b64:
@@ -4275,8 +4470,16 @@ def create_app(
                 rea_sess.record_turn(cmd_raw, report, kind="command")
                 return jsonify({**_rea_status_payload(), "ok": True, "answer": report}), 200
 
-        # --- 5. Natural-Language Reverse-Engineering Question (+ Live Internet Search) ---
+        # --- 4b. Hardware reverse engineering (photo of a device, or a named device) ---
         from . import autoresearch as _ar
+        hw_action = _hw.route(cmd_raw)
+        if hw_action and not _rea_should_search_web(cmd_raw)[1]:
+            explicit = cmd_raw.strip().lower().replace("-", "_").split(None, 1)[0] in _hw.ACTIONS
+            named = bool(_rea_memory.user_named_products(_hw.strip_command(cmd_raw)))
+            if explicit or rea_sess.is_image() or named:
+                return _rea_hardware(hw_action, cmd_raw, active_target)
+
+        # --- 5. Natural-Language Reverse-Engineering Question (+ Live Internet Search) ---
 
         ev_parts: list[str] = []   # extra evidence beyond the target block
         base_rep = ""
@@ -4326,17 +4529,21 @@ def create_app(
                     ev_parts.append(f"=== Decompiled Class Source ===\n{decomp[:4500]}")
 
         want_web, force_web = _rea_should_search_web(cmd_raw)
-        if is_img and not force_web:
-            # a follow-up about a scanned image ("what model is this stereo?")
-            # is answered from the scan -- only an explicit "search the
-            # internet ..." goes online (live test: an auto-search here drifted
-            # to web pages and took 71 s)
-            want_web = False
+        img_web_q = ""
+        if is_img:
+            # What's IN the photo stays local; what the object IS / how it works
+            # / specs / manual / repair goes to the web -- with a query built
+            # from its PRINTED text or a name the user typed, never from the
+            # vision model's guess ("water filter" for a Fernway Travel Filter).
+            recent_users = [t.get("q", "") for t in rea_sess.history()[-6:]]
+            img_web_q = _rea_memory.image_web_query(rea_sess.active, cmd_raw, recent_users)
+            if not force_web:
+                want_web = bool(img_web_q) and _rea_memory.image_needs_web(cmd_raw)
         web_sources = None
         web_ev = ""
         web_q = ""
         if want_web:
-            web_q = _rea_extract_web_query(cmd_raw, active_target, base_rep)
+            web_q = img_web_q or _rea_extract_web_query(cmd_raw, active_target, base_rep)
             try:
                 web_sources, web_ev = _rea_gather_web(web_q, loop=loop)
             except Exception:
@@ -4360,51 +4567,8 @@ def create_app(
             fallback_txt = "\n\n".join(ev_parts) if ev_parts else "No chat model available and no target file matched."
             return jsonify({**_rea_status_payload(), "ok": bool(ev_parts), "answer": fallback_txt}), 200
 
-        # The answer comes from MAIN Magic's chat engine (reply.answer: persona,
-        # memory, skills, grounding/honesty/web fact checks, bookkeeping) on the
-        # dedicated "rea" thread, as a SCOPED turn: the active target + grounding
-        # rules + extra evidence are pinned into the turn context, the target's
-        # own thread is the history, and the engine's off-target side trips
-        # (look-first probes, loops, auto web search, planner) are skipped.
         web_ok = bool(web_sources and web_ev and not _ar.is_no_source(web_ev))
-        local_parts = [ev for ev in ev_parts if not ev.startswith("=== Live Internet Search Results")]
-        pinned = _rea_memory.pinned_context(rea_sess, local_parts, has_web=web_ok)
-        rea_history = _rea_memory.thread_history_text(rea_sess)
-
-        async def _rea_turn():
-            from .magic import vram
-            p_name = registry.primary_model_name()
-            if p_name:
-                await vram.ensure_only(registry, keep=p_name)
-            with magic_reply.scoped_turn(pinned, web_sources=web_sources if web_ok else None,
-                                         web_ev=web_ev if web_ok else ""):
-                return await magic_reply.answer(magic_be, cmd_raw, root, history=rea_history, fallback=None)
-
-        try:
-            res = run_coro(
-                loop,
-                _in_phase(agent_state.AgentState.REASONING, _rea_turn()),
-                timeout=300.0,
-            )
-            ans_llm = (res.get("answer") or "").strip()
-            if not ans_llm:
-                ans_llm = "\n\n".join(ev_parts) or "I couldn't generate an answer — try tapping one of the REA command chips above."
-            rea_sess.record_turn(cmd_raw, ans_llm, kind="qa")
-            try:
-                conversation_history.record("rea", cmd_raw, ans_llm, source="rea")
-            except Exception:
-                pass
-            out_payload = {**_rea_status_payload(), "ok": True, "answer": ans_llm}
-            if web_ok:
-                out_payload["web"] = web_sources
-            return jsonify(out_payload), 200
-        except Exception as e:
-            ev_block = "\n\n".join(ev_parts)
-            return jsonify({
-                **_rea_status_payload(),
-                "ok": bool(ev_block),
-                "answer": ev_block or f"REA AI analysis hit an error ({type(e).__name__}: {e}).",
-            }), 200
+        return _rea_engine_reply(cmd_raw, ev_parts, web_sources if web_ok else None, web_ev if web_ok else "")
 
     @app.route("/guard/phone", methods=["POST"])
     def guard_phone_route():
