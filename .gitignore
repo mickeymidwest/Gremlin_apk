@@ -127,3 +127,6 @@ data/magic/zoids_live_status.json
 data/magic/backups/
 # LoRA dataset exports (scripts/export_lora_dataset.py; regenerable, never commit)
 data/magic/lora_export/
+
+# REA persistent Ghidra checkpoints + per-machine state
+data/magic/rea/
