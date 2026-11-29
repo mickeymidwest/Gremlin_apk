@@ -973,10 +973,53 @@ async def _maybe_search_retry(primary, message: str, root: str, history: str,
     return ws, wev, t_new
 
 
+# A SCOPED turn (REA Mode): the question is about one pinned target whose
+# evidence the caller supplies (via the per-turn attachment context). It runs
+# through the normal engine -- persona, memory, skills, history, generation,
+# grounding / honesty / web fact checks, bookkeeping -- but skips the side trips
+# that would pull it off the target: local look-first probes, verify loops, the
+# automatic web search + search retry, and the planner/sub-agent. Web evidence,
+# if the caller gathered any, is passed in instead.
+_SCOPED_TURN: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "magic_scoped_turn", default=None)
+
+
+class scoped_turn:
+    """`with scoped_turn(pinned, web_sources=..., web_ev=...): await answer(...)`
+    -- must be entered INSIDE the coroutine that calls answer()."""
+
+    def __init__(self, pinned_context: str, *, web_sources=None, web_ev: str = ""):
+        self.ctx = {"pinned": pinned_context or "", "web_sources": web_sources, "web_ev": web_ev or ""}
+
+    def __enter__(self):
+        from .. import attachments as _att
+        self._t1 = _SCOPED_TURN.set(self.ctx)
+        self._t2 = _att.set_turn_attachment_context(self.ctx["pinned"])
+        return self
+
+    def __exit__(self, *exc):
+        from .. import attachments as _att
+        _att.reset_turn_attachment_context(self._t2)
+        _SCOPED_TURN.reset(self._t1)
+        return False
+
+
+def current_scoped_turn() -> Optional[dict]:
+    return _SCOPED_TURN.get()
+
+
 async def _prepare_turn(primary, message: str, root: str, history: str, fallback):
     """Shared context, loop, web, and planner research pipeline used by both
     `answer` and `answer_stream` so streaming and non-streaming never drift."""
     _t_prep0 = time.perf_counter()
+    _scope = _SCOPED_TURN.get()
+    if _scope is not None:
+        prompt, hist, ctx = _build_prompt(message, root, history, "",
+                                          web_evidence=_scope.get("web_ev") or "")
+        _timing_set("prepare_ms", round((time.perf_counter() - _t_prep0) * 1000, 1))
+        return {"looped": None, "looked": [], "evidence": "",
+                "web_sources": _scope.get("web_sources"), "web_ev": _scope.get("web_ev") or "",
+                "prompt": prompt, "hist": hist, "ctx": ctx, "plan_usage": {}}
     _t_inl0 = time.perf_counter()
     inline_ctx = ""
     try:
@@ -1469,7 +1512,7 @@ async def answer(primary, message: str, root: str,
     # just contributes nothing, not a wrong number).
     usage = _merge_usage(dict(plan_usage), (getattr(r, "meta", None) or {}).get("usage"))
 
-    if not web_sources and not _no_source and not used_fallback and text:
+    if not web_sources and not _no_source and not used_fallback and text and _SCOPED_TURN.get() is None:
         _t_sr0 = time.perf_counter()
         _ws2, _wev2, _t2 = await _maybe_search_retry(
             primary, message, root, history, evidence, text, usage_sink=usage)
@@ -1855,6 +1898,30 @@ async def answer_private_stream(backend, message: str, *, system: str,
                   or "magic")
     yield "done", {"answer": full, "ok": ok,
                    "error": None if ok else err_msg, "model": model_name}
+
+
+def pick_vision_backend(registry) -> tuple[object, bool]:
+    """(backend, native). Prefer the RESIDENT primary model's own vision
+    (LlamaCppBackend with an mmproj: no second model, no VRAM swap); fall back
+    to swapping in the dedicated VLM (qwen2.5-vl-7b) only when the primary
+    can't see. (None, False) when nothing can."""
+    if registry is None:
+        return None, False
+    try:
+        name = registry.primary_model_name()
+    except Exception:
+        name = None
+    for cand in ([registry.get(name)] if name else []) + [registry.get("magic")]:
+        real = getattr(cand, "primary", cand)
+        sv = getattr(real, "supports_vision", None)
+        if callable(sv):
+            try:
+                if sv():
+                    return real, True
+            except Exception:
+                pass
+    vb = registry.get("qwen2.5-vl-7b")
+    return (vb, False) if vb is not None else (None, False)
 
 
 async def answer_vision(backend, message: str, root: str, image_b64: str,

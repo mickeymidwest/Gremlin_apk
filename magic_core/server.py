@@ -1879,30 +1879,9 @@ def create_app(
         # (a photo is never a command) and no memory/skill-block dance.
         if image_b64:
             history = conversation_history.render(conv_key)
-            _vis_be = registry.get("qwen2.5-vl-7b")   # Magic's own eyes (local VLM)
-            if _vis_be is None:
-                result = {"answer": "I can't see images yet -- the vision head isn't "
-                                    "installed on the desktop.", "ok": False,
-                          "consulted": False, "from_memory": False, "contributors": []}
-                result["synced_count"] = synced_count
-                return jsonify(result), 200
             try:
-                async def _see():
-                    from .magic import vram
-                    await vram.ensure_only(registry, keep="qwen2.5-vl-7b")  # swap the eyes in
-                    try:
-                        return await magic_reply.answer_vision(
-                            _vis_be, message, str(project_root), image_b64, image_mime, history=history)
-                    finally:
-                        try:
-                            await _vis_be.unload()  # Free the eyes: next TEXT turn needs the VRAM
-                        except Exception:
-                            pass
-                result = run_coro(
-                    loop,
-                    _in_phase(agent_state.AgentState.REASONING, _see()),
-                    timeout=180.0,
-                )
+                # native Gemma 4 vision when the primary has its mmproj, else the VLM swap
+                result = _run_vision(message, image_b64, image_mime, history_txt=history)
             except job_control.JobAborted:
                 raise
             except Exception as e:
@@ -1912,6 +1891,15 @@ def create_app(
                     "consulted": False, "from_memory": False, "contributors": [],
                     "error": str(e), "synced_count": synced_count,
                 }), 200
+            if result.get("unavailable"):
+                result = {"answer": "I can't see images yet -- no vision model is set up on the desktop.",
+                          "ok": False, "consulted": False, "from_memory": False, "contributors": []}
+            elif result.get("busy"):
+                result = {"answer": "My eyes are still busy with the previous image -- try again in a minute.",
+                          "ok": False, "consulted": False, "from_memory": False, "contributors": []}
+            result.setdefault("consulted", False)
+            result.setdefault("from_memory", False)
+            result.setdefault("contributors", [])
             result["synced_count"] = synced_count
             with state_machine.sync_phase(agent_state.AgentState.WRITING_MEMORY):
                 conversation_history.record(conv_key, message or "[image]", result.get("answer", ""))
@@ -3587,6 +3575,72 @@ def create_app(
     # in data/magic/rea/session.json; results cached by sha256 in rea_cache/.
     rea_sess = _rea_memory.ReaSession(project_root, cache=_rea_inspect._cache(str(project_root)))
 
+    VISION_TIMEOUT_S = 240.0   # cold primary reload + CPU projector encode + answer
+
+    def _run_vision(prompt_txt: str, img_b64: str, mime: str, history_txt: str = "") -> dict:
+        """Look at one image. Prefers the resident primary's NATIVE vision
+        (Gemma 4 + its mmproj on the CPU: no swap, <=1024 px copy); falls back
+        to swapping in qwen2.5-vl-7b (<=896 px copy) only when the primary
+        can't see. The full image stays on disk for OCR -- only the copy is
+        sent. Returns answer_vision's dict + native/busy/unavailable flags."""
+        import base64 as _b64v
+        be, native = magic_reply.pick_vision_backend(registry)
+        if be is None:
+            return {"ok": False, "answer": "", "unavailable": True, "native": False}
+        try:
+            raw = _b64v.b64decode(img_b64)
+        except Exception:
+            return {"ok": False, "answer": "", "error": "undecodable image", "native": native}
+        edge = _rea_memory.VISION_MAX_EDGE if native else _rea_memory.VISION_FALLBACK_MAX_EDGE
+        small, small_mime = _rea_memory.vision_copy(raw, edge)
+        send_b64 = _b64v.b64encode(small).decode("ascii")
+        send_mime = small_mime or mime
+        if not native:
+            lk = getattr(be, "_lock", None)
+            if lk is not None and getattr(lk, "locked", lambda: False)():
+                return {"ok": False, "answer": "", "busy": True, "native": False,
+                        "error": "the vision model is still working on the previous image"}
+
+        async def _see():
+            from .magic import vram
+            primary_name = registry.primary_model_name()
+            if native:
+                if primary_name:
+                    await vram.ensure_only(registry, keep=primary_name)
+                return await magic_reply.answer_vision(be, prompt_txt, root_dir, send_b64, send_mime,
+                                                       history=history_txt)
+            await vram.ensure_only(registry, keep="qwen2.5-vl-7b")
+            try:
+                return await magic_reply.answer_vision(be, prompt_txt, root_dir, send_b64, send_mime,
+                                                       history=history_txt)
+            finally:
+                try:
+                    await be.unload()
+                except Exception:
+                    pass
+                if primary_name:
+                    async def _warm_primary():
+                        try:
+                            await vram.ensure_only(registry, keep=primary_name)
+                            p_be = registry.get(primary_name)
+                            if p_be is not None and hasattr(p_be, "warmup"):
+                                await p_be.warmup()
+                        except Exception:
+                            pass
+                    asyncio.run_coroutine_threadsafe(_warm_primary(), loop)
+
+        root_dir = str(project_root)
+        res = run_coro(loop, _in_phase(agent_state.AgentState.REASONING, _see()), timeout=VISION_TIMEOUT_S)
+        res = dict(res or {})
+        # answer_vision reports success as "action_ok" -- an error message in
+        # "answer" must never be mistaken for a description of the image
+        res["ok"] = bool(res.get("action_ok", res.get("ok", True))) and bool((res.get("answer") or "").strip())
+        if not res["ok"] and res.get("answer") and not res.get("error"):
+            res["error"] = res["answer"]
+        res["native"] = native
+        res["sent_bytes"] = len(small)
+        return res
+
     def _rea_set_target(path) -> str:
         """Make `path` the active REA target (archiving the previous one's
         thread). Images get their OCR record if they don't have one yet."""
@@ -3771,37 +3825,57 @@ def create_app(
             ]
             return jsonify({**_rea_status_payload(), "tools": tlist}), 200
 
-        def _rea_vision(prompt_txt: str, img_b64: str, mime: str, history_txt: str = "") -> dict:
-            """Run the vision head on one image (swaps it in, then re-warms the primary)."""
-            _vb = registry.get("qwen2.5-vl-7b")
-            if _vb is None:
-                return {"ok": False, "answer": "", "unavailable": True}
-
-            async def _see():
-                from .magic import vram
-                primary_name = registry.primary_model_name()
-                await vram.ensure_only(registry, keep="qwen2.5-vl-7b")
+        def _rea_scan_image(dest_img, raw_img: bytes, img_mime: str, user_msg: str, *, force: bool = False):
+            """OCR + vision for a saved scan; ALWAYS pins it as the active target
+            (even when vision times out or finds nothing) so follow-ups and
+            `rescan` can use it without re-shooting. Returns (ok, answer)."""
+            sha_img = _rea_memory.file_sha256(dest_img) or _rea_memory.bytes_sha256(raw_img)
+            rec = inspect_mod.image_scan_record(str(dest_img), project_root=root)
+            ocr_ok, ocr_why = _rea_memory.ocr_available()
+            cache = inspect_mod._cache(root)
+            v_args = {"v": 3, "msg": user_msg}   # v3: native Gemma vision / 1024 px copy
+            vis_txt = None if force else cache.get(sha_img, "vision", v_args)
+            vis_note = ""
+            vres: dict = {}
+            if not isinstance(vis_txt, str) or not vis_txt.strip():
+                vis_prompt = _rea_memory.VISION_SCAN_PROMPT
+                if user_msg:
+                    vis_prompt += f"\n\nUser request: {user_msg}"
                 try:
-                    return await magic_reply.answer_vision(
-                        _vb, prompt_txt, root, img_b64, mime, history=history_txt
-                    )
-                finally:
-                    try:
-                        await _vb.unload()
-                    except Exception:
-                        pass
-                    if primary_name:
-                        async def _warm_primary():
-                            try:
-                                await vram.ensure_only(registry, keep=primary_name)
-                                p_be = registry.get(primary_name)
-                                if p_be is not None and hasattr(p_be, "warmup"):
-                                    await p_be.warmup()
-                            except Exception:
-                                pass
-                        asyncio.run_coroutine_threadsafe(_warm_primary(), loop)
-
-            return run_coro(loop, _in_phase(agent_state.AgentState.REASONING, _see()), timeout=180.0)
+                    vres = _run_vision(vis_prompt, _b64.b64encode(raw_img).decode("ascii"), img_mime)
+                except Exception as e:   # run_coro TimeoutError etc.
+                    vres = {"ok": False, "answer": "", "error": f"{type(e).__name__}: {e}"}
+                vis_txt = (vres.get("answer") or "").strip() if vres.get("ok", True) else ""
+                if vres.get("unavailable"):
+                    vis_note = "(No vision model is set up -- OCR only.)"
+                elif vres.get("busy"):
+                    vis_note = "(The vision model is still busy with the previous image -- say `rescan` in a minute.)"
+                elif not vis_txt:
+                    err = vres.get("error") or vres.get("answer") or "no description"
+                    vis_note = f"(Vision didn't finish: {err} -- say `rescan` to try again.)"
+                if vis_txt:
+                    cache.set(sha_img, "vision", vis_txt, v_args)
+            parsed = _rea_memory.parse_vision_scan(vis_txt or "")
+            codes = _rea_memory.extract_codes(rec["ocr_text"], parsed["codes"], parsed["visible_text"])
+            t_img = rea_sess.set_target(
+                dest_img, kind="image", sha256=sha_img, ocr_text=rec["ocr_text"],
+                vision_summary=parsed["summary"], visible_text=parsed["visible_text"],
+                objects=parsed["objects"], codes=codes, vision_raw=vis_txt or "",
+                ocr_note="" if ocr_ok else ocr_why,
+            )
+            img_report = inspect_mod.format_image_report(t_img)
+            rea_sess.set_report(img_report)
+            if user_msg:
+                rea_sess.record_turn(user_msg, vis_txt or img_report, kind="scan")
+            ocr_bit = f"OCR {len(rec['ocr_text']):,} chars" if ocr_ok else f"OCR unavailable: {ocr_why}"
+            tail = (f"\n\n[Scan saved as the active REA target ({dest_img.name}) · {ocr_bit}"
+                    f"{' · ' + str(len(codes)) + ' codes/IDs' if codes else ''}"
+                    f"{' · native vision' if vres.get('native') else ''} -- ask follow-ups about it, "
+                    "or say `clear` to reset.]")
+            if vis_txt:
+                return True, vis_txt.strip() + tail
+            body_txt = img_report if (rec["ocr_text"] or not ocr_ok) else "No text found by OCR either."
+            return bool(rec["ocr_text"]), f"{vis_note}\n\n{body_txt}{tail}"
 
         # --- 1. Camera / Screenshot scan: saved, OCR'd, described, made the sticky target ---
         if image_b64:
@@ -3817,46 +3891,20 @@ def create_app(
                     dest_img.write_bytes(raw_img)
             except OSError as e:
                 return jsonify({**_rea_status_payload(), "ok": False, "answer": f"Couldn't save the scan: {type(e).__name__}"}), 200
-            rec = inspect_mod.image_scan_record(str(dest_img), project_root=root)
-            cache = inspect_mod._cache(root)
-            v_args = {"v": 2, "msg": message}   # v2: no invented icon labels
-            vis_txt = cache.get(sha_img, "vision", v_args)
-            vis_note = ""
-            if not isinstance(vis_txt, str) or not vis_txt.strip():
-                vis_prompt = _rea_memory.VISION_SCAN_PROMPT
-                if message:
-                    vis_prompt += f"\n\nUser request: {message}"
-                try:
-                    vres = _rea_vision(vis_prompt, image_b64, image_mime)
-                except Exception as e:
-                    vres = {"ok": False, "answer": "", "error": f"{type(e).__name__}: {e}"}
-                vis_txt = (vres.get("answer") or "").strip() if vres.get("ok", True) else ""
-                if vres.get("unavailable"):
-                    vis_note = "(Vision model qwen2.5-vl-7b isn't configured -- OCR only.)"
-                elif not vis_txt:
-                    vis_note = f"(The vision head couldn't describe it{': ' + vres['error'] if vres.get('error') else ''} -- OCR only.)"
-                if vis_txt:
-                    cache.set(sha_img, "vision", vis_txt, v_args)
-            parsed = _rea_memory.parse_vision_scan(vis_txt or "")
-            codes = _rea_memory.extract_codes(rec["ocr_text"], parsed["codes"], parsed["visible_text"])
-            if not vis_txt and not rec["ocr_text"]:
+            ok_scan, ans_scan = _rea_scan_image(dest_img, raw_img, image_mime, message)
+            return jsonify({**_rea_status_payload(), "ok": ok_scan, "answer": ans_scan}), 200
+
+        # `rescan` / `retry scan`: run vision again on the saved active image
+        if message.strip().lower() in ("rescan", "retry scan", "re-scan", "scan again", "/rescan"):
+            a_cur = rea_sess.active
+            p_cur = rea_sess.active_path()
+            if not p_cur or a_cur.get("kind") != "image":
                 return jsonify({**_rea_status_payload(), "ok": False,
-                                "answer": f"{vis_note or 'Couldn\'t read anything from that image.'} No text found either."}), 200
-            t_img = rea_sess.set_target(
-                dest_img, kind="image", sha256=sha_img, ocr_text=rec["ocr_text"],
-                vision_summary=parsed["summary"], visible_text=parsed["visible_text"],
-                objects=parsed["objects"], codes=codes, vision_raw=vis_txt or "",
-            )
-            img_report = inspect_mod.format_image_report(t_img)
-            rea_sess.set_report(img_report)
-            if message:
-                rea_sess.record_turn(message, vis_txt or img_report, kind="scan")
-            ans = (vis_txt or img_report).strip()
-            tail = (f"\n\n[Scan saved as the active REA target · OCR {len(rec['ocr_text']):,} chars"
-                    f"{' · ' + str(len(codes)) + ' codes/IDs' if codes else ''} -- ask follow-ups about it, or say `clear` to reset.]")
-            if vis_note:
-                ans = vis_note + "\n\n" + img_report
-            return jsonify({**_rea_status_payload(), "ok": True, "answer": ans + tail}), 200
+                                "answer": "No scanned image is active -- snap or pick one first."}), 200
+            raw_cur = _Path(p_cur).read_bytes()
+            ok_scan, ans_scan = _rea_scan_image(_Path(p_cur), raw_cur, _rea_memory.image_mime(p_cur), "",
+                                                force=True)
+            return jsonify({**_rea_status_payload(), "ok": ok_scan, "answer": ans_scan}), 200
 
         # --- 2. App / File Upload path ---
         if file_b64:
@@ -4228,7 +4276,7 @@ def create_app(
                 return jsonify({**_rea_status_payload(), "ok": True, "answer": report}), 200
 
         # --- 5. Natural-Language Reverse-Engineering Question (+ Live Internet Search) ---
-        from . import action_honesty as _ah, autoresearch as _ar
+        from . import autoresearch as _ar
 
         ev_parts: list[str] = []   # extra evidence beyond the target block
         base_rep = ""
@@ -4240,7 +4288,7 @@ def create_app(
                      a_img.get("objects", ""), " ".join(a_img.get("codes") or []),
                      " ".join(n.get("a", "") for n in (a_img.get("vision_notes") or []))]
             if (_rea_memory.needs_visual_requery(cmd_raw, *known)
-                    and registry.get("qwen2.5-vl-7b") is not None
+                    and magic_reply.pick_vision_backend(registry)[0] is not None
                     and not _rea_should_search_web(cmd_raw)[1]):
                 try:
                     img_b = _Path(active_target).read_bytes()
@@ -4252,7 +4300,7 @@ def create_app(
                         "Only describe what is actually visible; if it isn't visible or legible in this image, "
                         "say so plainly -- never guess.\n\nFollow-up: " + cmd_raw
                     )
-                    vres2 = _rea_vision(vq, _b64.b64encode(img_b).decode("ascii"),
+                    vres2 = _run_vision(vq, _b64.b64encode(img_b).decode("ascii"),
                                         _rea_memory.image_mime(active_target))
                     v_ans = (vres2.get("answer") or "").strip() if vres2.get("ok", True) else ""
                 except Exception:
@@ -4278,6 +4326,12 @@ def create_app(
                     ev_parts.append(f"=== Decompiled Class Source ===\n{decomp[:4500]}")
 
         want_web, force_web = _rea_should_search_web(cmd_raw)
+        if is_img and not force_web:
+            # a follow-up about a scanned image ("what model is this stereo?")
+            # is answered from the scan -- only an explicit "search the
+            # internet ..." goes online (live test: an auto-search here drifted
+            # to web pages and took 71 s)
+            want_web = False
         web_sources = None
         web_ev = ""
         web_q = ""
@@ -4306,73 +4360,42 @@ def create_app(
             fallback_txt = "\n\n".join(ev_parts) if ev_parts else "No chat model available and no target file matched."
             return jsonify({**_rea_status_payload(), "ok": bool(ev_parts), "answer": fallback_txt}), 200
 
-        def _build_rea_prompt(parts: list[str], has_web: bool) -> tuple[str, str]:
-            # target evidence + extra evidence + the last turns of THIS target's
-            # thread, budgeted (rea_memory) to stay well inside the 16k window
-            return (_rea_memory.grounded_system_prompt(rea_sess, has_web=has_web),
-                    _rea_memory.build_followup_prompt(rea_sess, cmd_raw, parts))
+        # The answer comes from MAIN Magic's chat engine (reply.answer: persona,
+        # memory, skills, grounding/honesty/web fact checks, bookkeeping) on the
+        # dedicated "rea" thread, as a SCOPED turn: the active target + grounding
+        # rules + extra evidence are pinned into the turn context, the target's
+        # own thread is the history, and the engine's off-target side trips
+        # (look-first probes, loops, auto web search, planner) are skipped.
+        web_ok = bool(web_sources and web_ev and not _ar.is_no_source(web_ev))
+        local_parts = [ev for ev in ev_parts if not ev.startswith("=== Live Internet Search Results")]
+        pinned = _rea_memory.pinned_context(rea_sess, local_parts, has_web=web_ok)
+        rea_history = _rea_memory.thread_history_text(rea_sess)
 
-        rea_sys, llm_prompt = _build_rea_prompt(ev_parts, bool(web_sources))
-
-        async def _rea_ask(prompt_txt: str, sys_txt: str):
+        async def _rea_turn():
             from .magic import vram
             p_name = registry.primary_model_name()
             if p_name:
                 await vram.ensure_only(registry, keep=p_name)
-            return await magic_be.generate(prompt_txt, system=sys_txt, max_tokens=1536, temperature=0.3)
+            with magic_reply.scoped_turn(pinned, web_sources=web_sources if web_ok else None,
+                                         web_ev=web_ev if web_ok else ""):
+                return await magic_reply.answer(magic_be, cmd_raw, root, history=rea_history, fallback=None)
 
         try:
-            r_llm = run_coro(
+            res = run_coro(
                 loop,
-                _in_phase(agent_state.AgentState.REASONING, _rea_ask(llm_prompt, rea_sys)),
-                timeout=240.0,
+                _in_phase(agent_state.AgentState.REASONING, _rea_turn()),
+                timeout=300.0,
             )
-            ans_llm = magic_reply._strip_think(getattr(r_llm, "text", "") or "").strip()
-            if (
-                not web_sources
-                and not want_web
-                and ans_llm
-                and (magic_reply._admits_unverified(ans_llm) or _ah.claims_web_search(ans_llm))
-                and _ar.can_fallback_search(cmd_raw)
-                and not _REA_LOCAL_TARGET_Q_RE.search(cmd_raw)
-            ):
-                fb_q = _rea_extract_web_query(cmd_raw, active_target, base_rep)
-                try:
-                    fb_sources, fb_ev = _rea_gather_web(fb_q, loop=loop)
-                except Exception:
-                    fb_sources, fb_ev = None, ""
-                if fb_sources and fb_ev and not _ar.is_no_source(fb_ev):
-                    web_sources, web_ev, web_q = fb_sources, fb_ev, fb_q
-                    ev_parts.append(f"=== Live Internet Search Results ({web_q}) ===\n{_ar.date_note()}\n{web_ev[:6500]}")
-                    rea_sys2, llm_prompt2 = _build_rea_prompt(ev_parts, True)
-                    r_llm2 = run_coro(
-                        loop,
-                        _in_phase(agent_state.AgentState.REASONING, _rea_ask(llm_prompt2, rea_sys2)),
-                        timeout=240.0,
-                    )
-                    ans2 = magic_reply._strip_think(getattr(r_llm2, "text", "") or "").strip()
-                    if ans2:
-                        ans_llm = ans2
-
+            ans_llm = (res.get("answer") or "").strip()
             if not ans_llm:
                 ans_llm = "\n\n".join(ev_parts) or "I couldn't generate an answer — try tapping one of the REA command chips above."
-            elif web_sources and web_ev:
-                ans_llm = _rea_finalize_web_answer(
-                    ans_llm, web_ev, web_sources, web_q or cmd_raw,
-                    registry=registry, loop=loop, include_urls=False,
-                )
-            else:
-                _hh = _ah.claims_web_search(ans_llm)
-                if _hh:
-                    ans_llm += _ah.caveat(_hh)
-
             rea_sess.record_turn(cmd_raw, ans_llm, kind="qa")
             try:
                 conversation_history.record("rea", cmd_raw, ans_llm, source="rea")
             except Exception:
                 pass
             out_payload = {**_rea_status_payload(), "ok": True, "answer": ans_llm}
-            if web_sources:
+            if web_ok:
                 out_payload["web"] = web_sources
             return jsonify(out_payload), 200
         except Exception as e:

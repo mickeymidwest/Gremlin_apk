@@ -224,19 +224,177 @@ def image_mime(path: str | os.PathLike) -> str:
             ".tif": "image/tiff", ".tiff": "image/tiff", ".heic": "image/heic"}.get(ext, "image/jpeg")
 
 
-def ocr_image(path: str | os.PathLike, timeout: float = 45.0) -> str:
-    """Verbatim OCR via tesseract (offline). '' if tesseract is missing/fails."""
+OCR_VERSION = 3            # bump to invalidate cached OCR when the pipeline changes
+OCR_MIN_EDGE = 1400        # small images are upscaled to about this before tesseract
+VISION_MAX_EDGE = 1024     # longest edge of the copy a NATIVE vision model sees
+VISION_FALLBACK_MAX_EDGE = 896   # ...and the swap-in fallback VLM (CPU CLIP: tokens are slow)
+OCR_LANG = "eng"
+_OCR_TOKEN_RE = re.compile(r"[A-Za-z0-9]")
+_OCR_LANG_OK: Optional[bool] = None
+
+
+def ocr_available() -> tuple[bool, str]:
+    """(ok, reason). Tesseract without its English data fails on EVERY call
+    ("Failed loading language 'eng'") -- which looks exactly like an image
+    with no text, so say so instead."""
+    global _OCR_LANG_OK
     exe = shutil.which("tesseract")
     if not exe:
-        return ""
+        return False, "tesseract is not installed (sudo pacman -S tesseract tesseract-data-eng)"
+    if _OCR_LANG_OK is None:
+        try:
+            out = subprocess.run([exe, "--list-langs"], capture_output=True, text=True, timeout=10,
+                                 stdin=subprocess.DEVNULL)
+            langs = (out.stdout or "") + (out.stderr or "")
+            _OCR_LANG_OK = any(ln.strip() == OCR_LANG for ln in langs.splitlines())
+        except (OSError, subprocess.TimeoutExpired):
+            _OCR_LANG_OK = False
+    if not _OCR_LANG_OK:
+        return False, "tesseract has no English data (sudo pacman -S tesseract-data-eng)"
+    return True, ""
+
+
+def _tesseract(exe: str, img_path: str, psm: str, timeout: float) -> str:
     try:
-        r = subprocess.run([exe, str(Path(path).resolve()), "-", "--psm", "3"],
-                           capture_output=True, text=True, timeout=timeout,
-                           stdin=subprocess.DEVNULL)
+        r = subprocess.run([exe, img_path, "-", "-l", OCR_LANG, "--psm", psm], capture_output=True,
+                           text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return ""
-    txt = (r.stdout or "").replace("\x0c", "").strip()
-    return re.sub(r"\n{3,}", "\n\n", txt)
+    return (r.stdout or "").replace("\x0c", "")
+
+
+def clean_ocr_line(line: str, *, strict: bool = True) -> str:
+    """'' for OCR noise, else the trimmed line. Strict mode (sparse /
+    inverted passes over photos) keeps lines with a digit, mostly-uppercase
+    labels (USB, AUX, MP5/RADIO PLAYER), or real multi-word text -- and drops
+    the 'eee', 'Dae', 'wtf', '| ~' speckle those passes also produce."""
+    t = re.sub(r"\s+", " ", (line or "")).strip(" |_~-=:;'\".,`")
+    if not t:
+        return ""
+    alnum = len(_OCR_TOKEN_RE.findall(t))
+    if alnum < 2 or alnum / max(1, len(t.replace(" ", ""))) < 0.5:
+        return ""
+    if not strict:
+        return t
+    letters = [c for c in t if c.isalpha()]
+    upper = sum(c.isupper() for c in letters)
+    words = re.findall(r"[A-Za-z]{3,}", t)
+    if any(c.isdigit() for c in t) and alnum >= 2:
+        return t
+    if letters and upper / len(letters) >= 0.7 and len(letters) >= 2:
+        return t
+    if len(words) >= 2 and sum(len(w) >= 4 for w in words) >= 1:
+        return t
+    return ""
+
+
+def _ocr_key(t: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", t.lower())
+
+
+def merge_ocr_lines(*passes: str, strict: bool = True, accepted: str = "") -> str:
+    """Union of the passes' meaningful lines in first-seen order; near-duplicate
+    readings of the same label ('MPS/RADIO PLAYER' vs 'MP5/RADIO PLAYER') are
+    kept once."""
+    import difflib
+    keys: list[str] = []
+    out: list[str] = []
+    for ln in (accepted or "").splitlines():   # already-cleaned lines (lenient pass)
+        k = _ocr_key(ln)
+        if ln.strip() and k and k not in keys:
+            keys.append(k)
+            out.append(ln.strip())
+    for text in passes:
+        for ln in (text or "").splitlines():
+            t = clean_ocr_line(ln, strict=strict)
+            k = _ocr_key(t)
+            if not t or not k:
+                continue
+            if any(k == o or (len(k) >= 5 and difflib.SequenceMatcher(None, k, o).ratio() >= 0.8)
+                   for o in keys):
+                continue
+            keys.append(k)
+            out.append(t)
+    return "\n".join(out)
+
+
+def _ocr_variants(path: Path, tmpdir: str) -> list[tuple[str, str]]:
+    """[(png_path, psm)] tuned on real hardware photos (white print on a black
+    car stereo): plain autocontrast for dark-on-light, then INVERTED grayscale
+    (+ an unsharp mask, which is what pulled 'USB', 'AUX' and the model code
+    out of a 1600 px dashboard photo) at 1x / 2x / 3x, all --psm 11 (sparse)."""
+    try:
+        from PIL import Image, ImageFilter, ImageOps
+    except ImportError:
+        return []
+    try:
+        with Image.open(path) as im:
+            im = ImageOps.exif_transpose(im)
+            g = ImageOps.grayscale(im)
+    except Exception:
+        return []
+    longest = max(g.size)
+    if 0 < longest < OCR_MIN_EDGE:
+        k = OCR_MIN_EDGE / longest
+        g = g.resize((max(1, int(g.width * k)), max(1, int(g.height * k))), Image.LANCZOS)
+
+    def scaled(f):
+        return g if f == 1 else g.resize((int(g.width * f), int(g.height * f)), Image.LANCZOS)
+
+    sharpen = ImageFilter.UnsharpMask(radius=2, percent=150, threshold=3)
+    plan = [
+        ("norm", ImageOps.autocontrast(g, cutoff=1), "11"),
+        ("inv_sharp_1x", ImageOps.autocontrast(ImageOps.invert(g), cutoff=1).filter(sharpen), "11"),
+        ("inv_sharp_2x", ImageOps.autocontrast(ImageOps.invert(scaled(2)), cutoff=1).filter(sharpen), "11"),
+        ("inv_3x", ImageOps.autocontrast(ImageOps.invert(scaled(3)), cutoff=1), "11"),
+    ]
+    out = []
+    for name, img, psm in plan:
+        f = os.path.join(tmpdir, f"{name}.png")
+        img.save(f)
+        out.append((f, psm))
+    return out
+
+
+def ocr_image(path: str | os.PathLike, timeout: float = 45.0) -> str:
+    """Verbatim OCR via tesseract (offline), tuned for hardware photos AND
+    screenshots: one structured pass (--psm 3) over the original for normal
+    text, then the sparse normal + INVERTED passes from _ocr_variants (white
+    print on black plastic / PCBs), merged and de-garbaged. '' when tesseract
+    or its English data is missing (see ocr_available)."""
+    ok, _why = ocr_available()
+    if not ok:
+        return ""
+    exe = shutil.which("tesseract") or "tesseract"
+    src = Path(path).resolve()
+    structured = merge_ocr_lines(_tesseract(exe, str(src), "3", timeout), strict=False)
+    with tempfile.TemporaryDirectory(prefix="magic-ocr-") as td:
+        variants = _ocr_variants(src, td)
+        sparse = [_tesseract(exe, f, psm, timeout) for f, psm in variants]
+    return merge_ocr_lines(*sparse, strict=True, accepted=structured) if sparse else structured
+
+
+def vision_copy(raw: bytes, max_edge: int = VISION_MAX_EDGE) -> tuple[bytes, str]:
+    """The copy of an image the vision LLM sees: EXIF-upright, longest edge
+    <= max_edge, JPEG 90. CLIP runs on the CPU here and its encode time grows
+    steeply with image tokens (a 1204x1596 photo = 2451 tokens = 429 s), so
+    the full-res original stays on disk for OCR/archive and only this copy is
+    sent. Returns (bytes, mime); the input unchanged if Pillow can't read it."""
+    try:
+        import io
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(raw)) as im:
+            upright = im.getexif().get(274, 1) in (0, 1)   # 274 = EXIF Orientation
+            if max(im.size) <= max_edge and (im.format or "").upper() == "JPEG" and upright:
+                return raw, "image/jpeg"
+            im = ImageOps.exif_transpose(im)
+            im = im.convert("RGB")
+            im.thumbnail((max_edge, max_edge), Image.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=90)
+            return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return raw, ""
 
 
 VISION_SCAN_PROMPT = (
@@ -596,3 +754,43 @@ def grounded_system_prompt(session: ReaSession, *, has_web: bool = False) -> str
         rules += (" Use the Live Internet Search Results only for facts about the target's packages, domains, "
                   "CVEs or components, and cite them.")
     return base + rules
+
+
+# ------------------------------------------------- main-engine REA turns
+# REA Q&A runs through main Magic's chat engine (reply.answer under
+# reply.scoped_turn) on the dedicated "rea" thread. The engine adds its own
+# static context (persona, profile, pitfalls, skills, memory), so the REA
+# pieces get tighter budgets than the old standalone prompt.
+PINNED_TARGET_BUDGET = 7000
+PINNED_EXTRA_BUDGET = 8000
+THREAD_HISTORY_BUDGET = 4200
+
+
+def pinned_context(session: ReaSession, extra_parts: Optional[list[str]] = None, *,
+                   has_web: bool = False) -> str:
+    """The pinned REA block for this turn: grounding rules + the active
+    target's evidence + extra evidence (strings / decompiled code)."""
+    rules = grounded_system_prompt(session, has_web=has_web)
+    blocks = ["=== REA MODE (pinned for this thread) ===\n" + rules]
+    tb = session.target_block(PINNED_TARGET_BUDGET)
+    if tb:
+        blocks.append(tb)
+    used = 0
+    for part in extra_parts or []:
+        if not part:
+            continue
+        room = PINNED_EXTRA_BUDGET - used
+        if room < 200:
+            break
+        piece = clip_text(part, room)
+        blocks.append(piece)
+        used += len(piece)
+    return "\n\n".join(blocks)
+
+
+def thread_history_text(session: ReaSession, turns: int = HISTORY_PROMPT_TURNS,
+                        budget: int = THREAD_HISTORY_BUDGET) -> str:
+    """The active target's last turns in main chat's history format."""
+    blk = session.history_block(turns=turns, budget=budget)
+    return blk.replace("=== Earlier in this REA thread (same target) ===\n",
+                       "Earlier in this REA thread (same target, most recent last):\n")

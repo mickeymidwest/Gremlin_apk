@@ -772,11 +772,12 @@ def image_scan_record(path: str, *, project_root: Optional[str] = None) -> dict:
     p = Path(path).resolve()
     sha = rea_memory.file_sha256(p)
     cache = _cache(root)
-    ocr = cache.get(sha, "ocr") if sha else None
+    ocr_args = {"v": rea_memory.OCR_VERSION}   # new pipeline -> old cached OCR is ignored
+    ocr = cache.get(sha, "ocr", ocr_args) if sha else None
     if not isinstance(ocr, str):
         ocr = rea_memory.ocr_image(p)
         if sha:
-            cache.set(sha, "ocr", ocr or " ")
+            cache.set(sha, "ocr", ocr or " ", ocr_args)
     ocr = (ocr or "").strip()
     return {"sha256": sha, "ocr_text": ocr, "codes": rea_memory.extract_codes(ocr)}
 

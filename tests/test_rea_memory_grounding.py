@@ -35,13 +35,22 @@ def _png(seed: int) -> bytes:
 class _Chat(ModelBackend):
     def __init__(self):
         super().__init__(ModelInfo(name="magic", kind="local"))
+        # REA answers come from main Magic's engine: the pinned target + thread
+        # arrive as prior messages (history), the question as the prompt. Only
+        # ANSWER calls are recorded here, as "<history>\n\n<prompt>"; the
+        # engine's own review calls go to self.reviews.
         self.prompts: list[tuple[str, str]] = []
+        self.reviews: list[str] = []
 
     def is_available(self):
         return True
 
     async def generate(self, prompt, system=None, max_tokens=512, temperature=0.3, history=None):
-        self.prompts.append((prompt, system or ""))
+        if prompt.startswith("User's request:"):
+            self.reviews.append(prompt)
+            return GenerationResult(model="magic", text='{"needs_work": false}')
+        hist = "\n\n".join(str(m.get("content", "")) for m in (history or []) if isinstance(m, dict))
+        self.prompts.append((hist + "\n\n" + prompt, system or ""))
         return GenerationResult(model="magic", text=f"grounded answer #{len(self.prompts)}")
 
 
@@ -50,6 +59,7 @@ class _Vision(ModelBackend):
         super().__init__(ModelInfo(name="qwen2.5-vl-7b", kind="local"))
         self.replies = list(replies)
         self.calls: list[tuple[str, int]] = []
+        self.images: list[bytes] = []
 
     def is_available(self):
         return True
@@ -59,6 +69,7 @@ class _Vision(ModelBackend):
 
     async def generate_with_images(self, prompt, images, image_mime="image/jpeg", max_tokens=1536, temperature=0.2):
         self.calls.append((prompt, len(images[0])))
+        self.images.append(images[0])
         return GenerationResult(model="v", text=self.replies.pop(0) if self.replies else "nothing more visible")
 
     async def unload(self):
@@ -137,12 +148,14 @@ def test_image_scan_followups_stay_anchored_and_keep_thread(env):
     assert "=== Active Scanned Image (scan-" in prompt
     assert "FIRMWARE v3.1.7" in prompt and "router status screen" in prompt
     assert "--- OCR text (verbatim) ---" in prompt
-    assert "SCANNED IMAGE" in system and "never guess" in system and "ACTIVE TARGET" in system
+    # grounding rules are pinned into the rea thread's turn context
+    assert "=== REA MODE (pinned for this thread) ===" in prompt
+    assert "SCANNED IMAGE" in prompt and "never guess" in prompt and "ACTIVE TARGET" in prompt
     assert len(vis.calls) == 1   # answered from stored evidence, no re-look
 
     _ask(c, "which URL does the update come from?")
     prompt2, _ = chat.prompts[-1]
-    assert "=== Earlier in this REA thread (same target) ===" in prompt2
+    assert "Earlier in this REA thread (same target" in prompt2
     assert "User: what is the error code?" in prompt2 and "grounded answer #1" in prompt2
     assert prompt2.rstrip().endswith("which URL does the update come from?")
 
@@ -150,7 +163,11 @@ def test_image_scan_followups_stay_anchored_and_keep_thread(env):
     d3 = _ask(c, "what colour is the LED on the left?")
     assert "solid amber" in d3["answer"] and "Looked again" in d3["answer"]
     assert len(vis.calls) == 2 and "Follow-up: what colour is the LED on the left?" in vis.calls[-1][0]
-    assert vis.calls[-1][1] == len(_png(1))      # the stored scan bytes were re-passed
+    # the SAVED scan was re-passed -- as the downscaled vision copy (JPEG), same picture
+    from PIL import Image as _Im
+    import io as _io
+    sent = _Im.open(_io.BytesIO(vis.images[-1]))
+    assert sent.size == (4, 4) and sent.format == "JPEG"
     _ask(c, "so is the device healthy?")
     prompt4, _ = chat.prompts[-1]
     assert "Later close looks at the saved image" in prompt4 and "solid amber" in prompt4
@@ -207,7 +224,7 @@ def test_image_without_vision_model_uses_ocr_and_admits_limits(env):
     _ask(c, "what colour is the sticker on the left?")   # visual, but no vision head
     prompt, system = chat.prompts[-1]
     assert "PART NO 7781-A" in prompt
-    assert "not visible/legible in the scan" in system and "never guess" in system
+    assert "not visible/legible in the scan" in prompt and "never guess" in prompt
     assert not vis.calls
 
 
@@ -247,7 +264,7 @@ def test_file_target_thread_recorded_and_budgeted(env):
         I.inspect_any = orig
     prompt, system = chat.prompts[-1]
     assert "=== REA Report for Active Target (demo.apk) ===" in prompt
-    assert "ACTIVE TARGET is demo.apk" in system
+    assert "ACTIVE TARGET is demo.apk" in prompt
     # only the last turns, each clipped; whole prompt well inside 16k tokens
     # asked at question 8: the six earlier turns 2..7 are sent, 0..1 are not
     assert "question 1 about" not in prompt and "question 2 about" in prompt and "question 7 about" in prompt
