@@ -16,6 +16,7 @@ from __future__ import annotations
 import io
 import json
 import re
+import shutil
 import time
 import zipfile
 from pathlib import Path
@@ -32,6 +33,14 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 # A single build's zip is capped so a runaway/huge folder can't wedge the
 # phone download or the server's memory (the zip is built in RAM).
 MAX_ZIP_BYTES = 50 * 1024 * 1024
+
+
+class BuildValidationError(ValueError):
+    """Raised when a build id/directory fails safety or marker verification (HTTP 400)."""
+
+
+class BuildNotFoundError(LookupError):
+    """Raised when a syntactically valid build id does not exist among marked builds (HTTP 404)."""
 
 
 def source_info(source_dir: Optional[str]) -> dict:
@@ -91,38 +100,105 @@ def _dir_stats(root: Path) -> tuple[int, int]:
     return total, count
 
 
-def _resolve(name: str) -> Optional[Path]:
+def _resolve(name: str, builds_root: Optional[Path] = None) -> Optional[Path]:
     """A validated build folder for `name`, or None. Rejects anything
-    that isn't a bare name, isn't directly under ~/Downloads, or has no
-    marker -- so this can never be walked out to an arbitrary path."""
+    that isn't a bare name, isn't directly under `builds_root`, is a symlink,
+    or has no marker -- so this can never be walked out to an arbitrary path."""
+    base = builds_root if builds_root is not None else BUILDS_DIR
     if not _NAME_RE.match(name or ""):
         return None
-    root = (BUILDS_DIR / name).resolve()
-    if root.parent != BUILDS_DIR.resolve() or not root.is_dir():
+    candidate = base / name
+    if candidate.is_symlink():
         return None
-    if not (root / MARKER).is_file():
+    root = candidate.resolve()
+    base_resolved = base.resolve()
+    if root.parent != base_resolved or not root.is_dir():
+        return None
+    marker = root / MARKER
+    if not marker.is_file() or marker.is_symlink():
         return None
     return root
 
 
-def list_builds() -> list[dict]:
-    """Every build folder under ~/Downloads, newest first."""
+def _validate_deletable_build_dir(target_dir: Path, builds_root: Path) -> Path:
+    """Centralized fail-closed safety guard before any `shutil.rmtree` call.
+
+    - Rejects symlinks (`target_dir` or `builds_root` or `.magic-build.json`).
+    - Canonicalizes with `.resolve()` and verifies `resolved_target` is a direct
+      subdirectory strictly inside `resolved_root` (`is_relative_to` and `!=`).
+    - Verifies `.magic-build.json` exists as a regular file and parses as a JSON
+      object (`dict`), so unmarked personal directories in `~/Downloads` can NEVER
+      be modified or deleted.
+    """
+    if target_dir is None or builds_root is None:
+        raise BuildValidationError("missing build directory or builds root")
+    if builds_root.is_symlink():
+        raise BuildValidationError("builds root cannot be a symlink")
+    if target_dir.is_symlink():
+        raise BuildValidationError(f"refusing to delete symlink build directory: {target_dir.name}")
+    resolved_root = builds_root.resolve()
+    try:
+        resolved_target = target_dir.resolve(strict=True)
+    except OSError as exc:
+        raise BuildValidationError(f"build directory could not be resolved: {exc}") from exc
+
+    if not resolved_target.is_relative_to(resolved_root) or resolved_target == resolved_root:
+        raise BuildValidationError("target directory escapes builds root")
+    if resolved_target.parent != resolved_root:
+        raise BuildValidationError("target directory must be a direct child of builds root")
+    if not _NAME_RE.match(resolved_target.name):
+        raise BuildValidationError(f"invalid build directory name: {resolved_target.name!r}")
+    if not resolved_target.is_dir():
+        raise BuildValidationError("target path is not a directory")
+
+    marker = resolved_target / MARKER
+    if marker.is_symlink() or not marker.is_file():
+        raise BuildValidationError(f"refusing to delete unmarked directory (missing {MARKER})")
+    try:
+        parsed = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BuildValidationError(f"refusing to delete directory with invalid {MARKER}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise BuildValidationError(f"refusing to delete directory: {MARKER} is not a JSON object")
+    return resolved_target
+
+
+def _disk_tree_bytes(root: Path) -> int:
+    """Actual total bytes on disk inside `root` (without following symlinks)."""
+    total = 0
+    for p in root.rglob("*"):
+        try:
+            if not p.is_symlink() and p.is_file():
+                total += p.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def list_builds(builds_root: Optional[Path] = None) -> list[dict]:
+    """Every valid `.magic-build.json`-marked build folder under `builds_root`, newest first."""
+    base = builds_root if builds_root is not None else BUILDS_DIR
     out = []
-    if not BUILDS_DIR.is_dir():
+    if not base.is_dir() or base.is_symlink():
         return out
-    for child in BUILDS_DIR.iterdir():
-        if not child.is_dir():
+    for child in base.iterdir():
+        if child.is_symlink() or not child.is_dir():
+            continue
+        if not _NAME_RE.match(child.name):
             continue
         marker = child / MARKER
-        if not marker.is_file():
+        if marker.is_symlink() or not marker.is_file():
             continue
         try:
-            meta = json.loads(marker.read_text())
+            meta = json.loads(marker.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            meta = {}
+            continue
+        if not isinstance(meta, dict):
+            continue
         size, files = _dir_stats(child)
         single = _single_payload_file(child)
         out.append({
+            "id": child.name,
             "name": child.name,
             "goal": meta.get("goal", ""),
             "created": meta.get("created"),
@@ -141,6 +217,100 @@ def list_builds() -> list[dict]:
         })
     out.sort(key=lambda b: b.get("created") or 0, reverse=True)
     return out
+
+
+def delete_build(build_id: str, builds_root: Optional[Path] = None) -> dict:
+    """Safely delete a single marked build by `build_id` (never accepting raw paths)."""
+    base = builds_root if builds_root is not None else BUILDS_DIR
+    raw_id = (build_id or "").strip()
+    if not raw_id or not _NAME_RE.match(raw_id):
+        raise BuildValidationError(f"invalid build id: {build_id!r}")
+
+    candidate = base / raw_id
+    if candidate.is_symlink():
+        raise BuildValidationError(f"refusing to delete symlink: {raw_id!r}")
+    if candidate.exists():
+        # Distinguish unmarked/corrupt folders (400 refusal) from unknown build IDs (404)
+        _validate_deletable_build_dir(candidate, base)
+
+    discovered = list_builds(builds_root=base)
+    match = next((b for b in discovered if b["name"] == raw_id), None)
+    if match is None:
+        raise BuildNotFoundError(f"no build named {raw_id!r}")
+
+    resolved_target = _validate_deletable_build_dir(base / match["name"], base)
+    freed = _disk_tree_bytes(resolved_target)
+    shutil.rmtree(resolved_target)
+    remaining_list = list_builds(builds_root=base)
+    return {
+        "ok": True,
+        "deleted": [raw_id],
+        "deleted_count": 1,
+        "freed_bytes": int(freed),
+        "remaining": len(remaining_list),
+        "builds": remaining_list,
+    }
+
+
+def clear_builds(keep_latest: bool = False, builds_root: Optional[Path] = None) -> dict:
+    """Delete marked build folders under `builds_root`.
+
+    - `keep_latest=False`: deletes all valid `.magic-build.json`-marked builds.
+    - `keep_latest=True`: keeps the single newest versioned build (preferring a
+      versioned folder like `magic-4-76` over the duplicate `magic-apk` alias when
+      both carry the same latest build, or keeping `discovered[0]` otherwise) and
+      deletes all older marked build directories.
+    - Unmarked personal folders/files in `builds_root` are NEVER touched.
+    """
+    base = builds_root if builds_root is not None else BUILDS_DIR
+    discovered = list_builds(builds_root=base)
+    if not discovered:
+        return {
+            "ok": True,
+            "deleted": [],
+            "deleted_count": 0,
+            "freed_bytes": 0,
+            "remaining": 0,
+            "builds": [],
+        }
+
+    keep_names: set[str] = set()
+    if keep_latest:
+        newest = discovered[0]
+        # If the top timestamp entry is the `magic-apk` alias and there is a
+        # matching versioned build (same version or created within 60s with same size),
+        # keep the versioned build as the single latest entry so the version label
+        # stays clear in Desktop Builds while freeing the duplicate 32 MB copy.
+        if newest["name"] == "magic-apk" and len(discovered) > 1:
+            non_alias = [b for b in discovered if b["name"] != "magic-apk"]
+            if non_alias:
+                cand = non_alias[0]
+                same_ver = bool(newest.get("version")) and newest.get("version") == cand.get("version")
+                close_ts = abs(float(newest.get("created") or 0) - float(cand.get("created") or 0)) <= 120.0
+                same_size = newest.get("size_bytes") == cand.get("size_bytes")
+                newest = cand if (same_ver or (close_ts and same_size)) else newest
+        keep_names.add(newest["name"])
+
+    deleted: list[str] = []
+    freed_total = 0
+    for item in discovered:
+        bname = item["name"]
+        if bname in keep_names:
+            continue
+        resolved_target = _validate_deletable_build_dir(base / bname, base)
+        freed_total += _disk_tree_bytes(resolved_target)
+        shutil.rmtree(resolved_target)
+        deleted.append(bname)
+
+    remaining_list = list_builds(builds_root=base)
+    return {
+        "ok": True,
+        "deleted": deleted,
+        "deleted_count": len(deleted),
+        "freed_bytes": int(freed_total),
+        "remaining": len(remaining_list),
+        "builds": remaining_list,
+    }
 
 
 def _single_payload_file(root: Path) -> Optional[Path]:

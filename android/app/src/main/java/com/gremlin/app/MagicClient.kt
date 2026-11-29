@@ -137,9 +137,21 @@ data class BuildInfo(
     /** if the build is exactly one file, its name (e.g. "magic.apk") --
      *  the app pulls it raw so an .apk installs with no unzip. "" otherwise. */
     val singleFile: String = "",
+    val id: String = name,
+    val version: String = "",
 ) {
     val isApk: Boolean get() = singleFile.endsWith(".apk", ignoreCase = true)
 }
+
+data class BuildsClearResult(
+    val ok: Boolean,
+    val deleted: List<String> = emptyList(),
+    val deletedCount: Int = 0,
+    val freedBytes: Long = 0L,
+    val remaining: Int = 0,
+    val builds: List<BuildInfo> = emptyList(),
+    val error: String? = null,
+)
 
 /** Result of an admin-token-gated call (slash commands in
  * MainActivity) -- deliberately the same (ok, message) shape for
@@ -1412,29 +1424,106 @@ class MagicClient(private val prefs: SharedPreferences, private val appContext: 
 
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            val json = JSONObject(stream.bufferedReader().use { it.readText() })
+            val raw = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
             if (code !in 200..299) {
-                return Pair(emptyList(), json.optString("error", "HTTP $code"))
+                val parsedErr = BuildsJsonParser.parseBuildsListResponse(raw).second
+                return Pair(emptyList(), parsedErr ?: "HTTP $code")
             }
-            val arr = json.optJSONArray("builds") ?: JSONArray()
-            val out = ArrayList<BuildInfo>(arr.length())
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                out.add(
-                    BuildInfo(
-                        name = o.optString("name"),
-                        goal = o.optString("goal"),
-                        sizeBytes = o.optLong("size_bytes"),
-                        fileCount = o.optInt("file_count"),
-                        tooBig = o.optBoolean("too_big"),
-                        singleFile = o.optString("single_file", ""),
-                    )
-                )
-            }
-            Pair(out, null)
+            val (out, err) = BuildsJsonParser.parseBuildsListResponse(raw)
+            Pair(out, err)
         } catch (e: Exception) {
             Pair(emptyList(), "Couldn't reach desktop: ${e.message}")
         }
+    }
+
+    /** Deletes a single marked desktop build via `DELETE /builds/{buildId}`. */
+    fun deleteBuild(buildId: String): BuildsClearResult {
+        val host = prefs.getString("host", null)
+        val port = prefs.getInt("port", 0)
+        val token = prefs.getString("token", null)
+        if (host == null || port == 0 || token == null) {
+            return BuildsClearResult(ok = false, error = "Not paired with a desktop")
+        }
+        return try {
+            val safe = URLEncoder.encode(buildId, "UTF-8")
+            val url = URL("http://$host:$port/builds/$safe")
+            val connection = url.openConnection() as HttpURLConnection
+            connection.requestMethod = "DELETE"
+            connection.setRequestProperty("Authorization", "Bearer $token")
+            connection.connectTimeout = 8_000
+            connection.readTimeout = 20_000
+
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val raw = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            BuildsJsonParser.parseMutationResponse(raw, httpOk = code in 200..299, httpCode = code)
+        } catch (e: Exception) {
+            BuildsClearResult(ok = false, error = "Couldn't reach desktop: ${e.message}")
+        }
+    }
+
+    /** Bulk-clears desktop builds via `POST /builds/clear` (`keep_latest = true/false`). */
+    fun clearBuilds(keepLatest: Boolean): BuildsClearResult {
+        val host = prefs.getString("host", null)
+        val port = prefs.getInt("port", 0)
+        val token = prefs.getString("token", null)
+        if (host == null || port == 0 || token == null) {
+            return BuildsClearResult(ok = false, error = "Not paired with a desktop")
+        }
+        return try {
+            val url = URL("http://$host:$port/builds/clear")
+            val connection = url.openConnection() as HttpURLConnection
+            connection.requestMethod = "POST"
+            connection.setRequestProperty("Authorization", "Bearer $token")
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.connectTimeout = 8_000
+            connection.readTimeout = 30_000
+            connection.doOutput = true
+
+            val body = """{"keep_latest":${if (keepLatest) "true" else "false"}}"""
+            connection.outputStream.bufferedWriter().use { it.write(body) }
+
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val raw = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            BuildsJsonParser.parseMutationResponse(raw, httpOk = code in 200..299, httpCode = code)
+        } catch (e: Exception) {
+            BuildsClearResult(ok = false, error = "Couldn't reach desktop: ${e.message}")
+        }
+    }
+
+    /** Deletes stale downloaded `.apk` / cached build files stored inside Magic's
+     * own `cacheDir` and `getExternalFilesDir(null)` on the phone. Returns bytes freed. */
+    fun clearLocalBuildCache(): Long {
+        var freed = 0L
+        fun sweepDir(dir: File?, onlyApk: Boolean) {
+            val children = dir?.listFiles() ?: return
+            for (f in children) {
+                try {
+                    if (f.isFile) {
+                        val isTarget = if (onlyApk) {
+                            f.name.endsWith(".apk", ignoreCase = true)
+                        } else {
+                            true
+                        }
+                        if (isTarget) {
+                            val sz = f.length().coerceAtLeast(0L)
+                            if (f.delete()) freed += sz
+                        }
+                    } else if (f.isDirectory && f.name == "builds") {
+                        sweepDir(f, onlyApk = false)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+        sweepDir(File(appContext.cacheDir, "builds"), onlyApk = false)
+        sweepDir(appContext.cacheDir, onlyApk = true)
+        try {
+            sweepDir(appContext.getExternalFilesDir(null), onlyApk = true)
+        } catch (_: Exception) {
+        }
+        return freed
     }
 
     /** Downloads a build and streams it into `dest` (e.g. a Storage

@@ -517,11 +517,25 @@ def create_app(
     _IDLE_IGNORE_PATHS = frozenset({"/status", "/health", "/metrics"})
 
     @app.before_request
-    def _track_user_activity() -> None:
-        if request.method == "POST" and request.path not in _IDLE_IGNORE_PATHS:
+    def _track_user_activity():
+        if request.method in ("POST", "DELETE") and request.path not in _IDLE_IGNORE_PATHS:
             now_m = time.monotonic()
             with _activity_lock:
                 _last_user_activity_mono[0] = now_m
+        raw_uri = str(
+            request.environ.get("RAW_URI")
+            or request.environ.get("REQUEST_URI")
+            or ""
+        )
+        if request.method == "DELETE" and (
+            "/builds/.." in raw_uri
+            or "/builds/%2e%2e" in raw_uri.lower()
+            or request.path in ("/builds", "/builds/")
+        ):
+            auth_error = _check_auth()
+            if auth_error:
+                return auth_error
+            return jsonify({"ok": False, "error": "invalid build id (path traversal rejected)"}), 400
 
     # Health: consecutive answer failures. The wedge failure mode (CUDA
     # context corrupted, process still up, every generate() returns an
@@ -2831,6 +2845,34 @@ def create_app(
         if auth_error:
             return auth_error
         return jsonify({"builds": builds.list_builds()})
+
+    @app.route("/builds/clear", methods=["POST"])
+    def builds_clear_route():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        body = request.get_json(silent=True)
+        if body is not None and not isinstance(body, dict):
+            return jsonify({"ok": False, "error": "expected JSON object"}), 400
+        keep_latest = bool((body or {}).get("keep_latest", False))
+        try:
+            res = builds.clear_builds(keep_latest=keep_latest)
+        except builds.BuildValidationError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        return jsonify(res)
+
+    @app.route("/builds/<path:build_id>", methods=["DELETE"])
+    def builds_delete_route(build_id: str):
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        try:
+            res = builds.delete_build(build_id)
+        except builds.BuildValidationError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        except builds.BuildNotFoundError as e:
+            return jsonify({"ok": False, "error": str(e)}), 404
+        return jsonify(res)
 
     @app.route("/builds/<name>", methods=["GET"])
     def builds_download_route(name: str):
