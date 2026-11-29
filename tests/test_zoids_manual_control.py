@@ -170,6 +170,7 @@ def test_start_unloads_gpu_blocks_second_start_and_chat_then_stop_restores(app_a
     assert calls["env"]["MAGIC_APPROVAL_HEADLESS_DENY"] == "1"
     assert calls["env"]["ZOID_SOURCE"] == "manual"
     assert "--v2" in calls["cmd"] and "--no-commit" in calls["cmd"]
+    assert calls["cmd"][calls["cmd"].index("--max-wall-minutes") + 1] == "90"  # not zoid_loop's 180
     assert calls["cmd"][calls["cmd"].index("--max-bouts") + 1] == "2"
     assert wait_for("started")
 

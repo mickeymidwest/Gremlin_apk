@@ -38,6 +38,10 @@ BUSY_MESSAGE = "Zoids battle is running — tap Stop Battle in Settings to chat"
 STOP_GRACE_S = 10.0
 VRAM_RELEASE_WAIT_S = 8.0
 DEFAULT_CHAT_GUARD_MIN = 15.0
+# Wall-clock cap for a manual run, matching the 4 AM timer's ZOID_MINUTES=90.
+# Without it zoid_loop.py's own 180 min default applies, and a stuck run could
+# hold the GPU (and block chat) for 3 h unless someone taps Stop.
+MANUAL_MAX_WALL_MINUTES = 90.0
 
 _battle_gate = threading.Event()
 
@@ -207,7 +211,8 @@ class ManualRunner:
 
     def build_cmd(self, max_bouts: Optional[int]) -> list[str]:
         cmd = ["nice", "-n", "10", "ionice", "-c", "2", "-n", "7",
-               self._python, str(self.root / "zoid_loop.py"), "--v2", "--no-commit"]
+               self._python, str(self.root / "zoid_loop.py"), "--v2", "--no-commit",
+               "--max-wall-minutes", f"{MANUAL_MAX_WALL_MINUTES:g}"]
         if max_bouts is not None:
             cmd += ["--max-bouts", str(int(max_bouts))]
         return cmd
