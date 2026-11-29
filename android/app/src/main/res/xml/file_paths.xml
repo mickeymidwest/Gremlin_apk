@@ -2,4 +2,6 @@
 <paths>
     <!-- downloaded build artifacts staged for the system installer -->
     <cache-path name="builds" path="builds/" />
+    <!-- REA Mode full-resolution camera captures (deleted after upload) -->
+    <cache-path name="rea_camera" path="rea_camera/" />
 </paths>
