@@ -202,7 +202,10 @@ class ManualRunner:
         self._started_at: Optional[float] = None
         self._log_path: Optional[Path] = None
         self._waiter: Optional[threading.Thread] = None
+        self._stopping = False
         self.last_exit_code: Optional[int] = None
+        self.last_error: str = ""
+        self.last_log: str = ""
 
     # -- state
     def is_running(self) -> bool:
@@ -226,8 +229,16 @@ class ManualRunner:
             if live.get("running"):
                 raise BattleAlreadyRunning(
                     f"a {live.get('source') or 'nightly'} Zoids battle is already running (pid {live.get('pid')})")
+            if live.get("stale") or live.get("stop_requested"):
+                # Reap leftovers from a crashed / SIGKILLed / stopped run (dead
+                # pid, or a stop flag that outlived its battle) so they can't
+                # block or confuse this start.
+                write_live_status(self.root, running=False, stop_requested=False)
             if max_bouts is not None and not (1 <= int(max_bouts) <= 50):
                 raise ValueError("max_bouts must be 1..50")
+            self.last_error = ""
+            self.last_exit_code = None
+            self._stopping = False
 
             _battle_gate.set()  # first: nothing may reload a GPU model from here on
             try:
@@ -247,12 +258,13 @@ class ManualRunner:
                     )
                 finally:
                     logf.close()
-            except Exception:
+            except Exception as e:
                 self._proc = None
                 _battle_gate.clear()
+                self.last_error = f"could not start battle: {type(e).__name__}: {e}"
                 raise
             self._started_at = time.time()
-            self.last_exit_code = None
+            self.last_log = str(self._log_path)
             write_live_status(
                 self.root, running=True, pid=int(self._proc.pid), source="manual",
                 started_at=self._started_at, current_bout=0, total_bouts=int(max_bouts or 0),
@@ -271,7 +283,21 @@ class ManualRunner:
         except Exception:
             rc = None
         self.last_exit_code = rc
+        if rc not in (0, None) and not self._stopping:
+            # Crashed / failed on its own (not via Stop): say so in /zoids/status
+            # instead of silently going back to Idle.
+            self.last_error = f"battle exited with code {rc}" + (
+                f": {self._log_tail()}" if self._log_tail() else "") + (
+                f" (log: {self.last_log})" if self.last_log else "")
         self._finalize(proc)
+
+    def _log_tail(self) -> str:
+        try:
+            lines = [ln.strip() for ln in Path(self.last_log).read_text(
+                encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            return lines[-1][-240:] if lines else ""
+        except (OSError, TypeError):
+            return ""
 
     def _finalize(self, proc: Any) -> None:
         with self._lock:
@@ -279,7 +305,10 @@ class ManualRunner:
                 _battle_gate.clear()
                 live = read_live_status(self.root)
                 if live.get("pid") in (None, getattr(proc, "pid", None)):
-                    write_live_status(self.root, running=False, finished_at=time.time())
+                    # stop_requested only means something while a battle runs;
+                    # leaving it true made the app disable Start after a Stop.
+                    write_live_status(self.root, running=False, stop_requested=False,
+                                      finished_at=time.time())
 
     # -- stop
     def stop(self, *, grace_s: float = STOP_GRACE_S) -> dict[str, Any]:
@@ -287,6 +316,7 @@ class ManualRunner:
         if proc is None or proc.poll() is not None:
             _battle_gate.clear()
             return {"stopped": False, "detail": "no manual battle running"}
+        self._stopping = True
         write_live_status(self.root, stop_requested=True)
         vram_before = self._vram_used_mb() if self._vram_used_mb else None
         killed = False
@@ -352,7 +382,7 @@ def status_payload(root: str | Path, *, state_store, runner: Optional[ManualRunn
         "current_target": str(live.get("current_target") or ""),
         "passed": int(live.get("passed") or 0),
         "failed": int(live.get("failed") or 0),
-        "stop_requested": bool(live.get("stop_requested")),
+        "stop_requested": bool(live.get("stop_requested")) and running,
         "elapsed_s": elapsed,
         "schedule_enabled": bool(state_store.get_zoids_schedule_enabled()) and pause.get("mode") != "paused",
         "pause_mode": str(pause.get("mode") or "active"),
@@ -360,4 +390,8 @@ def status_payload(root: str | Path, *, state_store, runner: Optional[ManualRunn
         "last_user_chat_ts": state_store.get_last_user_chat_ts(),
         "active_chat_guard_min": chat_guard_minutes(),
         "last_digest_summary": last_digest,
+        "stopped_early": bool(live.get("stopped_early")) and not running,
+        "last_error": (runner.last_error if runner else "") if not running else "",
+        "last_exit_code": runner.last_exit_code if runner else None,
+        "last_log": runner.last_log if runner else "",
     }

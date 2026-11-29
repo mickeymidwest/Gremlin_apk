@@ -928,7 +928,10 @@ class SettingsActivity : AppCompatActivity() {
                 startStopBtn.setBackgroundResource(R.drawable.bg_btn_primary)  // cyan, dark text
                 startStopBtn.setTextColor(getColor(R.color.magic_bg))
             }
-            startStopBtn.isEnabled = !stopping
+            // Only lock the button while a running battle is shutting down. A
+            // stale stop flag on an idle desktop used to leave "Start Battle
+            // Now" disabled forever after the first Stop.
+            startStopBtn.isEnabled = !(isRunning && stopping)
         }
 
         fun renderDigest(st: BattleStatusSnapshot) {

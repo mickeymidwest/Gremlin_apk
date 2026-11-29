@@ -240,6 +240,101 @@ def test_start_failure_clears_gate(app_and_client):
     assert client.post("/zoids/start", json={"max_bouts": "x"}, headers=H).status_code == 400
 
 
+def test_start_stop_start_again_cycle(app_and_client, tmp_path):
+    """Regression (2026-11-29): after a Stop, the live status kept
+    stop_requested=true with running=false, which made the app disable its
+    "Start Battle Now" button forever. A full Start -> Stop (SIGTERM) -> Start
+    cycle must work and report a clean idle state in between."""
+    app, client = app_and_client
+    runner = app.config["ZOIDS_MANUAL_RUNNER"]
+    _, marker, wait_for = _wire_fake_battle(runner, tmp_path, mode="term")
+
+    assert client.post("/zoids/start", json={}, headers=H).status_code == 200
+    assert wait_for("started")
+    stop = client.post("/zoids/stop", headers=H).get_json()
+    assert stop["stop"]["stopped"] is True and marker.read_text() == "sigterm"
+
+    idle = client.get("/zoids/status", headers=H).get_json()
+    assert idle["running"] is False
+    assert idle["stop_requested"] is False      # the flag that disabled Start
+    assert idle["last_error"] == ""             # a requested stop is not an error
+    live = json.loads((tmp_path / "data" / "magic" / "zoids_live_status.json").read_text())
+    assert live["stop_requested"] is False and live["running"] is False
+
+    marker.unlink()
+    again = client.post("/zoids/start", json={}, headers=H)
+    assert again.status_code == 200, again.get_json()
+    body = again.get_json()
+    assert body["running"] is True and body["stop_requested"] is False and body["gate_active"] is True
+    assert wait_for("started")
+    assert client.post("/chat", json={"message": "hi"}, headers=H).status_code == 409
+    stop2 = client.post("/zoids/stop", headers=H).get_json()
+    assert stop2["stop"]["stopped"] is True and stop2["running"] is False
+    assert not zoids_runner.battle_running()
+
+
+def test_start_reaps_stale_stop_flag_and_dead_pid(app_and_client, tmp_path):
+    """The exact on-disk state found live: running=false, stop_requested=true
+    (and a crashed run's running=true with a dead pid) must not block Start."""
+    app, client = app_and_client
+    runner = app.config["ZOIDS_MANUAL_RUNNER"]
+    _, _, wait_for = _wire_fake_battle(runner, tmp_path, mode="term")
+    zoids_runner.write_live_status(tmp_path, running=False, pid=117630, source="manual",
+                                   current_bout=1, total_bouts=4, stop_requested=True, stopped_early=True)
+    assert client.get("/zoids/status", headers=H).get_json()["stop_requested"] is False
+    assert client.post("/zoids/start", json={}, headers=H).status_code == 200
+    assert wait_for("started")
+    runner.stop(grace_s=2.0)
+
+    zoids_runner.write_live_status(tmp_path, running=True, pid=2**22 + 999, source="manual", stop_requested=True)
+    r = client.post("/zoids/start", json={}, headers=H)
+    assert r.status_code == 200, r.get_json()
+    assert wait_for("started")
+    runner.stop(grace_s=2.0)
+
+
+def test_battle_that_crashes_surfaces_last_error(app_and_client, tmp_path):
+    app, client = app_and_client
+    runner = app.config["ZOIDS_MANUAL_RUNNER"]
+    script = tmp_path / "crash.py"
+    script.write_text("import sys\nprint('Traceback: zoid_loop exploded', flush=True)\nsys.exit(3)\n")
+    real_popen = subprocess.Popen
+    runner._popen = lambda cmd, **kw: real_popen([sys.executable, str(script)], **kw)
+    runner._unload_gpu = lambda: None
+    runner._vram_used_mb = None
+    assert client.post("/zoids/start", json={}, headers=H).status_code == 200
+    deadline = time.monotonic() + 10
+    while zoids_runner.battle_running() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.1)
+    st = client.get("/zoids/status", headers=H).get_json()
+    assert st["running"] is False and st["gate_active"] is False
+    assert st["last_exit_code"] == 3
+    assert "exited with code 3" in st["last_error"] and "zoid_loop exploded" in st["last_error"]
+    assert st["last_log"].endswith(".log")
+    # A fresh start clears the old error.
+    _, _, wait_for = _wire_fake_battle(runner, tmp_path, mode="term")
+    assert client.post("/zoids/start", json={}, headers=H).status_code == 200
+    assert client.get("/zoids/status", headers=H).get_json()["last_error"] == ""
+    assert wait_for("started")
+    runner.stop(grace_s=2.0)
+
+
+def test_launch_failure_is_reported_in_status(app_and_client):
+    app, client = app_and_client
+    runner = app.config["ZOIDS_MANUAL_RUNNER"]
+    runner._unload_gpu = lambda: None
+
+    def _nope(cmd, **kw):
+        raise FileNotFoundError("venv/bin/python")
+    runner._popen = _nope
+    r = client.post("/zoids/start", json={}, headers=H)
+    assert r.status_code == 500
+    st = client.get("/zoids/status", headers=H).get_json()
+    assert "FileNotFoundError" in st["last_error"] and st["running"] is False
+    assert not zoids_runner.battle_running()
+
+
 def test_stale_live_status_with_dead_pid_reads_as_idle(tmp_path):
     zoids_runner.write_live_status(tmp_path, running=True, pid=2**22 + 12345, source="nightly")
     st = zoids_runner.read_live_status(tmp_path)

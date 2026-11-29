@@ -742,7 +742,7 @@ def create_app(
             return jsonify(_zoids_payload(ok=False, error=str(e))), 409
         except ValueError as e:
             return jsonify({"ok": False, "error": str(e)}), 400
-        except Exception as e:  # unload / spawn failure: gate already cleared
+        except Exception as e:  # unload / spawn failure: gate already cleared, last_error set
             return jsonify(_zoids_payload(ok=False, error=f"could not start battle: {type(e).__name__}: {e}")), 500
         return jsonify(_zoids_payload(started=started))
 

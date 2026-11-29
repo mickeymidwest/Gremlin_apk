@@ -175,12 +175,18 @@ object ZoidsJsonParser {
             guardMinutes = optNullableDouble(f, "active_chat_guard_min")?.toInt() ?: 15,
             lastDigestSummary = optNullableString(f, "last_digest_summary") ?: "",
             error = optNullableString(f, "error") ?: "",
+            lastError = optNullableString(f, "last_error") ?: "",
+            stoppedEarly = f["stopped_early"] == "true",
         )
     }
 
     /** Inline status under the Start/Stop button. */
     fun liveStatusLine(st: ZoidsLiveStatus): String {
-        if (!st.running) return "Idle"
+        if (!st.running) return when {
+            st.lastError.isNotEmpty() -> "Idle \u2014 last battle failed: ${st.lastError}"
+            st.stoppedEarly -> "Idle (last battle stopped early)"
+            else -> "Idle"
+        }
         if (st.stopRequested) return "Stopping\u2026"
         val bout = if (st.totalBouts > 0) "bout ${maxOf(st.currentBout, 1)}/${st.totalBouts}" else "bout ${maxOf(st.currentBout, 1)}"
         val tgt = if (st.currentTarget.isNotEmpty()) " \u2014 ${st.currentTarget}" else ""
@@ -210,4 +216,6 @@ data class ZoidsLiveStatus(
     val guardMinutes: Int,
     val lastDigestSummary: String,
     val error: String,
+    val lastError: String = "",
+    val stoppedEarly: Boolean = false,
 )

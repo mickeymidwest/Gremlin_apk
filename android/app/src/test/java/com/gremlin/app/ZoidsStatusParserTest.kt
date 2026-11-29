@@ -66,6 +66,20 @@ class ZoidsStatusParserTest {
     }
 
     @Test
+    fun idleAfterStopOrCrashIsStartableAndExplained() {
+        // Old servers reported stop_requested=true while idle; the line must still read Idle.
+        val staleStop = ZoidsJsonParser.parseZoidsStatus(
+            """{"running":false,"stop_requested":true,"stopped_early":true}""")
+        assertFalse(staleStop.running)
+        assertEquals("Idle (last battle stopped early)", ZoidsJsonParser.liveStatusLine(staleStop))
+
+        val crashed = ZoidsJsonParser.parseZoidsStatus(
+            """{"running":false,"stop_requested":false,"last_error":"battle exited with code 3: Traceback"}""")
+        assertEquals("Idle \u2014 last battle failed: battle exited with code 3: Traceback",
+            ZoidsJsonParser.liveStatusLine(crashed))
+    }
+
+    @Test
     fun parsesConflictErrorBody() {
         val st = ZoidsJsonParser.parseZoidsStatus(
             """{"ok":false,"error":"a Zoids battle is already running","running":true,"current_bout":1,"total_bouts":7}""")

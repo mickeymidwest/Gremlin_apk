@@ -1336,7 +1336,7 @@ def run_nightly_v2(
     with _stop_shield():
         write_battle_digest(store.root, digest)
     _live(store.root, running=False, passed=n_passed, failed=n_failed, current_target="",
-          stop_requested=stopped_early, stopped_early=stopped_early, finished_at=time.time())
+          stop_requested=False, stopped_early=stopped_early, finished_at=time.time())
     if prev_handler is not None:
         try:
             signal.signal(signal.SIGTERM, prev_handler)
