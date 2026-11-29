@@ -1,0 +1,9 @@
+{
+  "name": "secret-redactor",
+  "category": "pysec",
+  "task_id": "secretredactor",
+  "difficulty": "medium",
+  "step_budget": 18,
+  "max_tokens": 2560,
+  "prompt": "A log/config secret redactor (`redact.py`): bearer tokens, provider API keys, JSON secret fields, env lines and URL query params -- without breaking JSON or URLs.\n\nFiles: `redact.py`. The tests (`test_redact.py`) are the spec -- each failing test pins down a real bug.\nFix the implementation (keep every public name and signature; do NOT edit test_* files), until `python -m pytest -q` is fully green.\nLoop: read the code + tests -> run pytest -> fix ONE failure -> rerun -> next failure. More than one bug is planted, possibly in different files."
+}

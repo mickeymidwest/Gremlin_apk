@@ -1,0 +1,9 @@
+{
+  "name": "http-router",
+  "category": "pybugs",
+  "task_id": "httprouter",
+  "difficulty": "medium",
+  "step_budget": 18,
+  "max_tokens": 2560,
+  "prompt": "A minimal HTTP router (`router.py`): whole-path matching with percent-decoded params, query decoding, 404 vs 405, and ordered short-circuiting middleware.\n\nFiles: `router.py`. The tests (`test_router.py`) are the spec -- each failing test pins down a real bug.\nFix the implementation (keep every public name and signature; do NOT edit test_* files), until `python -m pytest -q` is fully green.\nLoop: read the code + tests -> run pytest -> fix ONE failure -> rerun -> next failure. More than one bug is planted, possibly in different files."
+}

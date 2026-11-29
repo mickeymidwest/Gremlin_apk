@@ -1,0 +1,9 @@
+{
+  "name": "env-loader",
+  "category": "shellops",
+  "task_id": "envloader",
+  "difficulty": "medium",
+  "step_budget": 18,
+  "max_tokens": 2560,
+  "prompt": "A `.env` + YAML-subset config loader (`envload.py`): quoting, escapes, inline comments, nested YAML with dedent, typed coercion, and defaults < yaml < .env < environment precedence.\n\nFiles: `envload.py`. The tests (`test_envload.py`) are the spec -- each failing test pins down a real bug.\nFix the implementation (keep every public name and signature; do NOT edit test_* files), until `python -m pytest -q` is fully green.\nLoop: read the code + tests -> run pytest -> fix ONE failure -> rerun -> next failure. More than one bug is planted, possibly in different files."
+}

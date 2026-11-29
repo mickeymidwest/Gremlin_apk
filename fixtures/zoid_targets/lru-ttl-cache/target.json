@@ -1,0 +1,9 @@
+{
+  "name": "lru-ttl-cache",
+  "category": "pyarch",
+  "task_id": "lruttlcache",
+  "difficulty": "medium",
+  "step_budget": 18,
+  "max_tokens": 2560,
+  "prompt": "An LRU cache with per-entry TTL, an injectable monotonic clock, and a lock (`cache.py`).\n\nFiles: `cache.py`. The tests (`test_cache.py`) are the spec -- each failing test pins down a real bug.\nFix the implementation (keep every public name and signature; do NOT edit test_* files), until `python -m pytest -q` is fully green.\nLoop: read the code + tests -> run pytest -> fix ONE failure -> rerun -> next failure. More than one bug is planted, possibly in different files."
+}

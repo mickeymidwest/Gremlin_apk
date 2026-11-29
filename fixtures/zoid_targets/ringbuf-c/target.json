@@ -1,0 +1,9 @@
+{
+  "name": "ringbuf-c",
+  "category": "cfuzz",
+  "task_id": "ringbufc",
+  "difficulty": "medium",
+  "step_budget": 18,
+  "max_tokens": 2560,
+  "prompt": "A fixed-capacity C ring buffer (`src/ringbuf.c`, contract in `src/ringbuf.h`): full/empty detection, wrap-around, overwrite-oldest semantics, peek across the wrap -- ASan/UBSan clean.\n\nFiles: `src/ringbuf.c`. The tests (`src/ringbuf.h`, `test_ringbuf_cases.c`, `test_ringbuf.py`) are the spec -- each failing test pins down a real bug.\nFix the implementation (keep every public name and signature; do NOT edit test_* files), until `python -m pytest -q` is fully green.\nLoop: read the code + tests -> run pytest -> fix ONE failure -> rerun -> next failure. More than one bug is planted, possibly in different files.\nThis is C: build/run is done by the pytest wrapper with clang -fsanitize=address,undefined, so an AddressSanitizer/UBSan report in the output IS the failing bug -- read the stack frame it points at. Fix only src/*.c (the header documents the contract)."
+}

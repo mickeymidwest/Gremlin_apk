@@ -207,6 +207,12 @@ def targets() -> list[dict]:
     if ini.is_dir():
         T.append(_cfuzz(ini, "inifuzz"))
 
+    # In-repo training targets (fixtures/zoid_targets/*/target.json): harder,
+    # offline, deterministic bugfix repos across pyarch / pysec / pybugs /
+    # pymulti / cfuzz / shellops. See magic_core/magic/zoid_targets.py.
+    from magic_core.magic import zoid_targets as _zt
+    T.extend(_zt.discover(ROOT))
+
     multi = HOME / "Downloads" / "pybugs-multi"
     if multi.is_dir():
         T.append(dict(name="bank-multi", repo=multi, verifier=PytestVerifier(),

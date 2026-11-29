@@ -1,0 +1,9 @@
+{
+  "name": "rate-limiter",
+  "category": "pymulti",
+  "task_id": "ratelimiter",
+  "difficulty": "medium",
+  "step_budget": 18,
+  "max_tokens": 2560,
+  "prompt": "Rate limiting split across `bucket.py` (token bucket + sliding window, injectable clock) and `limiter.py` (per-key limiter with stale-key cleanup).\n\nFiles: `bucket.py`, `limiter.py`. The tests (`test_limiter.py`) are the spec -- each failing test pins down a real bug.\nFix the implementation (keep every public name and signature; do NOT edit test_* files), until `python -m pytest -q` is fully green.\nLoop: read the code + tests -> run pytest -> fix ONE failure -> rerun -> next failure. More than one bug is planted, possibly in different files."
+}

@@ -1,0 +1,9 @@
+{
+  "name": "ndjson-stream",
+  "category": "pybugs",
+  "task_id": "ndjsonstream",
+  "difficulty": "hard",
+  "step_budget": 18,
+  "max_tokens": 2560,
+  "prompt": "Incremental NDJSON + SSE stream decoders (`stream.py`) for chunked network input: split UTF-8, CRLF, malformed frames, trailing unterminated line, multi-line SSE data.\n\nFiles: `stream.py`. The tests (`test_stream.py`) are the spec -- each failing test pins down a real bug.\nFix the implementation (keep every public name and signature; do NOT edit test_* files), until `python -m pytest -q` is fully green.\nLoop: read the code + tests -> run pytest -> fix ONE failure -> rerun -> next failure. More than one bug is planted, possibly in different files."
+}

@@ -1,0 +1,9 @@
+{
+  "name": "sqlite-migrator",
+  "category": "pyarch",
+  "task_id": "sqlitemigrator",
+  "difficulty": "medium",
+  "step_budget": 18,
+  "max_tokens": 2560,
+  "prompt": "A tiny SQLite schema migrator (`migrator.py`): ordered, idempotent migrations tracked in PRAGMA user_version, each atomic -- a failing statement must roll the whole migration back and leave the connection usable.\n\nFiles: `migrator.py`. The tests (`test_migrator.py`) are the spec -- each failing test pins down a real bug.\nFix the implementation (keep every public name and signature; do NOT edit test_* files), until `python -m pytest -q` is fully green.\nLoop: read the code + tests -> run pytest -> fix ONE failure -> rerun -> next failure. More than one bug is planted, possibly in different files."
+}
