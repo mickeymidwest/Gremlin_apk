@@ -18,21 +18,34 @@ from typing import Optional
 from .base import ModelBackend, ModelInfo, GenerationResult
 
 # Cap how many CPU model workers stay resident at once. Each holds its GGUF
-# in RAM; this box has ~5.8GB free, so >2 small models OOM. The hive loads a
-# specialist's model on demand and evicts the least-recently-used NON-pinned
-# worker past the cap; a pinned model (the tiny classifier) stays hot.
-def _default_max_resident() -> int:
-    # On >=24GB RAM, keep up to 3 CPU workers (e.g. pinned 1.5B + 4B); stay at 2
-    # on today's ~8GB box to avoid OOM.
+# in RAM. The hive loads a specialist's model on demand and evicts the
+# least-recently-used unpinned worker past the cap.
+#   * hard pin (`pin: true`, the tiny 1.5B classifier): never evicted.
+#   * soft pin (`pin_min_ram_gb: N` and MemTotal >= N GB, the 4B Hive worker on
+#     the 31GiB box): survives LRU/cap eviction, but the low-RAM safety floor
+#     and /deep's RAM pause (_evict_all_nonpinned) still evict it.
+# On the old ~8GB box (cap 2) nothing is soft-pinned, so nothing changes there.
+LARGE_RAM_GB = 24
+
+
+def total_ram_gb() -> Optional[float]:
     try:
         with open("/proc/meminfo") as _f:
             for _line in _f:
                 if _line.startswith("MemTotal:"):
-                    _gb = int(_line.split()[1]) / (1024 * 1024)
-                    return 3 if _gb >= 24 else 2
+                    return int(_line.split()[1]) / (1024 * 1024)
     except Exception:
         pass
-    return 2
+    return None
+
+
+def _default_max_resident() -> int:
+    # >=24GB RAM: 3 CPU workers (pinned 1.5B + soft-pinned 4B + 1 dynamic slot
+    # for the coder / CPU cast voice); 2 on an ~8GB box to avoid OOM.
+    _gb = total_ram_gb()
+    if _gb is None:
+        return 2
+    return 3 if _gb >= LARGE_RAM_GB else 2
 
 
 _MAX_RESIDENT = int(os.environ.get("MAGIC_CPU_MAX_RESIDENT", str(_default_max_resident())))
@@ -92,13 +105,14 @@ def _readline(stream, timeout: float) -> Optional[str]:
 
 class CpuChatBackend(ModelBackend):
     def __init__(self, info: ModelInfo, model_path: str, n_ctx: int = 8192,
-                 pinned: bool = False):
+                 pinned: bool = False, soft_pinned: bool = False):
         super().__init__(info)
         self._model_path = model_path
         self._n_ctx = n_ctx
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
         self._pinned = pinned
+        self._soft_pinned = soft_pinned   # LRU-exempt only; low-RAM floor still evicts
         self._last_used = 0.0
 
     def _register_resident(self) -> None:
@@ -109,7 +123,8 @@ class CpuChatBackend(ModelBackend):
                 _RESIDENT.append(self)
             while len(_RESIDENT) > _MAX_RESIDENT:
                 victims = sorted((b for b in _RESIDENT
-                                  if b is not self and not b._pinned),
+                                  if b is not self and not b._pinned
+                                  and not getattr(b, "_soft_pinned", False)),
                                  key=lambda b: b._last_used)
                 # only evict a worker that is NOT mid-request: if we can grab
                 # its lock it's idle; if every candidate is busy, stay over-cap

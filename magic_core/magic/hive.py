@@ -8,9 +8,16 @@ live on the CPU helper (qwen3.5-4b-cpu) and never fight it for the card.
 A `Specialist` is a declarative role: name, purpose, system prompt, the model it
 runs on, an optional grammar (JSON schema / GBNF), a token cap, and a wall-clock
 budget. `Hive.ask()` routes a job to a specialist and runs it BOUNDED and
-BEST-EFFORT: a slow specialist is dropped at its budget and a missing CPU model
-falls back to the top-dog, so a specialist can ADD value but never block or break
-the top-dog -- the same law the two-head planner follows.
+BEST-EFFORT: a slow specialist is dropped at its budget, and a specialist whose
+CPU model isn't registered is simply UNAVAILABLE (the caller skips it). There is
+deliberately NO fallback to the GPU top-dog (`_model_for`): background hive work
+must never queue onto the card the top-dog is using. So a specialist can ADD
+value but never block or break the top-dog -- the same law the two-head planner
+follows.
+
+Residency (cpu_backend): the 1.5B classifier is hard-pinned; on >=24GB RAM the
+4B (watchdog, summarizer, critic, web_fact_checker) is soft-pinned so it stays
+warm, leaving one rotating slot for the 3B coder / patch_auditor.
 
 The existing CPU roles (classifier, plan-drafter, reflector, skill-hardener) are
 hive members wired in their own modules; this registry formalizes the team and
@@ -160,8 +167,9 @@ _WEB_FACT_SYSTEM = (
 
 DEFAULT_SPECIALISTS = [
     # Each specialist names the CPU model it runs on. The tiny 1.5B classifier is
-    # pinned-resident (cheap); the others share the rotating CPU slot under the
-    # resident cap, falling back to the top-dog if their model isn't registered.
+    # pinned-resident (cheap); the 4B is soft-pinned on >=24GB RAM; the 3B coder
+    # takes the rotating slot. A specialist whose model isn't registered is
+    # unavailable -- no top-dog fallback.
     Specialist("watchdog", "keep the top-dog honest -- flag fabricated actions, "
                "wrong-question answers, bad commands, overreach",
                _WATCHDOG_SYSTEM, grammar=_WATCHDOG_SCHEMA, max_tokens=300, budget_s=25.0),

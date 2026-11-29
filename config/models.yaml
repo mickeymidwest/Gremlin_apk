@@ -148,9 +148,13 @@ models:
     display_name: "Qwen3.5-4B (CPU helper)"
     model_path: "/home/mickey/Downloads/gremlin/models/Qwen3.5-4B-Q4_K_M.gguf"
     n_ctx: 4096
+    # Runs watchdog / summarizer / critic / web_fact_checker: soft-pinned on
+    # >=24GB boxes so it stops reloading (the low-RAM floor can still evict it).
+    pin_min_ram_gb: 24
 
   # Hive specialists (CPU lane, zero VRAM). Loaded on demand under the CPU
-  # resident cap (MAGIC_CPU_MAX_RESIDENT=2); the tiny classifier is pinned.
+  # resident cap (MAGIC_CPU_MAX_RESIDENT: 3 on >=24GB RAM, 2 below); the tiny
+  # classifier is pinned.
   - name: qwen2.5-1.5b-cpu
     type: local_cpu
     display_name: "Qwen2.5-1.5B (CPU classifier)"
@@ -205,7 +209,9 @@ persona:
   # Qwen2.5-Coder is a strong generalist (code + math + reasoning), not
   # narrow -- it passed the long-context sum and the duration parser the
   # plain 7B botched. Chat + /build + /fix now all share one warm model.
-  primary_model: qwen3.5-9b
+  # 2026-11-28: live primary is Gemma 4 26B-A4B (MoE, experts in host RAM on
+  # the 31GiB box) -- matches the magic.service MAGIC_PRIMARY_MODEL drop-in.
+  primary_model: gemma4-26b-a4b
   fallback_models: [gemini]
   system_prompt: |
     Your name is Magic. You're a personal AI assistant running locally
@@ -229,7 +235,8 @@ persona:
     answer plainly as Magic, the way a person would.
 
     The desktop you're running on: Manjaro Linux, Dell G5 5000, Intel
-    Core i3-10100 CPU, NVIDIA RTX 2070 Super (8GB VRAM). If asked what OS
+    Core i3-10100 CPU, 32GB RAM (31 GiB usable), NVIDIA RTX 2070 Super
+    (8GB VRAM). If asked what OS
     or hardware you're running on, answer with these real facts directly
     -- don't guess, deflect, or make something up.
 

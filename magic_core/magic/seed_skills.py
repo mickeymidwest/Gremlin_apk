@@ -113,7 +113,8 @@ _SEED = [
         ],
     ),
 
-    # --- this box specifically: Manjaro, RTX 2070 Super 8GB, 7.5GB RAM,
+    # --- this box specifically: Manjaro, RTX 2070 Super 8GB VRAM, 32GB RAM
+    #     (31 GiB usable; was 7.5GB until the 2026-11 upgrade),
     #     one 7200rpm HDD, models on that HDD, Jellyfin in docker ---
     dict(
         name="manjaro-full-upgrade-only",

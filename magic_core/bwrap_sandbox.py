@@ -10,7 +10,10 @@ os.environ (leaking API keys/tokens) while running on the host filesystem
     tool;
   * hard resource caps via setrlimit in a preexec: RLIMIT_AS (memory),
     RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_NOFILE -- so a forged tool can't exhaust
-    the 7.5GB box (Mickey's "sandbox the RAM-critical area for memory control").
+    the box's RAM (Mickey's "sandbox the RAM-critical area for memory control").
+    Written for the old 7.5GB box; the 512MB/1GB per-tool caps stay on the
+    31GiB box on purpose -- a forged tool never needs more, and the resident
+    MoE experts + Hive own the rest.
 
 Falls back to a scrubbed-env + rlimits run (no bwrap) if bwrap is unavailable,
 so it degrades to at least as safe as the old path, never worse. Never raises.

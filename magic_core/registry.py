@@ -145,11 +145,19 @@ class ModelRegistry:
                     n_gpu_layers=entry.get("n_gpu_layers", -1),
                 )
             elif entry["type"] == "local_cpu":
-                from .backends.cpu_backend import CpuChatBackend
+                from .backends.cpu_backend import CpuChatBackend, total_ram_gb
+                # pin_min_ram_gb: soft-pin this worker (LRU-exempt; the low-RAM
+                # floor still evicts it) only on boxes with that much RAM.
+                _soft = False
+                _pin_gb = entry.get("pin_min_ram_gb")
+                if _pin_gb:
+                    _tot = total_ram_gb()
+                    _soft = _tot is not None and _tot >= float(_pin_gb)
                 backend = CpuChatBackend(
                     info, model_path=entry["model_path"],
                     n_ctx=entry.get("n_ctx", 8192),
-                    pinned=entry.get("pin", False))
+                    pinned=entry.get("pin", False),
+                    soft_pinned=_soft)
             elif entry["type"] == "openai_compatible":
                 backend = OpenAIBackend(
                     info,

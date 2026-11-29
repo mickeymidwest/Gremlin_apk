@@ -460,6 +460,11 @@ def create_app(
     from .guardrails_config import get_guardrails
     get_guardrails(project_root)
     magic_reply.set_registry(registry)
+    try:
+        from .magic import hydra as _hydra_bind
+        _hydra_bind.bind_registry(registry)  # swappable-RAM gate for no-arg default_heads()
+    except Exception:
+        pass
     # Bridge any configured MCP servers' tools into the registry so they
     # sit alongside the native ones (no-op when none are configured).
     try:
@@ -1454,11 +1459,15 @@ def create_app(
             _budget, _res = vram.swappable_budget_mb(registry, free_vram_mb=_raw_vram)
             _swap_mb = max(0.0, float(_budget) - _raw_vram)
             _ram = _free_ram_mb()
+            from .magic.hydra import swappable_ram_mb as _swappable_ram_mb
+            _swap_ram = _swappable_ram_mb(registry)
             _, _head = Hydra(
-                heads=default_heads(free_ram_mb=_ram, registry=registry),
+                heads=default_heads(free_ram_mb=_ram, registry=registry,
+                                    swappable_ram_mb_=_swap_ram),
             ).select(
                 msg, free_vram_mb=_raw_vram, free_ram_mb=_ram,
                 resident=_res, swappable_vram_mb=_swap_mb,
+                swappable_ram_mb=_swap_ram,
             )
             _t_sel = _t.perf_counter()
             if timing is not None:
@@ -1810,7 +1819,8 @@ def create_app(
     def _maybe_compact(ck: str) -> None:
         # Fold older turns into a running summary in the background. On roomy
         # RAM (or MAGIC_SUMMARIZE_ON_CPU=1), run incremental micro-compaction;
-        # on 7.5GB, compact once the window reaches _max_turns.
+        # on small boxes (<12GB free, e.g. the old 7.5GB build), compact once
+        # the window reaches _max_turns.
         try:
             n_turns = len(conversation_history._load(ck))
             use_micro = os.environ.get("MAGIC_SUMMARIZE_ON_CPU") == "1"
@@ -2562,32 +2572,24 @@ def create_app(
         if deep_be is None:
             return jsonify({"answer": "", "ok": False,
                             "error": "the deep head (qwen3-30b-a3b) isn't installed yet"}), 503
-        # The deep head is a ~12GB model; on an 8GB card it needs a good chunk of
-        # free RAM to even load. Refuse cleanly when there isn't enough (don't
-        # grind for 2 minutes failing). It comes online when the RAM grows.
-        def _mem_avail_mb():
-            try:
-                for _ln in open("/proc/meminfo"):
-                    if _ln.startswith("MemAvailable:"):
-                        return int(_ln.split()[1]) // 1024
-            except Exception:
-                return None
-            return None
-        # Soft Hive pause: evict non-pinned CPU Hive workers (leaving tiny 1.5B
-        # pinned) before checking MemAvailable and loading the 30B MoE so /deep
-        # doesn't push past 32GB into swap.
+        # The deep head offloads its experts to host RAM. Refuse cleanly when the
+        # box can't hold it (don't grind for 2 minutes failing). Same gate as
+        # Hydra routing / private mode: hydra.deep_ram_check() -- MemAvailable
+        # plus the resident GPU model's swappable host RAM vs deep_min_ram_mb().
+        # Soft Hive pause first: evict non-hard-pinned CPU Hive workers (the tiny
+        # 1.5B classifier stays) so /deep doesn't push past 32GB into swap.
         try:
             from .backends import cpu_backend as _cb
             _cb._evict_all_nonpinned()
         except Exception:
             pass
-        import os as _os
-        _free = _mem_avail_mb()
-        _need = int(_os.environ.get("MAGIC_DEEP_MIN_RAM_MB", "6500"))
-        if _free is not None and _free < _need:
+        from .magic import hydra as _hydra_gate
+        _ok, _budget, _need = _hydra_gate.deep_ram_check(registry)
+        if not _ok:
             return jsonify({"answer": "", "ok": False,
-                            "error": f"the deep head needs ~{_need}MB free RAM to load, but only "
-                                     f"{_free}MB is free. It'll come online once you add more RAM "
+                            "error": f"the deep head needs ~{_need}MB effective RAM (free + "
+                                     f"swappable) to load, but only {int(_budget)}MB is available. "
+                                     f"It'll come online once there's more RAM "
                                      f"(it auto-activates -- no config change needed)."}), 503
         conv_key = request.headers.get("Authorization", "") or "default"
         history = conversation_history.render(conv_key)
@@ -2678,10 +2680,15 @@ def create_app(
         _raw_vram = None if vram_free is None else float(vram_free)
         _budget, res = vram.swappable_budget_mb(registry, free_vram_mb=_raw_vram)
         _swap_mb = (max(0.0, float(_budget) - _raw_vram) if _raw_vram is not None else 0.0)
-        heads = Hydra(heads=default_heads(free_ram_mb=free_ram, registry=registry)).report(
+        from .magic.hydra import swappable_ram_mb as _swappable_ram_mb, deep_min_ram_mb
+        _swap_ram = _swappable_ram_mb(registry)
+        heads = Hydra(heads=default_heads(free_ram_mb=free_ram, registry=registry,
+                                          swappable_ram_mb_=_swap_ram)).report(
             free_vram_mb=_raw_vram, free_ram_mb=free_ram, resident=res, swappable_vram_mb=_swap_mb,
+            swappable_ram_mb=_swap_ram,
         )
-        return jsonify({"heads": heads, "free_ram_mb": free_ram})
+        return jsonify({"heads": heads, "free_ram_mb": free_ram,
+                        "swappable_ram_mb": _swap_ram, "deep_min_ram_mb": deep_min_ram_mb()})
 
     @app.route("/update-check", methods=["GET"])
     def update_check_route():
