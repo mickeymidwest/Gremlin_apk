@@ -298,6 +298,14 @@ def test_strings_and_tool_results_cached_by_sha(tmp_path, monkeypatch):
     assert seen.count("gdb_console") == 2      # dynamic tools are never cached
 
 
+def test_vision_prompt_forbids_invented_icon_labels():
+    p = rea_memory.VISION_SCAN_PROMPT
+    vt = p[p.index("VISIBLE TEXT:"):p.index("CODES & IDS:")]
+    assert "literally printed" in vt and "textless icon" in vt
+    ob = p[p.index("OBJECTS:"):]
+    assert "microphone" in ob and "ports" in ob and "LEDs" in ob
+
+
 def test_sniff_image_and_vision_parsing():
     import tempfile
     with tempfile.NamedTemporaryFile(suffix="", delete=False) as fh:

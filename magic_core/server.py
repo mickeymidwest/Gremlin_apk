@@ -3819,7 +3819,7 @@ def create_app(
                 return jsonify({**_rea_status_payload(), "ok": False, "answer": f"Couldn't save the scan: {type(e).__name__}"}), 200
             rec = inspect_mod.image_scan_record(str(dest_img), project_root=root)
             cache = inspect_mod._cache(root)
-            v_args = {"v": 1, "msg": message}
+            v_args = {"v": 2, "msg": message}   # v2: no invented icon labels
             vis_txt = cache.get(sha_img, "vision", v_args)
             vis_note = ""
             if not isinstance(vis_txt, str) or not vis_txt.strip():
