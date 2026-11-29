@@ -515,6 +515,21 @@ class ShellToolHost:
                 run_cmd = resource.cgroup_shell_cmd(cmd)
             except Exception:
                 run_cmd = cmd
+        if self.readonly:
+            # read-only battles (/do): the bwrap jail is the real guarantee --
+            # read-only filesystem, private /tmp, no network (bwrap_sandbox).
+            # The deny-list above stays as a second layer.
+            from .. import bwrap_sandbox as _bws
+            if _bws.HAVE_BWRAP:
+                try:
+                    proc = _bws.run_readonly_shell(cmd, cwd=str(self.root), env=self._env,
+                                                   timeout=self.shell_timeout)
+                    body = (proc.stdout or "") + (proc.stderr or "")
+                    return ToolResult(proc.returncode == 0,
+                                      self._clip(f"[exit {proc.returncode}]\n{body}"))
+                except subprocess.TimeoutExpired:
+                    return ToolResult(False, f"[timeout after {self.shell_timeout}s]")
+            # no bwrap on this box: fall through to the deny-list-only path
         proc = subprocess.run(
             run_cmd, shell=True, cwd=self.root, capture_output=True, text=True,
             timeout=self.shell_timeout, env=self._env,
