@@ -431,3 +431,200 @@ def test_server_idle_seconds_tracks_non_polling_posts(tmp_path, monkeypatch):
             assert r3.get_json()["idle_seconds"] == 2.5
     finally:
         loop.close()
+
+
+def test_gemma4_channel_thought_stripping_and_grammar_toggle(tmp_path):
+    import shutil
+    from magic_core.magic import battle
+    from magic_core.magic.toolhost import ShellToolHost
+
+    # Thought block mentions ACTION and DONE internally, followed by real ACTION / DONE
+    raw_action = (
+        "<|channel>thought\n"
+        "Let's think carefully. I should NOT emit DONE\npremature yet, nor\n"
+        "ACTION: run_shell\n```json\n{\"cmd\": \"rm -rf /\"}\n```\n"
+        "Instead let's edit mod.py using edit_file.\n"
+        "<channel|>ACTION: edit_file\n"
+        "```json\n{\"path\": \"mod.py\", \"search\": \"return a - b\", \"replace\": \"return a + b\"}\n```\n"
+        "ACTION: list_dir\n```json\n{}\n```"
+    )
+    trimmed = battle._trim_to_first_action(raw_action)
+    kind, call, final_msg = battle._parse_turn(trimmed)
+    assert kind == "action"
+    assert call is not None
+    assert call.name == "edit_file"
+    assert call.args["path"] == "mod.py"
+    assert final_msg == ""
+
+    raw_done = (
+        "<|channel>thought\nTests passed! Ready to wrap up.<channel|>"
+        "DONE\nfixed addition bug in mod.py"
+    )
+    kind_done, call_done, summary = battle._parse_turn(battle._trim_to_first_action(raw_done))
+    assert kind_done == "done"
+    assert call_done is None
+    assert "fixed addition bug" in summary
+
+    # Verify run_battle passes grammar=None on Gemma 4 when think=True, and GBNF string when think=False
+    repo = _make_buggy_repo(tmp_path / "gemma_repo")
+    recorded_grammars: list[tuple[bool, object]] = []
+
+    class _FakeGemmaBackend:
+        chat_format = "gemma4"
+        info = SimpleNamespace(name="gemma4-26b-a4b")
+
+    class _FakeGemmaModel:
+        name = "gemma4-26b-a4b"
+        _backend = _FakeGemmaBackend()
+
+        def __init__(self, is_think: bool):
+            self.is_think = is_think
+            self.turn = 0
+
+        def complete(self, messages, *, system=None, temperature=0.2, max_tokens=2048, stop=None, grammar=None, think=None):
+            recorded_grammars.append((self.is_think, grammar))
+            self.turn += 1
+            prefix = "<|channel>thought\nStep reasoning.<channel|>" if self.is_think else ""
+            if self.turn == 1:
+                return ModelReply(
+                    text=prefix + 'ACTION: read_file\n```json\n{"path": "mod.py"}\n```'
+                )
+            if self.turn == 2:
+                return ModelReply(
+                    text=prefix + 'ACTION: edit_file\n```json\n{"path": "mod.py", "search": "return a - b", "replace": "return a + b"}\n```'
+                )
+            if self.turn == 3:
+                return ModelReply(
+                    text=prefix + 'ACTION: run_shell\n```json\n{"cmd": "python -m pytest -q"}\n```'
+                )
+            return ModelReply(text=prefix + "DONE\nfixed mod.py")
+
+    for think_flag in (False, True):
+        work = tmp_path / f"work_{think_flag}"
+        shutil.copytree(repo, work)
+        tx = battle.run_battle(
+            Task(id=f"t_{think_flag}", prompt="Fix add() in mod.py"),
+            str(work),
+            _FakeGemmaModel(think_flag),
+            skills=[],
+            facts=[],
+            step_budget=6,
+            plan=False,
+            grammar_constrained=True,
+            think=think_flag,
+        )
+        assert PytestVerifier().score(Task(id=f"t_{think_flag}", prompt="Fix add() in mod.py"), str(work), tx).value == 1.0
+        assert getattr(tx, "_telemetry", {}).get("unclear_turns", 0) == 0
+
+    no_think_grammars = [g for is_t, g in recorded_grammars if not is_t]
+    think_grammars = [g for is_t, g in recorded_grammars if is_t]
+    assert len(no_think_grammars) >= 2 and all(
+        isinstance(g, str) and "<think>" not in g and '"read_file"' in g for g in no_think_grammars
+    )
+    assert len(think_grammars) >= 2 and all(g is None for g in think_grammars)
+
+
+def test_headless_battle_approval_fails_fast_while_hard_blocks_remain(monkeypatch):
+    import time
+    from magic_core import hooks
+
+    monkeypatch.setenv("MAGIC_APPROVAL_HEADLESS_DENY", "1")
+    t0 = time.monotonic()
+    dec = hooks.authorize_pre_tool("run_shell", {"cmd": "pip install requests"})
+    elapsed = time.monotonic() - t0
+    assert not dec.allowed
+    assert elapsed < 0.5
+    assert "Denied immediately: unattended headless battle mode" in dec.reason
+
+    # Async variant also fails closed immediately
+    dec_async = asyncio.run(
+        hooks.async_authorize_pre_tool("run_shell", {"cmd": "systemctl restart magic"})
+    )
+    assert not dec_async.allowed
+    assert "Denied immediately: unattended headless battle mode" in dec_async.reason
+
+    # Hard-block security hooks remain active
+    dec_git = hooks.authorize_pre_tool("run_shell", {"cmd": "git reset --hard HEAD"})
+    assert not dec_git.allowed
+    assert "Blocked destructive git command" in dec_git.reason
+
+    dec_sec = hooks.authorize_pre_tool("run_shell", {"cmd": "nmap -sV 8.8.8.8"})
+    assert not dec_sec.allowed
+
+    dec_path = hooks.authorize_pre_tool("write_file", {"path": "/home/mickey/.ssh/authorized_keys"})
+    assert not dec_path.allowed
+
+
+def test_scheduler_and_digest_persist_trip_reason_and_bounded_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("MAGIC_LORA_EXEMPLARS_PATH", str(tmp_path / "lora.jsonl"))
+    monkeypatch.setenv("MAGIC_STATE_DB", str(tmp_path / "state.db"))
+    store = Store(tmp_path / "store")
+    repo = _make_buggy_repo(tmp_path / "fail_repo")
+
+    long_err = "E   AssertionError: " + ("x" * 900)
+    sched_entry = zoids_v2.update_scheduler_target(
+        store,
+        "broken-target",
+        category="pybugs",
+        score=0.25,
+        passed=False,
+        round_idx=3,
+        trip_reason="repeated_error",
+        last_error=long_err,
+    )
+    assert sched_entry["last_trip_reason"] == "repeated_error"
+    assert len(sched_entry["last_error"]) <= 500
+    assert sched_entry["last_error"].endswith("x" * 100)
+
+    # Verify persisted on disk in zoids_scheduler.json
+    saved_sched = zoids_v2.load_scheduler_state(store)
+    assert saved_sched["targets"]["broken-target"]["last_trip_reason"] == "repeated_error"
+    assert len(saved_sched["targets"]["broken-target"]["last_error"]) <= 500
+
+    # Passing clears last_error and last_trip_reason
+    win_entry = zoids_v2.update_scheduler_target(
+        store,
+        "broken-target",
+        category="pybugs",
+        score=1.0,
+        passed=True,
+        round_idx=4,
+    )
+    assert win_entry["last_trip_reason"] == ""
+    assert win_entry["last_error"] == ""
+
+    # Verify battle_digests.jsonl records trip_reason, think_flags, attempts, and compact_error
+    class _StuckModel:
+        name = "gemma4-26b-a4b"
+
+        def complete(self, messages, *, temperature=0.2, max_tokens=2048, stop=None, grammar=None):
+            return ModelReply(
+                text='ACTION: read_file\n```json\n{"path": "mod.py"}\n```'
+            )
+
+    digest = zoids_v2.run_nightly_v2(
+        store,
+        _StuckModel(),
+        [{
+            "name": "digest-fail-target",
+            "category": "pybugs",
+            "repo": str(repo),
+            "verifier": PytestVerifier(),
+            "step_budget": 2,
+            "task": Task(id="df", prompt="Fix mod.py"),
+        }],
+        max_bouts=1,
+        max_attempts=2,
+        repeat_error_limit=2,
+    )
+    assert digest["bouts_attempted"] == 1
+    assert digest["bouts_passed"] == 0
+    digest_file = store.root / zoids_v2.DIGEST_JSONL_REL_PATH
+    lines = digest_file.read_text(encoding="utf-8").strip().splitlines()
+    saved_digest = json.loads(lines[-1])
+    bout_rec = saved_digest["bouts"][0]
+    assert bout_rec["trip_reason"] == "repeated_error"
+    assert bout_rec["attempts"] == 2
+    assert bout_rec["think_flags"] == [False, True]
+    assert isinstance(bout_rec["compact_error"], str) and 0 < len(bout_rec["compact_error"]) <= 500
+

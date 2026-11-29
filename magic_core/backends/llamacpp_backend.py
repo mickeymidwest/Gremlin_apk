@@ -830,6 +830,9 @@ class LlamaCppBackend(ModelBackend):
 
             _grammar = self._build_grammar(grammar)
             eff_max_tokens, think_allowed = self._effective_max_tokens(messages, max_tokens, _grammar)
+            if self.chat_format == "gemma4" and think_allowed and isinstance(grammar, str) and "<think>" in grammar:
+                _grammar = None
+                eff_max_tokens, think_allowed = self._effective_max_tokens(messages, max_tokens, None)
             sample_kw = self._sampling_kwargs(temperature, _grammar)
             stop_tokens = chatfmt.stop_tokens_for(self.chat_format)
             pstats: dict = {}
@@ -913,6 +916,9 @@ class LlamaCppBackend(ModelBackend):
 
         _grammar = self._build_grammar(grammar)
         eff_max_tokens, think_allowed = self._effective_max_tokens(messages, max_tokens, _grammar)
+        if self.chat_format == "gemma4" and think_allowed and isinstance(grammar, str) and "<think>" in grammar:
+            _grammar = None
+            eff_max_tokens, think_allowed = self._effective_max_tokens(messages, max_tokens, None)
         _thinking_open = (self.chat_format == "chatml-nothink" and think_allowed)
         sample_kw = self._sampling_kwargs(temperature, _grammar)
         stop_tokens = chatfmt.stop_tokens_for(self.chat_format)

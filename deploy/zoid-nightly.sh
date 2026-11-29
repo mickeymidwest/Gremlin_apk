@@ -79,6 +79,7 @@ except Exception:
 fi
 
 echo "-- zoid loop (coordinated via heavy.sh --gpu) --"
+export MAGIC_APPROVAL_HEADLESS_DENY=1
 ./scripts/heavy.sh --gpu nice -n 10 ionice -c 2 -n 7 venv/bin/python zoid_loop.py --v2 --max-bouts "$MAX_BOUTS" --max-wall-minutes "$MINUTES" --rounds "${ZOID_ROUNDS:-200}"
 ZOID_EXIT=$?
 

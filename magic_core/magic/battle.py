@@ -245,11 +245,54 @@ _HALLUCINATED_RESULT_RE = re.compile(
     r"\n\s*(?:user\s*:|RESULT\s*\(|<\|?(?:im_start|user)\|?>|assistant\s*:|"
     r"Observation\s*:|TOOL[_ ]?RESULT)", re.IGNORECASE)
 
+_THINK_BLOCK_RE = re.compile(r"<(think|thinking)\b[^>]*>.*?</\1>", re.DOTALL | re.IGNORECASE)
+_CHANNEL_BLOCK_RE = re.compile(r"<\|channel>(?:thought\b)?.*?<channel\|>", re.DOTALL | re.IGNORECASE)
+_UNMATCHED_CLOSE_THOUGHT_RE = re.compile(r"(?:</(?:think|thinking)\s*>|<channel\|>)", re.IGNORECASE)
+_UNCLOSED_OPEN_THOUGHT_RE = re.compile(r"(?:<(?:think|thinking)\b[^>]*>|<\|channel>(?:thought\b)?)", re.IGNORECASE)
+_GEMMA4_CTRL_RE = re.compile(r"<\|?turn\|?>|<turn\|>|<\|turn>|<\|channel>|<channel\|>|<eos>", re.IGNORECASE)
+
+
+def _strip_thought_blocks(text: str) -> str:
+    """Strip matched/unmatched `<|channel>thought...<channel|>` and `<think>...</think>`
+    blocks plus Gemma 4 turn markers before parsing ReAct ACTION/DONE."""
+    if not text:
+        return ""
+    s = _THINK_BLOCK_RE.sub("", text)
+    s = _CHANNEL_BLOCK_RE.sub("", s)
+    closes = list(_UNMATCHED_CLOSE_THOUGHT_RE.finditer(s))
+    if closes:
+        s = s[closes[-1].end():]
+    opens = _UNCLOSED_OPEN_THOUGHT_RE.search(s)
+    if opens:
+        s = s[:opens.start()]
+    s = _GEMMA4_CTRL_RE.sub("", s)
+    return s.strip()
+
+
+def _is_channel_thought_model(model: object) -> bool:
+    """Return True when `model` belongs to the Gemma 4 `<|channel>thought...<channel|>`
+    family where standard ChatML `<think>` GBNF causes unclosed thought loops."""
+    name = str(getattr(model, "name", "") or "").lower()
+    if "gemma4" in name or "gemma-4" in name:
+        return True
+    be = getattr(model, "_backend", model)
+    for cand in (be, getattr(be, "primary", None)):
+        if cand is None:
+            continue
+        fmt = str(getattr(cand, "chat_format", "") or "").lower()
+        if fmt == "gemma4":
+            return True
+        info_name = str(getattr(getattr(cand, "info", None), "name", "") or "").lower()
+        if "gemma4" in info_name or "gemma-4" in info_name:
+            return True
+    return False
+
 
 def _trim_to_first_action(text: str) -> str:
     """Keep only up to (and including) the first ACTION's json fence, or the
-    first DONE line -- drop any hallucinated tool output / extra turns the
-    model tacked on after it."""
+    first DONE line -- drop any thought blocks and hallucinated tool output /
+    extra turns the model tacked on after it."""
+    text = _strip_thought_blocks(text)
     m = _ACTION_RE.search(text)
     if m:
         after = text[m.end():]
@@ -272,6 +315,7 @@ def _trim_to_first_action(text: str) -> str:
 
 def _parse_turn(text: str) -> tuple[str, Optional[ToolCall], str]:
     """-> (kind, tool_call, final_message). kind in {'action','done','unclear'}."""
+    text = _strip_thought_blocks(text)
     done = _DONE_RE.search(text)
     action = _ACTION_RE.search(text)
     # Whichever appears later in the message is the operative one.
@@ -820,6 +864,8 @@ def run_battle(task: Task, repo_path: str, model: Model,
         _emit("baseline", f"passed={base_pc}" if base_pc >= 0 else ("ok" if base_vc.ok else "red"), ok=base_vc.ok)
     _prefix_hits = 0
     _prefix_cached_tokens = 0
+    _unclear_turns = 0
+    _is_gemma4 = _is_channel_thought_model(model)
     for _ in range(step_budget):
         if time.monotonic() - _start > time_budget_s:
             transcript.final_message = "(gave up: time budget exhausted)"
@@ -835,13 +881,14 @@ def run_battle(task: Task, repo_path: str, model: Model,
             save_checkpoint(repo_path, task.id, {"messages": messages,
                             "step_n": _step_n, "best_pass": _best_pass,
                             "edits_made": _edits_made})
-        # Grammar-constrain the turn to the ReAct envelope: optional
-        # <think>, then a valid ACTION (a currently-allowed tool + a
-        # well-formed JSON arg object in the fence, nothing after) or DONE.
-        # Rebuilt each step because phase-gating widens toolhost.allowed
-        # after the first explore; compile() caches by grammar string.
-        _grammar = (grammars.react_turn_grammar(toolhost.allowed)
-                    if grammar_constrained else None)
+        # Grammar-constrain non-thinking turns to the ReAct envelope (with the
+        # full synced ShellToolHost tool list and no <think> slot). On Gemma 4
+        # thinking turns (`think=True`), bypass GBNF so native `<|channel>thought...<channel|>`
+        # tokens stream and close cleanly without entering an unclosed <think> loop.
+        if not grammar_constrained or (think and _is_gemma4):
+            _grammar = None
+        else:
+            _grammar = grammars.react_turn_grammar(toolhost.allowed, allow_think=bool(think))
         try:
             reply = _call_model_complete(
                 model, messages, system=system,
@@ -912,6 +959,7 @@ def run_battle(task: Task, repo_path: str, model: Model,
             break
 
         if kind == "unclear":
+            _unclear_turns += 1
             unclear_strikes += 1
             if unclear_strikes >= 3:
                 transcript.final_message = "(gave up: agent stopped following the ACTION/DONE protocol)"
@@ -1146,5 +1194,6 @@ def run_battle(task: Task, repo_path: str, model: Model,
         "prefix_cached_tokens": _prefix_cached_tokens,
         "think": bool(think),
         "static_system": bool(static_system),
+        "unclear_turns": _unclear_turns,
     }
     return transcript

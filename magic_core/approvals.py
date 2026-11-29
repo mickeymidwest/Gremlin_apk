@@ -161,6 +161,16 @@ class ApprovalBroker:
         now = time.time()
         aid = uuid.uuid4().hex[:12]
 
+        if os.environ.get("MAGIC_APPROVAL_HEADLESS_DENY", "").strip().lower() in ("1", "true", "yes", "on"):
+            with self._lock:
+                self._denied_count += 1
+            return ApprovalOutcome(
+                approved=False,
+                status="denied",
+                note="Denied immediately: unattended headless battle mode",
+                approval_id=aid,
+            )
+
         if (
             os.environ.get("MAGIC_APPROVAL_AUTO_DENY_NO_CLIENT", "").strip() == "1"
             and not self._has_subscriber(eff_tid)

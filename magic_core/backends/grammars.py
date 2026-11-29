@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any, Optional
 
 _log = logging.getLogger(__name__)
@@ -148,28 +149,60 @@ hex    ::= [0-9a-fA-F]
 ws     ::= [ \t\n]*
 """
 
-# the toolhost's full tool vocabulary -- the alternation is narrowed per
-# battle to whatever is actually allowed (phase-gating unlocks edits later)
-REACT_TOOLS = ("repo_map", "grep", "run_shell", "read_file", "view_file",
-               "edit_file", "write_file", "undo_last", "list_dir", "web_docs")
+def _discover_shell_tools() -> tuple[str, ...]:
+    """Derive the canonical ReAct tool vocabulary directly from `ShellToolHost.TOOLS`
+    so the prompt and GBNF grammar can never drift out of sync."""
+    try:
+        from ..magic.toolhost import ShellToolHost
+        return tuple(ShellToolHost.TOOLS.keys())
+    except Exception:
+        return (
+            "repo_map", "grep", "run_shell", "read_file", "read_files",
+            "view_file", "find_symbol", "find_callers", "git_diff",
+            "mcp_read", "web_docs", "edit_file", "multi_edit", "write_file",
+            "undo_last", "revert_to_best", "list_dir", "read_ref",
+            "skill_view", "delegate_task", "run_script_tools",
+        )
 
 
-def react_turn_grammar(tools=REACT_TOOLS) -> str:
+# Full tool vocabulary synced dynamically from ShellToolHost.TOOLS
+REACT_TOOLS: tuple[str, ...] = _discover_shell_tools()
+_VALID_TOOL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def get_react_tools() -> tuple[str, ...]:
+    return _discover_shell_tools()
+
+
+def react_turn_grammar(tools=None, *, allow_think: bool = True) -> str:
     """Build the GBNF for one ReAct turn, with the tool-name alternation
-    restricted to `tools` (pass toolhost.allowed so a locked tool can't be
-    named). Returns a GBNF string; feed it to compile() / generate()."""
-    names = [t for t in tools if t in REACT_TOOLS] or ["read_file"]
-    alts = " | ".join('"%s"' % t for t in names)
+    restricted to `tools` (pass `toolhost.allowed` so a locked tool can't be
+    named). When `allow_think=False`, omits the `<think>` slot so non-thinking
+    turns cannot enter an unclosed thought block."""
+    known = set(get_react_tools()) | {"forge_tool"}
+    source = get_react_tools() if tools is None else tools
+    names = [
+        str(t) for t in source
+        if _VALID_TOOL_IDENT_RE.match(str(t))
+        and (str(t) in known or str(t).startswith("forged_"))
+    ] or ["read_file"]
+    alts = " | ".join('"%s"' % t for t in dict.fromkeys(names))
+    if allow_think:
+        header = (
+            'root    ::= think? ws turn\n'
+            'think   ::= "<think>" tbody "</think>" ws\n'
+            'tbody   ::= ( [^<] | "<" [^/] )*\n'
+        )
+    else:
+        header = 'root    ::= ws turn\n'
     return (
-        'root    ::= think? ws turn\n'
-        'think   ::= "<think>" tbody "</think>" ws\n'
-        'tbody   ::= ( [^<] | "<" [^/] )*\n'
-        'turn    ::= action | done\n'
-        'action  ::= "ACTION: " tool "\\n" "```json" "\\n" ws obj ws "\\n" "```"\n'
-        'done    ::= "DONE" donesep rest\n'
-        'donesep ::= ( ":" | "." )? ( " " | "\\n" )\n'
-        'rest    ::= rchar*\n'
-        'rchar   ::= [^\\n] | "\\n"\n'
-        f'tool    ::= {alts}\n'
+        header
+        + 'turn    ::= action | done\n'
+        + 'action  ::= "ACTION: " tool "\\n" "```json" "\\n" ws obj ws "\\n" "```"\n'
+        + 'done    ::= "DONE" donesep rest\n'
+        + 'donesep ::= ( ":" | "." )? ( " " | "\\n" )\n'
+        + 'rest    ::= rchar*\n'
+        + 'rchar   ::= [^\\n] | "\\n"\n'
+        + f'tool    ::= {alts}\n'
         + _REACT_JSON_SUB
     )

@@ -678,7 +678,7 @@ def main() -> None:
     ap.add_argument("--rounds", type=int, default=100)
     ap.add_argument("--max-bouts", type=int, default=8)
     ap.add_argument("--max-attempts", type=int, default=3)
-    ap.add_argument("--bout-timeout", type=float, default=120.0)
+    ap.add_argument("--bout-timeout", type=float, default=180.0)
     ap.add_argument("--model", type=str, default=None)
     ap.add_argument("--v2", action="store_true", help="Run Zoids v2 adaptive tiered loop")
     ap.add_argument("--legacy", action="store_true", help="Force legacy round-robin loop")

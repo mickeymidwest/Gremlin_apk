@@ -1023,13 +1023,18 @@ def authorize_pre_tool(
             feedback=dec.feedback,
             hook_name=dec.hook_name,
         )
+    deny_prefix = (
+        outcome.note
+        if outcome.note.startswith("Denied immediately:")
+        else f"Denied by user ({outcome.status})"
+    )
     return HookDecision(
         allowed=False,
         action="block",
         reason=(
             f"Approval timed out (fail-closed): {dec.reason or tool}"
             if outcome.status == "timeout"
-            else f"Denied by user ({outcome.status}): {dec.reason or tool}"
+            else f"{deny_prefix}: {dec.reason or tool}"
         ),
         hook_name=dec.hook_name,
     )
@@ -1067,13 +1072,18 @@ async def async_authorize_pre_tool(
             feedback=dec.feedback,
             hook_name=dec.hook_name,
         )
+    deny_prefix = (
+        outcome.note
+        if outcome.note.startswith("Denied immediately:")
+        else f"Denied by user ({outcome.status})"
+    )
     return HookDecision(
         allowed=False,
         action="block",
         reason=(
             f"Approval timed out (fail-closed): {dec.reason or tool}"
             if outcome.status == "timeout"
-            else f"Denied by user ({outcome.status}): {dec.reason or tool}"
+            else f"{deny_prefix}: {dec.reason or tool}"
         ),
         hook_name=dec.hook_name,
     )
