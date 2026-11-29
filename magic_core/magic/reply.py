@@ -654,12 +654,44 @@ def _build_prompt(message: str, root: str, history: str, evidence: str = "",
         _att_ctx = _att_mod.current_attachment_context().strip()
     except Exception:
         _att_ctx = ""
+    # Extract any rolling thread summary prefix from `history` into `dynamic_context`
+    # so `static_context` (the R5 prefix cache checkpoint) stays 100% invariant.
+    _summary_ctx = ""
+    if history:
+        for _sum_hdr in (
+            "Conversation summary (earlier turns):",
+            "Condensed summary of EARLIER in this same conversation (older messages, so you don't lose the thread):",
+        ):
+            if history.startswith(_sum_hdr):
+                _marker = "\n\nEarlier in THIS ongoing conversation"
+                if _marker in history:
+                    _sum_part, _rest = history.split(_marker, 1)
+                    _sum_body = _sum_part[len(_sum_hdr):].strip()
+                    if _sum_body:
+                        _summary_ctx = f"Conversation summary (earlier turns): {_sum_body}"
+                    history = "Earlier in THIS ongoing conversation" + _rest
+                else:
+                    _sum_body = history[len(_sum_hdr):].strip()
+                    if _sum_body:
+                        _summary_ctx = f"Conversation summary (earlier turns): {_sum_body}"
+                    history = ""
+                break
+    _pulse_ctx = ""
+    try:
+        from .. import hardware_pulse as _hp_mod
+        _snap = _hp_mod.get_pulse_watcher(root).latest()
+        if _hp_mod.should_inject_pulse(message, _snap):
+            _pulse_ctx = _hp_mod.format_pulse_stamp(_snap)
+    except Exception:
+        _pulse_ctx = ""
     dynamic_context = "\n\n".join(p for p in (
+        _summary_ctx,
         _cons_block,
         _mem_blk,
         _sk_blk,
         _hook_ctx,
         _att_ctx,
+        _pulse_ctx,
     ) if p)
     history, nudge = _repeat_nudge_and_clean(message, history)
     hist: list[dict] = []
@@ -896,6 +928,21 @@ async def _call_plan_note(plmod, primary, message: str, *, evidence: str = "",
                                      grounded=grounded, usage_sink=usage_sink)
     except TypeError:
         return await plmod.plan_note(primary, message, evidence=evidence, grounded=grounded)
+
+
+def _has_honesty_disclaimer(text: str) -> bool:
+    """Return True if a reply already carries a grounding or action-honesty disclaimer,
+    preventing two stacked disclaimers on a single response."""
+    if not text:
+        return False
+    t = text.strip()
+    gr_prefix = _SOFT.get("grounding_caveat_prefix", "").split("{")[0].strip()
+    ah_cav = _SOFT.get("action_honesty_caveat", "").strip()
+    if gr_prefix and gr_prefix in t:
+        return True
+    if ah_cav and ah_cav[:32] in t:
+        return True
+    return "(Honesty check:" in t or "_Heads up — I may have this wrong:" in t
 
 
 async def _call_review_and_revise(revmod, primary, message: str, draft: str, *,
@@ -1286,11 +1333,11 @@ async def answer_stream(primary, message: str, root: str,
                     _cav = autoresearch.figures_caveat(_figs)
                     text += _cav
                     yield "delta", _cav
-            if text and text != _NO_SOURCE_REPLY:
+            if text and text != _NO_SOURCE_REPLY and not _has_honesty_disclaimer(text):
                 try:
                     from .. import action_honesty as _ah
                     _hh = (
-                        ([] if looked else _ah.claims_execution(text))
+                        ([] if looked else _ah.claims_execution(text, context=ctx))
                         + ([] if (web_sources or autoresearch.is_no_source(web_ev)) else _ah.claims_web_search(text))
                     )
                     if _hh:
@@ -1351,10 +1398,10 @@ async def answer_stream(primary, message: str, root: str,
                 try:
                     from .. import action_honesty as _ah
                     _hh = (
-                        ([] if looked else _ah.claims_execution(text))
+                        ([] if looked else _ah.claims_execution(text, context=ctx))
                         + ([] if web_sources else _ah.claims_web_search(text))
                     )
-                    if _hh:
+                    if _hh and not _has_honesty_disclaimer(text):
                         text += _ah.caveat(_hh)
                 except Exception:
                     pass
@@ -1517,7 +1564,7 @@ async def answer(primary, message: str, root: str,
         try:
             from .. import action_honesty as _ah
             _hh = (
-                ([] if looked else _ah.claims_execution(text))
+                ([] if looked else _ah.claims_execution(text, context=ctx))
                 + ([] if web_sources else _ah.claims_web_search(text))
             )
         except Exception:
@@ -1535,7 +1582,7 @@ async def answer(primary, message: str, root: str,
                     _rh = await _gen(primary, _hprompt, hist, think=_think)
                     _merge_usage(usage, (getattr(_rh, "meta", None) or {}).get("usage"))
                     _th = _strip_think(_rh.text or "") if getattr(_rh, "ok", True) else ""
-                    _still = (([] if looked else _ah.claims_execution(_th))
+                    _still = (([] if looked else _ah.claims_execution(_th, context=ctx))
                               + ([] if web_sources else _ah.claims_web_search(_th))) if _th else _hh
                     if _th and not _still:
                         text, _hh = _th, []              # clean rewrite -- use it
@@ -1543,7 +1590,7 @@ async def answer(primary, message: str, root: str,
                 except Exception:
                     break
             _timing_add_retry("action_honesty", _ah_reason, (time.perf_counter() - _t_ah0) * 1000)
-            if _hh:
+            if _hh and not _has_honesty_disclaimer(text):
                 text = text + _ah.caveat(_hh)   # still fabricating -> fall back to the footer
     # Code check: SYNTAX-check any script/code Magic wrote (bash -n, python
     # compile, node --check) and, if it won't parse, regenerate once with the
@@ -1608,7 +1655,7 @@ async def answer(primary, message: str, root: str,
         try:
             from .. import action_honesty as _ah2
             _hh2 = (
-                ([] if looked else _ah2.claims_execution(text))
+                ([] if looked else _ah2.claims_execution(text, context=ctx))
                 + ([] if web_sources else _ah2.claims_web_search(text))
             )
         except Exception:
@@ -1623,7 +1670,7 @@ async def answer(primary, message: str, root: str,
                     _rh2 = await _gen(primary, _hprompt2, hist, think=_think)
                     _merge_usage(usage, (getattr(_rh2, "meta", None) or {}).get("usage"))
                     _th2 = _strip_think(_rh2.text or "") if getattr(_rh2, "ok", True) else ""
-                    _still2 = (([] if looked else _ah2.claims_execution(_th2))
+                    _still2 = (([] if looked else _ah2.claims_execution(_th2, context=ctx))
                                + ([] if web_sources else _ah2.claims_web_search(_th2))) if _th2 else _hh2
                     if _th2 and not _still2:
                         text, _hh2 = _th2, []
@@ -1631,7 +1678,7 @@ async def answer(primary, message: str, root: str,
                 except Exception:
                     break
             _timing_add_retry("action_honesty_post_revise", _ah2_reason, (time.perf_counter() - _t_ah2_0) * 1000)
-            if _hh2:
+            if _hh2 and not _has_honesty_disclaimer(text):
                 text = text + _ah2.caveat(_hh2)
 
     if _no_source and not web_sources and (not _admits_unverified(text) or autoresearch.needs_fact_check(message, text)):
@@ -1657,8 +1704,8 @@ async def answer(primary, message: str, root: str,
                         # Re-check honesty and code syntax on the post-web-fact-check rewrite.
                         try:
                             from .. import action_honesty as _ah3
-                            _hh3 = [] if looked else _ah3.claims_execution(_tw)
-                            if _hh3:
+                            _hh3 = [] if looked else _ah3.claims_execution(_tw, context=ctx)
+                            if _hh3 and not _has_honesty_disclaimer(_tw):
                                 _tw = _tw + _ah3.caveat(_hh3)
                         except Exception:
                             pass

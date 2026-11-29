@@ -165,19 +165,20 @@ class CpuReranker:
         by_id = {int(r["id"]): float(r.get("score", 0.0)) for r in ranked}
         return [by_id.get(i, 0.0) for i in range(len(texts))]
 
-    def rerank(
+    def rerank_with_scores(
         self,
         query: str,
         items: Sequence[T],
         text_fn: Callable[[T], str],
         top_k: int,
-    ) -> tuple[list[T], float]:
-        """Rerank `items` for `query` cleanly, failing open on errors."""
+    ) -> tuple[list[T], Optional[float], float]:
+        """Rerank `items` for `query` and return `(top_items, max_score, elapsed_ms)`.
+        `max_score` is `None` when disabled or fail-open."""
         if top_k <= 0 or not items:
-            return [], 0.0
+            return [], None, 0.0
         q = (query or "").strip()
-        if not self.is_enabled() or len(items) <= 1 or not q:
-            return list(items[:top_k]), 0.0
+        if not self.is_enabled() or not q:
+            return list(items[:top_k]), None, 0.0
 
         cap = self.max_candidates()
         char_cap = self.max_chars()
@@ -191,10 +192,11 @@ class CpuReranker:
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             order = sorted(range(len(pool)), key=lambda i: (-scores[i], i))
             out = [pool[i] for i in order[:top_k]]
+            best_score = max(scores) if scores else None
             with self._lock:
                 self._calls += 1
                 self._total_ms += elapsed_ms
-            return out, elapsed_ms
+            return out, best_score, elapsed_ms
         except Exception as exc:
             with self._lock:
                 self._errors += 1
@@ -202,7 +204,23 @@ class CpuReranker:
                 self._warned = True
             if should_warn:
                 _LOG.warning("CpuReranker fail-open (%s): %s", type(exc).__name__, exc)
+            return list(items[:top_k]), None, 0.0
+
+    def rerank(
+        self,
+        query: str,
+        items: Sequence[T],
+        text_fn: Callable[[T], str],
+        top_k: int,
+    ) -> tuple[list[T], float]:
+        """Rerank `items` for `query` cleanly, failing open on errors."""
+        if top_k <= 0 or not items:
+            return [], 0.0
+        q = (query or "").strip()
+        if not self.is_enabled() or len(items) <= 1 or not q:
             return list(items[:top_k]), 0.0
+        out, _, elapsed_ms = self.rerank_with_scores(q, items, text_fn, top_k)
+        return out, elapsed_ms
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
