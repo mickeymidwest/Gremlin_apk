@@ -15,6 +15,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -349,6 +350,20 @@ class StateDB:
 
         if "reranker_enabled" in patch:
             updates["reranker_enabled"] = bool(patch["reranker_enabled"])
+
+        if "cloud_coding_config" in patch and isinstance(patch["cloud_coding_config"], dict):
+            # Opt-in cloud coding assist (see magic_core/cloud_assist.py); validated
+            # there, re-validated here so a bad row can never enable spend.
+            from .cloud_assist import validate_config as _cc_validate
+            updates["cloud_coding_config"] = _cc_validate(patch["cloud_coding_config"])
+
+        if "battles_pause" in patch and isinstance(patch["battles_pause"], dict):
+            bp = patch["battles_pause"]
+            updates["battles_pause"] = {
+                "paused": bool(bp.get("paused", False)),
+                "paused_until": (float(bp["paused_until"]) if bp.get("paused_until") is not None else None),
+                "reason": str(bp.get("reason") or ""),
+            }
 
         if "hooks" in patch and isinstance(patch["hooks"], dict):
             existing = self.load_controls_state().get("hooks")
@@ -1273,6 +1288,80 @@ class StateDB:
             "peak_vram_mb": float(row[12]) if row[12] is not None else None,
             "swap_delta_mb": float(row[13]) if row[13] is not None else None,
         }
+
+    def get_battles_pause(self, *, now: Optional[float] = None) -> dict[str, Any]:
+        """Return effective app-side Zoids battle pause state from `controls_state`."""
+        cur_now = float(time.time() if now is None else now)
+        raw = self.load_controls_state().get("battles_pause")
+        if not isinstance(raw, dict):
+            raw = {}
+        paused_flag = bool(raw.get("paused", False))
+        raw_until = raw.get("paused_until")
+        until_ts: Optional[float] = None
+        if raw_until is not None:
+            try:
+                until_ts = float(raw_until)
+            except (TypeError, ValueError):
+                until_ts = None
+        reason = str(raw.get("reason") or "")
+
+        if until_ts is not None and until_ts > cur_now:
+            iso_until = (
+                datetime.fromtimestamp(until_ts, tz=timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+            return {
+                "paused": True,
+                "mode": "skip_tonight",
+                "paused_until": iso_until,
+                "paused_until_ts": until_ts,
+                "reason": reason,
+            }
+        if paused_flag:
+            return {
+                "paused": True,
+                "mode": "paused",
+                "paused_until": None,
+                "paused_until_ts": None,
+                "reason": reason,
+            }
+        return {
+            "paused": False,
+            "mode": "active",
+            "paused_until": None,
+            "paused_until_ts": None,
+            "reason": "",
+        }
+
+    def set_battles_pause(
+        self,
+        mode: str,
+        *,
+        reason: str = "",
+        now: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Persist `battles_pause` mode (`active`, `skip_tonight`, `paused`) in SQLite."""
+        norm = str(mode or "").strip().lower()
+        if norm not in ("active", "skip_tonight", "paused"):
+            raise ValueError(f"invalid battle pause mode: {mode!r}")
+        cur_now = float(time.time() if now is None else now)
+        if norm == "active":
+            payload: dict[str, Any] = {"paused": False, "paused_until": None, "reason": ""}
+        elif norm == "skip_tonight":
+            payload = {
+                "paused": False,
+                "paused_until": cur_now + 24.0 * 3600.0,
+                "reason": str(reason or "Skipped 24h from app"),
+            }
+        else:
+            payload = {
+                "paused": True,
+                "paused_until": None,
+                "reason": str(reason or "Paused from app"),
+            }
+        self.save_controls_patch({"battles_pause": payload})
+        return self.get_battles_pause(now=cur_now)
 
     def stats(self) -> dict[str, Any]:
         with self._read_conn() as conn:

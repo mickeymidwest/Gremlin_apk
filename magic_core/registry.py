@@ -176,6 +176,8 @@ class ModelRegistry:
 
             reg.backends[name] = backend
 
+        reg.register_cloud_heads(os.path.dirname(os.path.dirname(os.path.abspath(path))))
+
         persona_cfg = cfg.get("persona")
         if persona_cfg:
             persona_name = persona_cfg.get("name", "magic").lower()
@@ -221,13 +223,40 @@ class ModelRegistry:
 
         return reg
 
+    def register_cloud_heads(self, root: Optional[str] = None) -> list[str]:
+        """Register the opt-in cloud coding heads (venice-coder). They are
+        always present in `backends` but `get()` hides one until its provider
+        key is configured, so a key saved at runtime makes the head appear
+        without a restart (and clearing it hides the head again)."""
+        from . import provider_keys
+        from .backends.openai_compat import OpenAICompatBackend
+        added = []
+        for p in provider_keys.PROVIDERS.values():
+            if p.head in self.backends:
+                continue
+            self.backends[p.head] = OpenAICompatBackend(
+                ModelInfo(name=p.head, kind="api_cloud", display_name=f"{p.label} coder (cloud)",
+                          notes="opt-in cloud coding head; zero VRAM"),
+                provider=p.name, root=root)
+            added.append(p.head)
+        return added
+
     def get(self, name: str) -> Optional[ModelBackend]:
         # Return None for an unknown name -- callers probe optional models with
         # `if registry.get(x)`; raising KeyError here crashed /build, /fix and others.
-        return self.backends.get(name)
+        be = self.backends.get(name)
+        avail = getattr(be, "is_available", None)
+        if be is not None and callable(avail):
+            try:
+                if not avail():
+                    return None        # cloud head with no key configured
+            except Exception:
+                return None
+        return be
 
     def names(self) -> list[str]:
-        return list(self.backends.keys())
+        # Hidden (unconfigured) cloud heads are left out, matching get().
+        return [n for n in self.backends.keys() if self.get(n) is not None]
 
     def consult_models(self) -> list[str]:
         """The persona's curated local consult models (config: persona.consult_models),

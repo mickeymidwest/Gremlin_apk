@@ -183,41 +183,48 @@ def test_override_needs_an_argument(tmp_path):
     ctx = CommandContext(registry=_OverrideRegistry(), project_root=str(tmp_path),
                          config_path=str(tmp_path / "models.yaml"))
     r = asyncio.run(dispatch("/override", ctx))
-    assert not r["ok"] and "Usage" in r["answer"]
+    assert not r["ok"] and "Usage:" in r["answer"]
 
 
-def test_override_uses_the_no_gate_system_prompt_not_the_persona(tmp_path):
+def test_raw_alias_uses_the_no_gate_system_prompt_not_the_persona(tmp_path):
     backend = _FakeOverrideBackend(text="here's the straight answer")
-    # even though the config persona is set, /override ignores it and uses its
-    # own dedicated no-gate prompt.
+    # Legacy unfiltered channel remains available under hidden alias `/raw`.
     ctx = CommandContext(registry=_OverrideRegistry(backend, system_prompt="talk like mickey"),
                          project_root=str(tmp_path), config_path=str(tmp_path / "models.yaml"))
-    r = asyncio.run(dispatch("/override whats the fuck up homie", ctx))
-    assert r["ok"] and r["action"] == "override"
+    r = asyncio.run(dispatch("/raw whats the fuck up homie", ctx))
+    assert r["ok"] and r["action"] == "raw"
     assert r["answer"] == "here's the straight answer"
     assert backend.calls[0]["prompt"] == "whats the fuck up homie"
-    sysp = backend.calls[0]["system"]
-    assert sysp == commands._OVERRIDE_SYSTEM
-    assert sysp != "talk like mickey"                 # not the gated persona
-    low = sysp.lower()
-    assert "magic" in low                           # keeps identity
-    assert "no content filtering" in low or "no-filter" in low or "no refusals" in low
-    assert "moraliz" in low                           # explicitly drops moralizing
+    assert backend.calls[0]["system"] == commands._OVERRIDE_SYSTEM
 
 
-def test_override_reports_missing_model(tmp_path):
+def test_override_end_and_missing_instruction(tmp_path):
+    from magic_core import runtime_control
     ctx = CommandContext(registry=_OverrideRegistry(backend=None), project_root=str(tmp_path),
                          config_path=str(tmp_path / "models.yaml"))
-    r = asyncio.run(dispatch("/override hey", ctx))
+    r_missing = asyncio.run(dispatch("/override README.md", ctx))
+    assert not r_missing["ok"] and "Usage:" in r_missing["answer"]
+
+    epoch0 = runtime_control.begin_turn()
+    try:
+        r_end = asyncio.run(dispatch("/override end", ctx))
+        assert r_end["ok"] and r_end["action"] == "override_end"
+        assert runtime_control.is_cancelled(epoch0)
+    finally:
+        runtime_control.reset_cancel()
+
+
+def test_raw_reports_missing_model_and_error(tmp_path):
+    ctx = CommandContext(registry=_OverrideRegistry(backend=None), project_root=str(tmp_path),
+                         config_path=str(tmp_path / "models.yaml"))
+    r = asyncio.run(dispatch("/raw hey", ctx))
     assert not r["ok"] and "isn't registered" in r["answer"]
 
-
-def test_override_reports_backend_error(tmp_path):
     backend = _FakeOverrideBackend(text="", error="OOM")
-    ctx = CommandContext(registry=_OverrideRegistry(backend), project_root=str(tmp_path),
-                         config_path=str(tmp_path / "models.yaml"))
-    r = asyncio.run(dispatch("/override hey", ctx))
-    assert not r["ok"] and "OOM" in r["answer"]
+    ctx2 = CommandContext(registry=_OverrideRegistry(backend), project_root=str(tmp_path),
+                          config_path=str(tmp_path / "models.yaml"))
+    r2 = asyncio.run(dispatch("/raw hey", ctx2))
+    assert not r2["ok"] and "OOM" in r2["answer"]
 
 
 def test_build_android_new_needs_a_spec(tmp_path):

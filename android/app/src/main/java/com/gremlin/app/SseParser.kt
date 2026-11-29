@@ -100,7 +100,72 @@ object SseParser {
         return "$arrow ${labels.joinToString(" • ")}$durPart"
     }
 
-    private fun findMatchingBracket(s: String, start: Int, open: Char, close: Char): Int {
+    data class OverrideEndSummary(
+        val ok: Boolean,
+        val killedProcesses: List<String>,
+        val cancelledTasks: Int,
+        val clearedApprovals: Int,
+        val answer: String,
+    )
+
+    fun parseOverrideEndSummary(jsonText: String): OverrideEndSummary {
+        val fields = parseFlatObject(jsonText)
+        val okVal = fields["ok"]?.equals("true", ignoreCase = true) ?: false
+        val killed = parseStringArrayField(jsonText, "killed_processes")
+        val tasks = fields["cancelled_tasks"]?.toIntOrNull() ?: 0
+        val approvals = fields["cleared_approvals"]?.toIntOrNull() ?: 0
+        val ans = fields["answer"] ?: ""
+        return OverrideEndSummary(okVal, killed, tasks, approvals, ans)
+    }
+
+    fun formatOverrideEndToast(summary: OverrideEndSummary): String {
+        val k = summary.killedProcesses.size
+        val c = summary.cancelledTasks
+        return when {
+            k > 0 -> "Stopped (killed $k process${if (k == 1) "" else "es"})"
+            c > 0 -> "Stopped (cancelled $c task${if (c == 1) "" else "s"})"
+            summary.clearedApprovals > 0 -> "Stopped (cleared ${summary.clearedApprovals} pending approval)"
+            else -> "Stopped active turn"
+        }
+    }
+
+    private fun parseStringArrayField(jsonText: String, key: String): List<String> {
+        val keyIdx = jsonText.indexOf("\"$key\"")
+        if (keyIdx < 0) return emptyList()
+        val arrStart = jsonText.indexOf('[', keyIdx)
+        if (arrStart < 0) return emptyList()
+        val arrEnd = findMatchingBracket(jsonText, arrStart, '[', ']')
+        if (arrEnd <= arrStart) return emptyList()
+        val inner = jsonText.substring(arrStart + 1, arrEnd)
+        val out = mutableListOf<String>()
+        var i = 0
+        while (i < inner.length) {
+            if (inner[i] == '"') {
+                i++
+                val sb = StringBuilder()
+                while (i < inner.length) {
+                    val ch = inner[i]
+                    if (ch == '\\' && i + 1 < inner.length) {
+                        sb.append(inner[i + 1])
+                        i += 2
+                        continue
+                    }
+                    if (ch == '"') {
+                        i++
+                        break
+                    }
+                    sb.append(ch)
+                    i++
+                }
+                out.add(sb.toString())
+            } else {
+                i++
+            }
+        }
+        return out
+    }
+
+    internal fun findMatchingBracket(s: String, start: Int, open: Char, close: Char): Int {
         var depth = 0
         var inStr = false
         var i = start

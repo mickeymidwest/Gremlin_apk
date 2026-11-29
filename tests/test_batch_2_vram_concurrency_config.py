@@ -554,7 +554,7 @@ def test_36_config_and_guardrail_drift_centralized(tmp_path, monkeypatch):
     allow = service_control._load_yaml_allowlist(str(tmp_path))
     assert allow == {"docker": ["jellyfin"], "systemd": []}
 
-    # 5) commands._override reads persona.override_model from registry.raw_config
+    # 5) commands._raw_override reads persona.override_model from registry.raw_config
     class _OverrideBe(ModelBackend):
         async def generate(self, prompt, system=None, max_tokens=256, temperature=0.75, **kw):
             return GenerationResult(model=self.info.name, text="custom-override-reply")
@@ -568,7 +568,7 @@ def test_36_config_and_guardrail_drift_centralized(tmp_path, monkeypatch):
         config_path=str(tmp_path / "config" / "models.yaml"),
         loop=None,
     )
-    ov = asyncio.run(magic_commands._override("hello", ctx))
+    ov = asyncio.run(magic_commands._raw_override("hello", ctx))
     assert ov["ok"] is True and ov["answer"] == "custom-override-reply"
 
     # 6) Stale magic-zoid.timer copy removed from tools.py and self_correct.py

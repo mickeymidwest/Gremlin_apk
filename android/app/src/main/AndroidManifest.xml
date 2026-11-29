@@ -119,6 +119,12 @@
             android:exported="false"
             android:label="Memory" />
 
+        <activity
+            android:name=".SkillsActivity"
+            android:exported="false"
+            android:label="Skill Cards"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- Hands a downloaded build file (an .apk from Settings ->
              Builds) to the system installer via a content:// URI. -->
         <service

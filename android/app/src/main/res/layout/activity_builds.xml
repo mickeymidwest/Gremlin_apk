@@ -1,24 +1,94 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/builds_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
+    android:background="@color/magic_bg"
     android:fitsSystemWindows="true"
-    android:padding="16dp">
+    android:padding="14dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:layout_marginBottom="8dp">
+
+        <Button
+            android:id="@+id/builds_back_btn"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:minHeight="38dp"
+            android:minWidth="46dp"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:text="←"
+            android:textSize="16sp"
+            android:layout_marginEnd="10dp" />
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Desktop Builds"
+            android:textSize="18sp"
+            android:textStyle="bold"
+            android:textColor="@color/magic_text_primary" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/builds_actions_row"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:layout_marginBottom="8dp"
+        android:visibility="gone">
+
+        <Button
+            android:id="@+id/builds_keep_latest_btn"
+            style="@style/Widget.Magic.Button.Primary"
+            android:layout_width="0dp"
+            android:layout_height="38dp"
+            android:layout_weight="1"
+            android:minHeight="38dp"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:layout_marginEnd="8dp"
+            android:textSize="12sp"
+            android:text="Keep Latest" />
+
+        <Button
+            android:id="@+id/builds_clear_all_btn"
+            android:layout_width="0dp"
+            android:layout_height="38dp"
+            android:layout_weight="1"
+            android:minHeight="38dp"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            android:textColor="@color/magic_text_primary"
+            android:background="@drawable/bg_btn_danger"
+            android:text="Clear All" />
+    </LinearLayout>
 
     <TextView
         android:id="@+id/builds_status"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:textSize="13sp"
-        android:alpha="0.8"
-        android:paddingBottom="12dp" />
+        android:textSize="12sp"
+        android:textColor="@color/magic_text_secondary"
+        android:paddingBottom="8dp" />
 
     <ListView
         android:id="@+id/builds_list"
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
+        android:divider="@android:color/transparent"
+        android:dividerHeight="8dp"
         android:visibility="gone" />
 
 </LinearLayout>

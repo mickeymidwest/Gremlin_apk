@@ -1142,6 +1142,8 @@ async def answer_stream(primary, message: str, root: str,
     _existing_act = _ACTIVITY_LIST.get()
     _act_list = _existing_act if isinstance(_existing_act, list) else []
     _act_tok = _ACTIVITY_LIST.set(_act_list) if _existing_act is None else None
+    from .. import runtime_control as _rt
+    _rt_epoch = _rt.current_epoch()
 
     def _with_act(d: dict) -> dict:
         if _act_list and "activity_summary" not in d:
@@ -1149,6 +1151,11 @@ async def answer_stream(primary, message: str, root: str,
         return d
 
     try:
+        if _rt.is_cancelled(_rt_epoch):
+            msg = "Aborted by /override end."
+            yield "delta", msg
+            yield "done", _with_act(_reply(msg, action="abort", ok=False, source="stopped"))
+            return
         fact = notes.extract_remember_command(message)
         if fact:
             notes.remember_fact(root, f"[user] {fact}")
@@ -1158,6 +1165,11 @@ async def answer_stream(primary, message: str, root: str,
             return
 
         prep = await _prepare_turn(primary, message, root, history, fallback)
+        if _rt.is_cancelled(_rt_epoch):
+            msg = "Aborted by /override end."
+            yield "delta", msg
+            yield "done", _with_act(_reply(msg, action="abort", ok=False, source="stopped"))
+            return
         plan_usage = dict(prep.get("plan_usage") or {})
         if prep["looped"]:
             text, solved, used_fb = prep["looped"]
@@ -1212,10 +1224,15 @@ async def answer_stream(primary, message: str, root: str,
         emitted = 0
         close_seen = 0
         stream_broke = False
+        aborted_by_override = False
         _t_gen0 = time.perf_counter()
         _first_delta_set = False
         try:
             async for delta in _stream(primary, prompt, hist, think=_think):
+                if _rt.is_cancelled(_rt_epoch):
+                    aborted_by_override = True
+                    stream_broke = True
+                    break
                 if not _first_delta_set:
                     _first_delta_set = True
                     _timing_set("first_delta_ms", round((time.perf_counter() - _t_gen0) * 1000, 1))
@@ -1233,6 +1250,14 @@ async def answer_stream(primary, message: str, root: str,
                     yield "delta", piece
         except Exception:
             stream_broke = True
+            if _rt.is_cancelled(_rt_epoch):
+                aborted_by_override = True
+        if aborted_by_override or _rt.is_cancelled(_rt_epoch):
+            abort_note = "\n\nAborted by /override end." if acc.strip() else "Aborted by /override end."
+            yield "delta", abort_note
+            partial = (acc.strip() + abort_note).strip() if acc.strip() else "Aborted by /override end."
+            yield "done", _with_act(_reply(partial, action="abort", ok=False, source="stopped", head=_backend_head_name(primary)))
+            return
         if raw_acc and not stream_broke:
             final_visible, _ = _split_reasoning(raw_acc, streaming=False)
             if len(final_visible) > emitted:
@@ -1413,6 +1438,11 @@ async def answer(primary, message: str, root: str,
                  history: str = "", fallback=None, *, _prep: Optional[dict] = None) -> dict:
     """primary / fallback: backends with async generate(prompt, system=,
     max_tokens=, temperature=). history: rendered recent turns, or ''."""
+    from .. import runtime_control as _rt
+    _rt_epoch = _rt.current_epoch()
+    if _rt.is_cancelled(_rt_epoch):
+        return _reply("Aborted by /override end.", action="abort", ok=False, source="stopped")
+
     # "remember that X" -> straight to the notes file, no model call.
     fact = notes.extract_remember_command(message)
     if fact:
@@ -1420,6 +1450,8 @@ async def answer(primary, message: str, root: str,
         return _reply(f"Got it — I'll remember that: {fact}", action="remember")
 
     prep = _prep if _prep is not None else await _prepare_turn(primary, message, root, history, fallback)
+    if _rt.is_cancelled(_rt_epoch):
+        return _reply("Aborted by /override end.", action="abort", ok=False, source="stopped")
     plan_usage = dict(prep.get("plan_usage") or {})
     if prep["looped"]:
         text, solved, used_fb = prep["looped"]

@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="match_parent">
+    android:layout_height="match_parent"
+    android:fitsSystemWindows="true"
+    android:clipToPadding="false">
 
     <LinearLayout
         android:id="@+id/settings_root"
@@ -312,6 +314,305 @@
                     android:layout_height="wrap_content"
                     android:text="CPU Reranker (FlashRank)"
                     android:textColor="@color/magic_text_primary" />
+
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/battles_skills_card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="14dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:background="@drawable/bg_card_gradient"
+                android:padding="16dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Zoids Battles &amp; Skills"
+                    android:textColor="@color/magic_accent"
+                    android:textStyle="bold"
+                    android:textSize="16sp"
+                    android:layout_marginBottom="4dp" />
+
+                <TextView
+                    android:id="@+id/battles_digest_label"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Connect to desktop to inspect battle schedule &amp; skills"
+                    android:textSize="12sp"
+                    android:alpha="0.82"
+                    android:layout_marginBottom="10dp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:layout_marginBottom="12dp">
+
+                    <Button
+                        android:id="@+id/battles_mode_active"
+                        android:textColor="@color/pill_text"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:minHeight="38dp"
+                        android:textSize="12sp"
+                        android:layout_marginEnd="6dp"
+                        android:text="Active" />
+
+                    <Button
+                        android:id="@+id/battles_mode_skip"
+                        android:textColor="@color/pill_text"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:minHeight="38dp"
+                        android:textSize="12sp"
+                        android:layout_marginEnd="6dp"
+                        android:text="Skip 24h" />
+
+                    <Button
+                        android:id="@+id/battles_mode_paused"
+                        android:textColor="@color/pill_text"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:minHeight="38dp"
+                        android:textSize="12sp"
+                        android:text="Paused" />
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/open_skills_manager_button"
+                    style="@style/Widget.Magic.Button.Row"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Manage Skill Cards" />
+
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cloud_coding_card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="14dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:background="@drawable/bg_card_gradient"
+                android:padding="16dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Cloud Coding &amp; API Tokens"
+                    android:textColor="@color/magic_accent"
+                    android:textStyle="bold"
+                    android:textSize="16sp"
+                    android:layout_marginBottom="4dp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Off by default. Keys stay on the desktop (masked here); code sent to the cloud is secret-redacted first."
+                    android:textSize="12sp"
+                    android:alpha="0.82"
+                    android:layout_marginBottom="12dp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:layout_marginBottom="6dp">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Venice AI"
+                        android:textStyle="bold"
+                        android:textSize="14sp" />
+
+                    <TextView
+                        android:id="@+id/cloud_venice_status"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/bg_btn"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp"
+                        android:paddingTop="4dp"
+                        android:paddingBottom="4dp"
+                        android:textSize="11sp"
+                        android:text="Not set" />
+                </LinearLayout>
+
+                <EditText
+                    android:id="@+id/cloud_venice_key_input"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:hint="Venice API key (leave blank to keep saved key)"
+                    android:inputType="textPassword"
+                    android:importantForAutofill="no"
+                    android:layout_marginBottom="4dp" />
+
+                <EditText
+                    android:id="@+id/cloud_venice_model_input"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:hint="Model ID"
+                    android:inputType="text"
+                    android:importantForAutofill="no"
+                    android:layout_marginBottom="6dp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:layout_marginBottom="4dp">
+
+                    <Button
+                        android:id="@+id/cloud_venice_save"
+                        android:textColor="@color/pill_text"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:minHeight="38dp"
+                        android:textSize="12sp"
+                        android:textAllCaps="false"
+                        android:layout_marginEnd="6dp"
+                        android:text="Save" />
+
+                    <Button
+                        android:id="@+id/cloud_venice_test"
+                        android:textColor="@color/pill_text"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:minHeight="38dp"
+                        android:textSize="12sp"
+                        android:textAllCaps="false"
+                        android:layout_marginEnd="6dp"
+                        android:text="Test" />
+
+                    <Button
+                        android:id="@+id/cloud_venice_clear"
+                        android:textColor="@color/pill_text"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:minHeight="38dp"
+                        android:textSize="12sp"
+                        android:textAllCaps="false"
+                        android:text="Clear" />
+
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/cloud_venice_result"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textSize="12sp"
+                    android:alpha="0.85"
+                    android:layout_marginBottom="12dp" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Coding Assist"
+                    android:textStyle="bold"
+                    android:textSize="13sp"
+                    android:layout_marginBottom="6dp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:layout_marginBottom="8dp">
+
+                    <Button
+                        android:id="@+id/cloud_mode_off"
+                        android:textColor="@color/pill_text"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:minHeight="38dp"
+                        android:textSize="12sp"
+                        android:textAllCaps="false"
+                        android:layout_marginEnd="6dp"
+                        android:text="Off" />
+
+                    <Button
+                        android:id="@+id/cloud_mode_review"
+                        android:textColor="@color/pill_text"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:minHeight="38dp"
+                        android:textSize="12sp"
+                        android:textAllCaps="false"
+                        android:layout_marginEnd="6dp"
+                        android:text="Review Only" />
+
+                    <Button
+                        android:id="@+id/cloud_mode_assist"
+                        android:textColor="@color/pill_text"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:minHeight="38dp"
+                        android:textSize="12sp"
+                        android:textAllCaps="false"
+                        android:text="Review + Escalate" />
+
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:layout_marginBottom="6dp">
+
+                    <Button
+                        android:id="@+id/cloud_provider_auto"
+                        android:textColor="@color/pill_text"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:minHeight="38dp"
+                        android:textSize="12sp"
+                        android:textAllCaps="false"
+                        android:layout_marginEnd="6dp"
+                        android:text="Auto" />
+
+                    <Button
+                        android:id="@+id/cloud_provider_venice"
+                        android:textColor="@color/pill_text"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:minHeight="38dp"
+                        android:textSize="12sp"
+                        android:textAllCaps="false"
+                        android:text="Venice" />
+
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/cloud_assist_status"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textSize="12sp"
+                    android:alpha="0.8" />
 
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>

@@ -1,5 +1,6 @@
 # Build output and Gradle caches -- generated, not source
 .gradle/
+.kotlin/
 build/
 */build/
 app/build/

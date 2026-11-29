@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Segmented pill text: dark ink on the bright cyan "selected" fill (bg_btn_primary),
+     light text on the dark unselected pill. Selection is driven by View.isSelected. -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_selected="true" android:color="@color/magic_bg" />
+    <item android:color="@color/magic_text_primary" />
+</selector>

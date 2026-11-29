@@ -37,6 +37,14 @@ class SettingsActivity : AppCompatActivity() {
     // back the "Test voice" button here, scoped to this activity's own
     // lifecycle rather than reaching into MainActivity's instance.
     private var testTts: TextToSpeech? = null
+    private var refreshBattlesUiFn: (() -> Unit)? = null
+    private var refreshCloudUiFn: (() -> Unit)? = null
+
+    override fun onResume() {
+        super.onResume()
+        refreshBattlesUiFn?.invoke()
+        refreshCloudUiFn?.invoke()
+    }
 
     override fun onDestroy() {
         super.onDestroy()
@@ -108,6 +116,8 @@ class SettingsActivity : AppCompatActivity() {
 
         setUpVoiceSection(prefs)
         setUpTuningControls(prefs)
+        setUpBattlesAndSkillsCard(prefs)
+        setUpCloudCodingCard(prefs)
 
         if (host.isNotEmpty()) {
             loadStatus(host, port, token)
@@ -725,6 +735,245 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
+    /** Cloud Coding & API Tokens: Venice key (masked), model id, Save/Test/Clear,
+     *  and the Coding Assist mode/provider selectors. Keys live on the desktop. */
+    private fun setUpCloudCodingCard(prefs: SharedPreferences) {
+        val status = findViewById<TextView>(R.id.cloud_venice_status)
+        val keyInput = findViewById<EditText>(R.id.cloud_venice_key_input)
+        val modelInput = findViewById<EditText>(R.id.cloud_venice_model_input)
+        val saveBtn = findViewById<Button>(R.id.cloud_venice_save)
+        val testBtn = findViewById<Button>(R.id.cloud_venice_test)
+        val clearBtn = findViewById<Button>(R.id.cloud_venice_clear)
+        val result = findViewById<TextView>(R.id.cloud_venice_result)
+        val assistStatus = findViewById<TextView>(R.id.cloud_assist_status)
+        val modeBtns = linkedMapOf(
+            "off" to findViewById<Button>(R.id.cloud_mode_off),
+            "review_only" to findViewById<Button>(R.id.cloud_mode_review),
+            "assist" to findViewById<Button>(R.id.cloud_mode_assist),
+        )
+        val provBtns = linkedMapOf(
+            "auto" to findViewById<Button>(R.id.cloud_provider_auto),
+            "venice" to findViewById<Button>(R.id.cloud_provider_venice),
+        )
+        val allButtons = listOf(saveBtn, testBtn, clearBtn) + modeBtns.values + provBtns.values
+        val client = MagicClient(prefs, applicationContext)
+
+        fun stylePills(group: Map<String, Button>, active: String) {
+            group.forEach { (k, b) ->
+                val sel = k == active
+                b.setBackgroundResource(if (sel) R.drawable.bg_btn_primary else R.drawable.bg_btn)
+                b.isSelected = sel
+                b.alpha = if (sel) 1.0f else 0.72f
+            }
+        }
+        listOf(saveBtn, testBtn, clearBtn).forEach {
+            it.setBackgroundResource(R.drawable.bg_btn)
+            it.isSelected = false
+        }
+
+        fun render(snap: ProvidersSnapshot) {
+            val v = snap.providers["venice"]
+            status.text = ProviderKeysJsonParser.statusPill(v)
+            if (v != null && modelInput.text.isNullOrBlank()) modelInput.setText(v.model)
+            modelInput.hint = v?.defaultModel?.let { "Model ID (default $it)" } ?: "Model ID"
+            stylePills(modeBtns, snap.config.mode)
+            stylePills(provBtns, snap.config.provider)
+            val modeLabel = ProviderKeysJsonParser.MODE_LABELS[snap.config.mode] ?: snap.config.mode
+            assistStatus.text = when {
+                snap.config.mode == "off" -> "Coding Assist off -- /fix, /build and reviews stay 100% local."
+                v?.configured != true -> "$modeLabel selected, but no Venice key is saved -- staying local."
+                snap.config.mode == "review_only" -> "Patch reviews go to Venice (no VRAM swap); fixes stay local."
+                else -> "Reviews go to Venice; after 2 failed local checks, one verified Venice fix attempt."
+            }
+        }
+
+        fun busy(on: Boolean) = allButtons.forEach { it.isEnabled = !on }
+
+        fun run(label: String, call: () -> Pair<ProvidersSnapshot?, String?>, after: (() -> Unit)? = null) {
+            if (creds(prefs) == null) {
+                Toast.makeText(this, "Pair with a desktop first", Toast.LENGTH_SHORT).show()
+                return
+            }
+            busy(true)
+            result.text = label
+            Thread {
+                val (snap, err) = call()
+                runOnUiThread {
+                    busy(false)
+                    if (snap != null) {
+                        render(snap)
+                        result.text = ""
+                        after?.invoke()
+                    } else {
+                        result.text = "✗ ${err ?: "request failed"}"
+                    }
+                }
+            }.start()
+        }
+
+        fun refreshAll() {
+            if (creds(prefs) == null) {
+                status.text = "Not paired"
+                assistStatus.text = "Pair with a desktop to manage cloud coding keys."
+                allButtons.forEach { it.isEnabled = false }
+                return
+            }
+            allButtons.forEach { it.isEnabled = true }
+            Thread {
+                val (snap, err) = client.getProviderKeys()
+                runOnUiThread {
+                    if (snap != null) {
+                        render(snap)
+                    } else {
+                        result.text = "✗ ${err ?: "couldn't load providers"}"
+                    }
+                }
+            }.start()
+        }
+
+        saveBtn.setOnClickListener {
+            val key = keyInput.text?.toString()?.trim().orEmpty()
+            val model = modelInput.text?.toString()?.trim().orEmpty()
+            if (key.isEmpty() && model.isEmpty()) {
+                result.text = "Enter a key and/or a model ID first."
+                return@setOnClickListener
+            }
+            run("Saving…", { client.saveProviderKey("venice", key.ifEmpty { null }, model.ifEmpty { null }) }) {
+                keyInput.setText("")          // never keep the raw key on screen
+                result.text = "✓ Saved"
+            }
+        }
+        testBtn.setOnClickListener {
+            if (creds(prefs) == null) {
+                Toast.makeText(this, "Pair with a desktop first", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val typed = keyInput.text?.toString()?.trim().orEmpty()
+            busy(true)
+            result.text = if (typed.isEmpty()) "Testing saved key…" else "Testing typed key (not saved)…"
+            Thread {
+                val (res, err) = client.testProviderKey("venice", typed.ifEmpty { null })
+                runOnUiThread {
+                    busy(false)
+                    result.text = res?.let { ProviderKeysJsonParser.testSummary(it) } ?: "✗ ${err ?: "test failed"}"
+                }
+            }.start()
+        }
+        clearBtn.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Clear Venice key?")
+                .setMessage("Removes the saved Venice key from the desktop. Cloud coding falls back to local.")
+                .setPositiveButton("Clear") { _, _ ->
+                    run("Clearing…", { client.clearProviderKey("venice") }) {
+                        modelInput.setText("")
+                        result.text = "Cleared"
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+        modeBtns.forEach { (mode, b) ->
+            b.setOnClickListener { run("Updating Coding Assist…", { client.setCodingConfig(mode = mode) }) }
+        }
+        provBtns.forEach { (prov, b) ->
+            b.setOnClickListener { run("Updating provider…", { client.setCodingConfig(provider = prov) }) }
+        }
+
+        refreshCloudUiFn = { refreshAll() }
+        refreshAll()
+    }
+
+    private fun setUpBattlesAndSkillsCard(prefs: SharedPreferences) {
+        val digestLabel = findViewById<TextView>(R.id.battles_digest_label)
+        val activeBtn = findViewById<Button>(R.id.battles_mode_active)
+        val skipBtn = findViewById<Button>(R.id.battles_mode_skip)
+        val pausedBtn = findViewById<Button>(R.id.battles_mode_paused)
+        val manageBtn = findViewById<Button>(R.id.open_skills_manager_button)
+        val modeButtons = listOf(activeBtn, skipBtn, pausedBtn)
+        val client = MagicClient(prefs, applicationContext)
+
+        fun styleModes(activeBtnNow: Button) {
+            modeButtons.forEach { btn ->
+                val sel = btn === activeBtnNow
+                btn.setBackgroundResource(if (sel) R.drawable.bg_btn_primary else R.drawable.bg_btn)
+                btn.isSelected = sel   // dark text on the cyan fill (res/color/pill_text.xml)
+                btn.alpha = if (sel) 1.0f else 0.72f
+            }
+        }
+
+        fun renderBattleStatus(st: BattleStatusSnapshot) {
+            val active = when (st.mode) {
+                "skip_tonight" -> skipBtn
+                "paused" -> pausedBtn
+                else -> activeBtn
+            }
+            styleModes(active)
+            val stateLine = when (st.mode) {
+                "skip_tonight" -> "Skipping until ${st.pausedUntil ?: "24h"}"
+                "paused" -> "Paused indefinitely"
+                else -> "Active (nightly idle-guarded)"
+            }
+            val runSummary = if (st.boutsAttempted > 0) {
+                val pct = ((st.passRate ?: 0.0) * 100.0).roundToInt()
+                "Last run: ${st.boutsPassed}/${st.boutsAttempted} passed ($pct%) · ${st.verifiedExemplars} exemplars"
+            } else {
+                "Last run: none yet · ${st.verifiedExemplars} exemplars"
+            }
+            digestLabel.text = "$stateLine\n$runSummary"
+        }
+
+        fun refreshAll() {
+            if (creds(prefs) == null) {
+                digestLabel.text = "Pair with a desktop to manage Zoids battles & skill cards."
+                modeButtons.forEach { it.isEnabled = false }
+                manageBtn.text = "Manage Skill Cards"
+                return
+            }
+            modeButtons.forEach { it.isEnabled = true }
+            Thread {
+                val (bst, _) = client.getBattleStatus()
+                val (sk, _) = client.getSkills(status = "all", query = "")
+                runOnUiThread {
+                    bst?.let { renderBattleStatus(it) }
+                    sk?.let {
+                        val c = it.counts
+                        manageBtn.text = "Manage Skill Cards · ${c.passed} Passed · ${c.failed} Failed · ${c.draft} Draft"
+                    }
+                }
+            }.start()
+        }
+
+        fun applyMode(mode: String) {
+            if (creds(prefs) == null) {
+                Toast.makeText(this, "Pair with a desktop first", Toast.LENGTH_SHORT).show()
+                return
+            }
+            modeButtons.forEach { it.isEnabled = false }
+            Thread {
+                val (updated, err) = client.setBattlePause(mode)
+                runOnUiThread {
+                    modeButtons.forEach { it.isEnabled = true }
+                    if (updated != null) {
+                        renderBattleStatus(updated)
+                        Toast.makeText(this, "Battles: ${updated.mode}", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this, err ?: "Failed to update pause state", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }.start()
+        }
+
+        activeBtn.setOnClickListener { applyMode("active") }
+        skipBtn.setOnClickListener { applyMode("skip_tonight") }
+        pausedBtn.setOnClickListener { applyMode("paused") }
+        manageBtn.setOnClickListener {
+            startActivity(Intent(this, SkillsActivity::class.java))
+        }
+
+        refreshBattlesUiFn = { refreshAll() }
+        refreshAll()
+    }
+
     /** Just a reference -- consolidated chat commands + desktop admin
      * commands. Chat commands run from MainActivity.handleSlashCommand;
      * live toggles live right above in Tuning & Controls. */
@@ -735,7 +984,7 @@ class SettingsActivity : AppCompatActivity() {
             - /do <task>     Live read-only system probe (/do learn distills skill)
             - /inspect <t>   Reverse-engineer binary, APK, JS/WASM, or URL
             - /defense <k>   Security audit: surface | updates | ssh | secrets | report
-            - /override <m>  Unfiltered local reply for one message
+            - /override <p> <ch> | end  Direct surgical edit to a Magic file, or kill hung task
 
             Build & Repair:
             - /build <spec>  Build a script, project, or Android APK on desktop

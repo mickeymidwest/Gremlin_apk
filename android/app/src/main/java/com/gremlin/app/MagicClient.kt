@@ -60,6 +60,49 @@ data class ThreadMessage(
     val createdAt: Double,
 )
 
+data class BattleStatusSnapshot(
+    val paused: Boolean,
+    val mode: String,
+    val pausedUntil: String?,
+    val reason: String,
+    val lastDigest: String,
+    val boutsAttempted: Int,
+    val boutsPassed: Int,
+    val passRate: Double?,
+    val firstTryPasses: Int,
+    val repairedPasses: Int,
+    val verifiedExemplars: Int,
+)
+
+data class SkillsCounts(
+    val all: Int,
+    val passed: Int,
+    val failed: Int,
+    val draft: Int,
+    val trashed: Int = 0,
+)
+
+data class SkillCardItem(
+    val id: String,
+    val filename: String,
+    val title: String,
+    val status: String,
+    val rawStatus: String,
+    val category: String,
+    val passCount: Int,
+    val failCount: Int,
+    val score: Double?,
+    val chars: Int,
+    val updatedAt: Double,
+    val preview: String,
+    val content: String,
+)
+
+data class SkillsListResult(
+    val counts: SkillsCounts,
+    val items: List<SkillCardItem>,
+)
+
 data class UploadedAttachment(
     val attachmentId: String,
     val filename: String,
@@ -94,9 +137,21 @@ data class BuildInfo(
     /** if the build is exactly one file, its name (e.g. "magic.apk") --
      *  the app pulls it raw so an .apk installs with no unzip. "" otherwise. */
     val singleFile: String = "",
+    val id: String = name,
+    val version: String = "",
 ) {
     val isApk: Boolean get() = singleFile.endsWith(".apk", ignoreCase = true)
 }
+
+data class BuildsClearResult(
+    val ok: Boolean,
+    val deleted: List<String> = emptyList(),
+    val deletedCount: Int = 0,
+    val freedBytes: Long = 0L,
+    val remaining: Int = 0,
+    val builds: List<BuildInfo> = emptyList(),
+    val error: String? = null,
+)
 
 /** Result of an admin-token-gated call (slash commands in
  * MainActivity) -- deliberately the same (ok, message) shape for
@@ -125,6 +180,15 @@ data class ThreadSearchHit(
     val snippet: String,
     val createdAt: Double,
     val rank: Double,
+)
+
+data class OverrideEndResult(
+    val ok: Boolean,
+    val killedProcesses: List<String> = emptyList(),
+    val cancelledTasks: Int = 0,
+    val clearedApprovals: Int = 0,
+    val answer: String = "",
+    val error: String? = null,
 )
 
 class MagicClient(private val prefs: SharedPreferences, private val appContext: Context) {
@@ -249,6 +313,46 @@ class MagicClient(private val prefs: SharedPreferences, private val appContext: 
     ) {
         if (streamCancelled) onDone(ChatResult("", "stopped"))
         else onDone(chat(message, threadId = threadId, attachmentIds = attachmentIds))
+    }
+
+    /** Out-of-band emergency kill switch (`POST /override/end`) with short 5s timeout so
+     *  it never blocks behind an active SSE stream. */
+    fun postOverrideEnd(reason: String = "android stop"): OverrideEndResult {
+        val host = prefs.getString("host", null) ?: return OverrideEndResult(false, error = "Not paired with a desktop")
+        val port = prefs.getInt("port", 0)
+        val token = prefs.getString("token", null) ?: return OverrideEndResult(false, error = "Missing pairing token")
+        if (port == 0) return OverrideEndResult(false, error = "Invalid desktop port")
+        return try {
+            val c = (URL("http://$host:$port/override/end").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Content-Type", "application/json")
+                connectTimeout = 4_000
+                readTimeout = 5_000
+            }
+            OutputStreamWriter(c.outputStream).use {
+                it.write(JSONObject().put("reason", reason).toString())
+            }
+            val code = c.responseCode
+            val stream = if (code in 200..299) c.inputStream else c.errorStream
+            val text = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+            val parsed = SseParser.parseOverrideEndSummary(text)
+            if (code in 200..299 && parsed.ok) {
+                OverrideEndResult(
+                    ok = true,
+                    killedProcesses = parsed.killedProcesses,
+                    cancelledTasks = parsed.cancelledTasks,
+                    clearedApprovals = parsed.clearedApprovals,
+                    answer = parsed.answer,
+                )
+            } else {
+                val json = try { JSONObject(text) } catch (_: Exception) { JSONObject() }
+                OverrideEndResult(false, error = json.optString("error", "HTTP $code"))
+            }
+        } catch (e: Exception) {
+            OverrideEndResult(false, error = e.message ?: e.javaClass.simpleName)
+        }
     }
 
     /** Ends the reply in progress. Closing the connection stops the
@@ -1320,29 +1424,106 @@ class MagicClient(private val prefs: SharedPreferences, private val appContext: 
 
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            val json = JSONObject(stream.bufferedReader().use { it.readText() })
+            val raw = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
             if (code !in 200..299) {
-                return Pair(emptyList(), json.optString("error", "HTTP $code"))
+                val parsedErr = BuildsJsonParser.parseBuildsListResponse(raw).second
+                return Pair(emptyList(), parsedErr ?: "HTTP $code")
             }
-            val arr = json.optJSONArray("builds") ?: JSONArray()
-            val out = ArrayList<BuildInfo>(arr.length())
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                out.add(
-                    BuildInfo(
-                        name = o.optString("name"),
-                        goal = o.optString("goal"),
-                        sizeBytes = o.optLong("size_bytes"),
-                        fileCount = o.optInt("file_count"),
-                        tooBig = o.optBoolean("too_big"),
-                        singleFile = o.optString("single_file", ""),
-                    )
-                )
-            }
-            Pair(out, null)
+            val (out, err) = BuildsJsonParser.parseBuildsListResponse(raw)
+            Pair(out, err)
         } catch (e: Exception) {
             Pair(emptyList(), "Couldn't reach desktop: ${e.message}")
         }
+    }
+
+    /** Deletes a single marked desktop build via `DELETE /builds/{buildId}`. */
+    fun deleteBuild(buildId: String): BuildsClearResult {
+        val host = prefs.getString("host", null)
+        val port = prefs.getInt("port", 0)
+        val token = prefs.getString("token", null)
+        if (host == null || port == 0 || token == null) {
+            return BuildsClearResult(ok = false, error = "Not paired with a desktop")
+        }
+        return try {
+            val safe = URLEncoder.encode(buildId, "UTF-8")
+            val url = URL("http://$host:$port/builds/$safe")
+            val connection = url.openConnection() as HttpURLConnection
+            connection.requestMethod = "DELETE"
+            connection.setRequestProperty("Authorization", "Bearer $token")
+            connection.connectTimeout = 8_000
+            connection.readTimeout = 20_000
+
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val raw = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            BuildsJsonParser.parseMutationResponse(raw, httpOk = code in 200..299, httpCode = code)
+        } catch (e: Exception) {
+            BuildsClearResult(ok = false, error = "Couldn't reach desktop: ${e.message}")
+        }
+    }
+
+    /** Bulk-clears desktop builds via `POST /builds/clear` (`keep_latest = true/false`). */
+    fun clearBuilds(keepLatest: Boolean): BuildsClearResult {
+        val host = prefs.getString("host", null)
+        val port = prefs.getInt("port", 0)
+        val token = prefs.getString("token", null)
+        if (host == null || port == 0 || token == null) {
+            return BuildsClearResult(ok = false, error = "Not paired with a desktop")
+        }
+        return try {
+            val url = URL("http://$host:$port/builds/clear")
+            val connection = url.openConnection() as HttpURLConnection
+            connection.requestMethod = "POST"
+            connection.setRequestProperty("Authorization", "Bearer $token")
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.connectTimeout = 8_000
+            connection.readTimeout = 30_000
+            connection.doOutput = true
+
+            val body = """{"keep_latest":${if (keepLatest) "true" else "false"}}"""
+            connection.outputStream.bufferedWriter().use { it.write(body) }
+
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val raw = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            BuildsJsonParser.parseMutationResponse(raw, httpOk = code in 200..299, httpCode = code)
+        } catch (e: Exception) {
+            BuildsClearResult(ok = false, error = "Couldn't reach desktop: ${e.message}")
+        }
+    }
+
+    /** Deletes stale downloaded `.apk` / cached build files stored inside Magic's
+     * own `cacheDir` and `getExternalFilesDir(null)` on the phone. Returns bytes freed. */
+    fun clearLocalBuildCache(): Long {
+        var freed = 0L
+        fun sweepDir(dir: File?, onlyApk: Boolean) {
+            val children = dir?.listFiles() ?: return
+            for (f in children) {
+                try {
+                    if (f.isFile) {
+                        val isTarget = if (onlyApk) {
+                            f.name.endsWith(".apk", ignoreCase = true)
+                        } else {
+                            true
+                        }
+                        if (isTarget) {
+                            val sz = f.length().coerceAtLeast(0L)
+                            if (f.delete()) freed += sz
+                        }
+                    } else if (f.isDirectory && f.name == "builds") {
+                        sweepDir(f, onlyApk = false)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+        sweepDir(File(appContext.cacheDir, "builds"), onlyApk = false)
+        sweepDir(appContext.cacheDir, onlyApk = true)
+        try {
+            sweepDir(appContext.getExternalFilesDir(null), onlyApk = true)
+        } catch (_: Exception) {
+        }
+        return freed
     }
 
     /** Downloads a build and streams it into `dest` (e.g. a Storage
@@ -1704,5 +1885,149 @@ class MagicClient(private val prefs: SharedPreferences, private val appContext: 
         val parts = candidates.getJSONObject(0).optJSONObject("content")?.optJSONArray("parts")
         if (parts == null || parts.length() == 0) return "[empty response]"
         return parts.getJSONObject(0).optString("text", "[empty response]")
+    }
+
+    private fun requestDesktopRaw(
+        method: String,
+        path: String,
+        body: JSONObject? = null,
+        readTimeoutMs: Int = 15_000,
+        requireOk: Boolean = true,
+    ): Pair<String?, String?> {
+        val host = prefs.getString("host", null) ?: return null to "Not paired with a desktop"
+        val port = prefs.getInt("port", 0)
+        val token = prefs.getString("token", null) ?: return null to "Missing pairing token"
+        if (port == 0) return null to "Invalid desktop port"
+        return try {
+            val c = (URL("http://$host:$port$path").openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                setRequestProperty("Authorization", "Bearer $token")
+                connectTimeout = desktopConnectTimeoutMs
+                readTimeout = readTimeoutMs
+                if (body != null) {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+            }
+            if (body != null) {
+                OutputStreamWriter(c.outputStream).use { it.write(body.toString()) }
+            }
+            val code = c.responseCode
+            val stream = if (code in 200..299) c.inputStream else c.errorStream
+            val text = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+            val (okFlag, errMsg) = ZoidsJsonParser.parseOkAndError(text)
+            if (code in 200..299 && (okFlag || !requireOk)) text to null
+            else null to errMsg.ifEmpty { "HTTP $code" }
+        } catch (e: Exception) {
+            null to (e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    // ---------------------------------------------- cloud coding providers
+    // The desktop stores keys (0600 vault) and only ever returns masked ones.
+
+    fun getProviderKeys(): Pair<ProvidersSnapshot?, String?> {
+        val (raw, err) = requestDesktopRaw("GET", "/providers/keys")
+        if (raw == null) return null to err
+        return ProviderKeysJsonParser.parseSnapshot(raw) to null
+    }
+
+    fun saveProviderKey(provider: String, apiKey: String?, model: String?): Pair<ProvidersSnapshot?, String?> {
+        val body = JSONObject()
+        if (!apiKey.isNullOrBlank()) body.put("api_key", apiKey.trim())
+        if (!model.isNullOrBlank()) body.put("model", model.trim())
+        val enc = URLEncoder.encode(provider, "UTF-8")
+        val (raw, err) = requestDesktopRaw("POST", "/providers/keys/$enc", body)
+        if (raw == null) return null to err
+        return ProviderKeysJsonParser.parseSnapshot(raw) to null
+    }
+
+    fun clearProviderKey(provider: String): Pair<ProvidersSnapshot?, String?> {
+        val enc = URLEncoder.encode(provider, "UTF-8")
+        val (raw, err) = requestDesktopRaw("DELETE", "/providers/keys/$enc")
+        if (raw == null) return null to err
+        return ProviderKeysJsonParser.parseSnapshot(raw) to null
+    }
+
+    /** Tests the SAVED key, or [apiKey] if given (not stored). A failed test is still a result. */
+    fun testProviderKey(provider: String, apiKey: String? = null): Pair<ProviderTestResult?, String?> {
+        val body = JSONObject()
+        if (!apiKey.isNullOrBlank()) body.put("api_key", apiKey.trim())
+        val enc = URLEncoder.encode(provider, "UTF-8")
+        val (raw, err) = requestDesktopRaw("POST", "/providers/keys/$enc/test", body,
+            readTimeoutMs = 20_000, requireOk = false)
+        if (raw == null) return null to err
+        return ProviderKeysJsonParser.parseTestResult(raw) to null
+    }
+
+    fun setCodingConfig(mode: String? = null, provider: String? = null): Pair<ProvidersSnapshot?, String?> {
+        val body = JSONObject()
+        if (mode != null) body.put("mode", mode)
+        if (provider != null) body.put("provider", provider)
+        val (raw, err) = requestDesktopRaw("POST", "/providers/coding-config", body)
+        if (raw == null) return null to err
+        return ProviderKeysJsonParser.parseSnapshot(raw) to null
+    }
+
+    fun getBattleStatus(): Pair<BattleStatusSnapshot?, String?> {
+        val (raw, err) = requestDesktopRaw("GET", "/battles/status")
+        if (raw == null) return null to err
+        return ZoidsJsonParser.parseBattleStatus(raw) to null
+    }
+
+    fun setBattlePause(mode: String): Pair<BattleStatusSnapshot?, String?> {
+        val body = JSONObject().put("mode", mode)
+        val (raw, err) = requestDesktopRaw("POST", "/battles/pause", body)
+        if (raw == null) return null to err
+        return ZoidsJsonParser.parseBattleStatus(raw) to null
+    }
+
+    fun getSkills(status: String = "all", query: String = ""): Pair<SkillsListResult?, String?> {
+        val encStatus = URLEncoder.encode(status, "UTF-8")
+        val encQuery = URLEncoder.encode(query, "UTF-8")
+        val (raw, err) = requestDesktopRaw("GET", "/skills?status=$encStatus&q=$encQuery")
+        if (raw == null) return null to err
+        return ZoidsJsonParser.parseSkillsList(raw) to null
+    }
+
+    fun scrapSkill(skillId: String): Pair<SkillsCounts?, String?> {
+        val enc = URLEncoder.encode(skillId, "UTF-8")
+        val (raw, err) = requestDesktopRaw("DELETE", "/skills/$enc")
+        if (raw == null) return null to err
+        return ZoidsJsonParser.parseMutationCounts(raw) to null
+    }
+
+    fun restoreSkill(skillId: String): Pair<SkillsCounts?, String?> {
+        val enc = URLEncoder.encode(skillId, "UTF-8")
+        val (raw, err) = requestDesktopRaw("POST", "/skills/$enc/restore", JSONObject())
+        if (raw == null) return null to err
+        return ZoidsJsonParser.parseMutationCounts(raw) to null
+    }
+
+    fun scrapFailedSkills(): Pair<Pair<Int, SkillsCounts>?, String?> {
+        val (raw, err) = requestDesktopRaw("POST", "/skills/scrap-failed", JSONObject())
+        if (raw == null) return null to err
+        val count = ZoidsJsonParser.parseScrappedCount(raw)
+        val counts = ZoidsJsonParser.parseMutationCounts(raw)
+        return (count to counts) to null
+    }
+
+    fun createSkill(
+        title: String,
+        purpose: String,
+        triggerWhen: String,
+        stepsText: String,
+        status: String = "active",
+    ): Pair<Pair<SkillCardItem, SkillsCounts>?, String?> {
+        val body = JSONObject().apply {
+            put("title", title.trim())
+            put("purpose", purpose.trim())
+            put("trigger_when", triggerWhen.trim())
+            put("steps", stepsText.trim())
+            put("status", status.trim())
+        }
+        val (raw, err) = requestDesktopRaw("POST", "/skills", body)
+        if (raw == null) return null to err
+        return ZoidsJsonParser.parseCreatedSkill(raw) to null
     }
 }
