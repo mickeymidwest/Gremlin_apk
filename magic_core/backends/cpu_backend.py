@@ -85,8 +85,11 @@ _READY_TIMEOUT = 240.0   # CPU load of a 4B is slow the first time
 _GEN_TIMEOUT = 180.0
 
 
-def _readline(stream, timeout: float) -> Optional[str]:
-    """Blocking readline with a hard deadline via a worker thread."""
+def _readline_t(stream, timeout: float):
+    """(line or None, reader thread). On a timeout the thread is still blocked in
+    readline() and will consume exactly the next line the worker writes -- the
+    timed-out request's late reply -- which keeps the 1-request/1-line protocol
+    in sync without killing the worker."""
     box: list = []
 
     def _read():
@@ -99,8 +102,70 @@ def _readline(stream, timeout: float) -> Optional[str]:
     t.start()
     t.join(timeout=timeout)
     if t.is_alive():
+        return None, t
+    return (box[0] if box else None), t
+
+
+def _readline(stream, timeout: float) -> Optional[str]:
+    """Blocking readline with a hard deadline via a worker thread."""
+    return _readline_t(stream, timeout)[0]
+
+
+# Background CPU lane limits (Hive workers: no explicit n_threads in models.yaml).
+# llama-cpp defaults n_threads_batch to cpu_count(), so a 4B prefill grabbed all
+# 8 threads of the i3-10100 and starved Gemma 4's CPU-offloaded experts. Pin
+# background workers to the LAST N logical CPUs at a lower priority so the
+# foreground MoE keeps the cores. Workers with an explicit n_threads (e.g. the
+# private-mode CPU cast voice) are foreground voices and are left alone.
+def _bg_cpu_count() -> int:
+    try:
+        return max(0, int(os.environ.get("MAGIC_CPU_BG_CPUS", "2")))
+    except ValueError:
+        return 2
+
+
+def _bg_nice() -> int:
+    try:
+        return max(0, min(19, int(os.environ.get("MAGIC_CPU_BG_NICE", "10"))))
+    except ValueError:
+        return 10
+
+
+def _bg_cpuset() -> Optional[set]:
+    n = _bg_cpu_count()
+    try:
+        cpus = sorted(os.sched_getaffinity(0))
+    except Exception:
         return None
-    return box[0] if box else None
+    if n <= 0 or n >= len(cpus):
+        return None
+    return set(cpus[-n:])
+
+
+def _apply_bg_limits(pid: int) -> dict:
+    """Affinity + nice for every thread of `pid` (threads spawned later inherit
+    from the main thread). Best-effort; returns what was applied."""
+    applied: dict = {}
+    cpus = _bg_cpuset()
+    nice = _bg_nice()
+    try:
+        tids = [int(t) for t in os.listdir(f"/proc/{pid}/task")]
+    except Exception:
+        tids = [pid]
+    for tid in tids:
+        if cpus:
+            try:
+                os.sched_setaffinity(tid, cpus)
+                applied["cpus"] = sorted(cpus)
+            except Exception:
+                pass
+        if nice:
+            try:
+                os.setpriority(os.PRIO_PROCESS, tid, nice)
+                applied["nice"] = nice
+            except Exception:
+                pass
+    return applied
 
 
 class CpuChatBackend(ModelBackend):
@@ -114,6 +179,11 @@ class CpuChatBackend(ModelBackend):
         self._pinned = pinned
         self._soft_pinned = soft_pinned   # LRU-exempt only; low-RAM floor still evicts
         self._last_used = 0.0
+        # A pinned/soft-pinned worker is never torn down on a request timeout:
+        # the blocked reader of the late reply is parked here and drained first.
+        self._stale_reader: Optional[threading.Thread] = None
+        self._stale_since = 0.0
+        self._bg_limits: dict = {}
 
     def _register_resident(self) -> None:
         """Mark this worker resident and evict LRU non-pinned ones past the
@@ -159,10 +229,31 @@ class CpuChatBackend(ModelBackend):
     def is_cpu(self) -> bool:
         return True
 
+    def _keeps_resident(self) -> bool:
+        return bool(getattr(self, "_pinned", False) or getattr(self, "_soft_pinned", False))
+
+    def _drain_stale(self, wait_s: float) -> bool:
+        """True when no timed-out reply is still pending on the pipe."""
+        t = getattr(self, "_stale_reader", None)
+        if t is None:
+            return True
+        if t.is_alive():
+            t.join(timeout=max(0.0, wait_s))
+        if t.is_alive():
+            if time.monotonic() - self._stale_since > _GEN_TIMEOUT:
+                self._stop()            # genuinely hung -- only now tear it down
+                return True
+            return False
+        self._stale_reader = None
+        return True
+
     def _ensure(self, ready_timeout: float = _READY_TIMEOUT) -> bool:
         if self._proc is not None and self._proc.poll() is None:
-            self._last_used = time.monotonic()
-            return True
+            if not self._drain_stale(ready_timeout):
+                return False            # still finishing a timed-out request
+            if self._proc is not None and self._proc.poll() is None:
+                self._last_used = time.monotonic()
+                return True
         env = dict(os.environ)
         env["CUDA_VISIBLE_DEVICES"] = ""   # the whole point: zero VRAM
         # Spawn as `-m` from the repo root (like the embed worker) so the repo
@@ -190,10 +281,13 @@ class CpuChatBackend(ModelBackend):
             return False
         self._last_used = time.monotonic()
         self._register_resident()
+        if not getattr(self.info, "n_threads", None):
+            self._bg_limits = _apply_bg_limits(self._proc.pid)
         return True
 
     def _stop(self) -> None:
         p, self._proc = self._proc, None
+        self._stale_reader = None
         if p is None:
             return
         try:
@@ -224,11 +318,20 @@ class CpuChatBackend(ModelBackend):
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     return {"error": "cpu worker timed out"}
-                ready_timeout = min(_READY_TIMEOUT, rem)
+            cold = not (self._proc is not None and self._proc.poll() is None)
+            # A cold model load is NOT part of the request budget: load with the
+            # full READY timeout, then start the request clock. (Counting the
+            # load killed a slow-loading 4B mid-load and reloaded it every time.)
+            if cold:
+                ready_timeout = _READY_TIMEOUT
+            elif deadline is not None:
+                ready_timeout = min(_READY_TIMEOUT, max(0.0, deadline - time.monotonic()))
             else:
                 ready_timeout = _READY_TIMEOUT
             if not self._ensure(ready_timeout=ready_timeout):
                 return {"error": "cpu worker unavailable"}
+            if cold and timeout is not None:
+                deadline = time.monotonic() + float(timeout)
             if deadline is not None:
                 gen_timeout = deadline - time.monotonic()
                 if gen_timeout <= 0:
@@ -241,8 +344,14 @@ class CpuChatBackend(ModelBackend):
             except Exception as e:
                 self._stop()
                 return {"error": str(e)}
-            line = _readline(self._proc.stdout, gen_timeout)
+            line, reader = _readline_t(self._proc.stdout, gen_timeout)
             if line is None:
+                if self._keeps_resident() and reader.is_alive() and self._proc.poll() is None:
+                    # Fail THIS request cleanly; keep the resident process. The
+                    # parked reader swallows its late reply before the next use.
+                    self._stale_reader = reader
+                    self._stale_since = time.monotonic()
+                    return {"error": "cpu worker timed out"}
                 self._stop()
                 return {"error": "cpu worker timed out"}
             try:

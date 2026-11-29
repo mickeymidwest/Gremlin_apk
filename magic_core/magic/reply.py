@@ -114,9 +114,16 @@ def _timing_set_prefix(backend, result=None) -> None:
         real = getattr(backend, "primary", backend)
         pc = getattr(real, "_last_prefix_stats", None)
     if isinstance(pc, dict) and pc:
-        for k in ("prefix_cache_hit", "prefix_cached_tokens", "prefix_restore_ms", "prefix_save_ms"):
+        for k in ("prefix_cache_hit", "prefix_cached_tokens", "prefix_restore_ms", "prefix_save_ms",
+                  "prefix_live_reuse"):
             if k in pc:
                 _timing_set(k, pc[k])
+    # Hidden-thinking telemetry: chars of stripped <think>/<|channel>thought text.
+    rc = meta.get("reasoning_chars")
+    if rc is None:
+        rc = getattr(getattr(backend, "primary", backend), "_last_stream_reasoning_chars", None)
+    if isinstance(rc, int):
+        _timing_set("reasoning_chars", rc)
 _RETRY_CAPS = {k: max(0, int(v)) for k, v in (_RCFG.get("retry_caps") or {}).items()}
 _HARD_MIN_WORDS = int(_RCFG["hard_prompt_min_words"])
 _WORTH_REVIEW_MIN_WORDS = int(_RCFG["worth_reviewing_min_words"])

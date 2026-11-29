@@ -668,6 +668,63 @@ class LlamaCppBackend(ModelBackend):
             return choice["text"]
         return ((choice.get("message") or {}).get("content")) or ""
 
+    def _live_reuse_len(self, llm, full_prompt: str, prefix_tokens: int) -> int:
+        """Tokens of `full_prompt` already in the LIVE KV cache, when the live
+        context starts with the cached static prefix and the model supports
+        partial KV truncation; else 0.
+
+        Restoring the R5 checkpoint on every hit (reset + load_state) threw away
+        the previous turn's KV for the date note, away block and history, which
+        are byte-identical between turns, and re-prefilled ~1.9k tokens through
+        Gemma 4's CPU-offloaded experts each time. llama-cpp's own prefix match
+        (Llama.generate) reuses them when kv_cache_seq_rm works: not for
+        recurrent/hybrid models (Qwen3.5), and only with a full-size SWA cache
+        (swa_full defaults True) for sliding-window models like Gemma 4."""
+        if getattr(llm, "_is_recurrent", False) or getattr(llm, "_is_hybrid", False):
+            return 0
+        try:
+            if not bool(getattr(llm.context_params, "swa_full", True)):
+                return 0
+        except Exception:
+            pass
+        n_live = int(getattr(llm, "n_tokens", 0) or 0)
+        if n_live < prefix_tokens or prefix_tokens <= 0:
+            return 0
+        try:
+            live = list(llm._input_ids)
+            want = self._tokenize_like_completion(llm, full_prompt)
+        except Exception:
+            return 0
+        if len(want) <= prefix_tokens or live[:prefix_tokens] != want[:prefix_tokens]:
+            return 0
+        n = 0
+        for a, b in zip(live, want):
+            if a != b:
+                break
+            n += 1
+        return n if n >= prefix_tokens else 0
+
+    def _nothink_logit_bias(self, think_allowed: bool) -> dict:
+        """Gemma 4 non-thinking turns: ban the thought-channel / think-switch
+        tokens so the model can't open a hidden <|channel>thought block after the
+        empty thought prefill (or on the chat-template path, which has none)."""
+        if self.chat_format != "gemma4" or think_allowed or self._llm is None:
+            return {}
+        if os.environ.get("MAGIC_GEMMA_NOTHINK_BAN", "1") == "0":
+            return {}
+        ids = getattr(self, "_nothink_ban_ids", None)
+        if ids is None:
+            ids = []
+            for tok in ("<|channel>", "<|think|>"):
+                try:
+                    t = self._llm.tokenize(tok.encode(), add_bos=False, special=True)
+                except Exception:
+                    t = []
+                if len(t) == 1:
+                    ids.append(int(t[0]))
+            self._nothink_ban_ids = ids
+        return {"logit_bias": {i: -100.0 for i in ids}} if ids else {}
+
     def _prepare_prefix_and_prompt(self, messages: list[dict]) -> tuple[Optional[str], dict]:
         llm = self._llm
         if llm is None or not prefix_cache.is_enabled():
@@ -710,6 +767,15 @@ class LlamaCppBackend(ModelBackend):
         try:
             entry = cache.get(key)
             if entry is not None:
+                live_n = self._live_reuse_len(llm, full_prompt, entry.n_tokens)
+                if live_n:
+                    return full_prompt, {
+                        "prefix_cache_hit": True,
+                        "prefix_cached_tokens": live_n,
+                        "prefix_live_reuse": True,
+                        "prefix_restore_ms": 0.0,
+                        "prefix_save_ms": None,
+                    }
                 t0 = time.perf_counter()
                 llm.reset()
                 llm.load_state(entry.state)
@@ -840,6 +906,7 @@ class LlamaCppBackend(ModelBackend):
             try:
                 await self._ensure_loaded()
                 self._last_prefix_stats = {}
+                sample_kw.update(self._nothink_logit_bias(think_allowed))
 
                 def _run(prepare_prefix: bool = True):
                     nonlocal pstats
@@ -889,6 +956,7 @@ class LlamaCppBackend(ModelBackend):
                 text, reasoning = split_reasoning(text)
                 if reasoning:
                     meta["reasoning"] = reasoning
+                meta["reasoning_chars"] = len(reasoning or "")
             return GenerationResult(model=self.info.name, text=text, meta=meta)
         except Exception as e:
             return GenerationResult(model=self.info.name, text="", error=str(e))
@@ -976,8 +1044,10 @@ class LlamaCppBackend(ModelBackend):
         self._last_stream_degeneration = None
         self._last_stream_usage = {}
         self._last_prefix_stats = {}
+        self._last_stream_reasoning_chars = 0
         try:
             await self._ensure_loaded()
+            sample_kw.update(self._nothink_logit_bias(think_allowed))
             fut = loop.run_in_executor(self._executor, _run)
             full = ""
             emitted = 0
@@ -1021,7 +1091,8 @@ class LlamaCppBackend(ModelBackend):
                     if (_thinking_open and not full.lstrip().lower().startswith("<think"))
                     else full
                 )
-                final_visible, _ = split_reasoning(eff, streaming=False)
+                final_visible, _final_reasoning = split_reasoning(eff, streaming=False)
+                self._last_stream_reasoning_chars = len(_final_reasoning or "")
                 if len(final_visible) > emitted:
                     yield final_visible[emitted:]
             # The health check can break out while the worker is still generating.

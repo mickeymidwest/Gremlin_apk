@@ -1538,6 +1538,8 @@ def create_app(
                 "prefix_cached_tokens": timing.get("prefix_cached_tokens", 0),
                 "prefix_restore_ms": timing.get("prefix_restore_ms"),
                 "prefix_save_ms": timing.get("prefix_save_ms"),
+                "prefix_live_reuse": timing.get("prefix_live_reuse", False),
+                "reasoning_chars": timing.get("reasoning_chars"),
                 "tokens": {
                     "prompt": u.get("prompt_tokens", 0),
                     "completion": u.get("completion_tokens", 0),
@@ -1786,6 +1788,15 @@ def create_app(
             except Exception:
                 _auto_cpu = False
         if _cpu_sum == "1" or _auto_cpu:
+            # Background Hive work yields to live chat: wait out the post-turn
+            # grace window, and skip (compaction retries next turn) when a
+            # foreground turn is in flight, so the CPU-lane 4B never contends
+            # with Gemma 4's CPU-offloaded experts.
+            _grace = _bg_grace_s()
+            if _grace > 0:
+                await asyncio.sleep(_grace)
+            if _fg_is_busy():
+                return ""
             try:
                 from .magic import hive as _hive
                 _h = _hive.build_hive(registry, loop=loop)
@@ -1830,7 +1841,15 @@ def create_app(
                     use_micro = _free_ram_mb() >= 12000
                 except Exception:
                     use_micro = False
-            if use_micro and n_turns > 10:
+            # Fold in batches (default 4 turns) instead of one turn per reply:
+            # the rolling summary sits at the top of the history block, so
+            # rewriting it every turn invalidated the live KV prefix for the
+            # whole history and cost a CPU summarizer pass after every reply.
+            try:
+                _batch = max(1, int(os.environ.get("MAGIC_COMPACT_BATCH", "4")))
+            except ValueError:
+                _batch = 4
+            if use_micro and n_turns >= 10 + _batch:
                 asyncio.run_coroutine_threadsafe(
                     conversation_history.micro_compact(ck, _summarize, keep_recent=10), loop)
             elif n_turns >= conversation_history._max_turns:
@@ -1838,6 +1857,14 @@ def create_app(
                     conversation_history.compact(ck, _summarize), loop)
         except Exception:
             pass
+
+    def _bg_grace_s() -> float:
+        """Idle grace after a reply before background Hive work (watchdog,
+        summarizer) may start. MAGIC_WATCHDOG_DELAY_S still wins for the watchdog."""
+        try:
+            return max(0.0, float(os.environ.get("MAGIC_BG_GRACE_S", "12")))
+        except ValueError:
+            return 12.0
 
     _wd_busy = {"on": False}
     _wd_lock = threading.Lock()
@@ -1892,7 +1919,10 @@ def create_app(
             _wd_busy["on"] = True   # set atomically BEFORE start() so concurrent turns can't double-spawn
         with _fg_lock:
             _spawn_gen = _fg_gen["n"]
-        _delay_s = max(0.0, float(os.environ.get("MAGIC_WATCHDOG_DELAY_S", "1.5")))
+        try:
+            _delay_s = max(0.0, float(os.environ.get("MAGIC_WATCHDOG_DELAY_S", str(_bg_grace_s()))))
+        except ValueError:
+            _delay_s = _bg_grace_s()
 
         def _run():
             try:

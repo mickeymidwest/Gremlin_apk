@@ -596,6 +596,9 @@ def test_36_config_and_guardrail_drift_centralized(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_37_watchdog_spawn_lock_single_flight(tmp_path, monkeypatch):
+    # Tests single-flight, not the post-turn grace window (default now 12s).
+    monkeypatch.setenv("MAGIC_WATCHDOG_DELAY_S", "0.2")
+
     class _DummyBe(ModelBackend):
         async def generate(self, prompt, system=None, max_tokens=64, temperature=0.5, **kw):
             return GenerationResult(model=self.info.name, text="A" * 80)
