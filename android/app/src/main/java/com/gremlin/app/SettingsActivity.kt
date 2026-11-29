@@ -38,10 +38,12 @@ class SettingsActivity : AppCompatActivity() {
     // lifecycle rather than reaching into MainActivity's instance.
     private var testTts: TextToSpeech? = null
     private var refreshBattlesUiFn: (() -> Unit)? = null
+    private var refreshCloudUiFn: (() -> Unit)? = null
 
     override fun onResume() {
         super.onResume()
         refreshBattlesUiFn?.invoke()
+        refreshCloudUiFn?.invoke()
     }
 
     override fun onDestroy() {
@@ -115,6 +117,7 @@ class SettingsActivity : AppCompatActivity() {
         setUpVoiceSection(prefs)
         setUpTuningControls(prefs)
         setUpBattlesAndSkillsCard(prefs)
+        setUpCloudCodingCard(prefs)
 
         if (host.isNotEmpty()) {
             loadStatus(host, port, token)
@@ -732,6 +735,154 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
+    /** Cloud Coding & API Tokens: Venice key (masked), model id, Save/Test/Clear,
+     *  and the Coding Assist mode/provider selectors. Keys live on the desktop. */
+    private fun setUpCloudCodingCard(prefs: SharedPreferences) {
+        val status = findViewById<TextView>(R.id.cloud_venice_status)
+        val keyInput = findViewById<EditText>(R.id.cloud_venice_key_input)
+        val modelInput = findViewById<EditText>(R.id.cloud_venice_model_input)
+        val saveBtn = findViewById<Button>(R.id.cloud_venice_save)
+        val testBtn = findViewById<Button>(R.id.cloud_venice_test)
+        val clearBtn = findViewById<Button>(R.id.cloud_venice_clear)
+        val result = findViewById<TextView>(R.id.cloud_venice_result)
+        val assistStatus = findViewById<TextView>(R.id.cloud_assist_status)
+        val modeBtns = linkedMapOf(
+            "off" to findViewById<Button>(R.id.cloud_mode_off),
+            "review_only" to findViewById<Button>(R.id.cloud_mode_review),
+            "assist" to findViewById<Button>(R.id.cloud_mode_assist),
+        )
+        val provBtns = linkedMapOf(
+            "auto" to findViewById<Button>(R.id.cloud_provider_auto),
+            "venice" to findViewById<Button>(R.id.cloud_provider_venice),
+        )
+        val allButtons = listOf(saveBtn, testBtn, clearBtn) + modeBtns.values + provBtns.values
+        val client = MagicClient(prefs, applicationContext)
+
+        fun stylePills(group: Map<String, Button>, active: String) {
+            group.forEach { (k, b) ->
+                val sel = k == active
+                b.setBackgroundResource(if (sel) R.drawable.bg_btn_primary else R.drawable.bg_btn)
+                b.isSelected = sel
+                b.alpha = if (sel) 1.0f else 0.72f
+            }
+        }
+        listOf(saveBtn, testBtn, clearBtn).forEach {
+            it.setBackgroundResource(R.drawable.bg_btn)
+            it.isSelected = false
+        }
+
+        fun render(snap: ProvidersSnapshot) {
+            val v = snap.providers["venice"]
+            status.text = ProviderKeysJsonParser.statusPill(v)
+            if (v != null && modelInput.text.isNullOrBlank()) modelInput.setText(v.model)
+            modelInput.hint = v?.defaultModel?.let { "Model ID (default $it)" } ?: "Model ID"
+            stylePills(modeBtns, snap.config.mode)
+            stylePills(provBtns, snap.config.provider)
+            val modeLabel = ProviderKeysJsonParser.MODE_LABELS[snap.config.mode] ?: snap.config.mode
+            assistStatus.text = when {
+                snap.config.mode == "off" -> "Coding Assist off -- /fix, /build and reviews stay 100% local."
+                v?.configured != true -> "$modeLabel selected, but no Venice key is saved -- staying local."
+                snap.config.mode == "review_only" -> "Patch reviews go to Venice (no VRAM swap); fixes stay local."
+                else -> "Reviews go to Venice; after 2 failed local checks, one verified Venice fix attempt."
+            }
+        }
+
+        fun busy(on: Boolean) = allButtons.forEach { it.isEnabled = !on }
+
+        fun run(label: String, call: () -> Pair<ProvidersSnapshot?, String?>, after: (() -> Unit)? = null) {
+            if (creds(prefs) == null) {
+                Toast.makeText(this, "Pair with a desktop first", Toast.LENGTH_SHORT).show()
+                return
+            }
+            busy(true)
+            result.text = label
+            Thread {
+                val (snap, err) = call()
+                runOnUiThread {
+                    busy(false)
+                    if (snap != null) {
+                        render(snap)
+                        result.text = ""
+                        after?.invoke()
+                    } else {
+                        result.text = "✗ ${err ?: "request failed"}"
+                    }
+                }
+            }.start()
+        }
+
+        fun refreshAll() {
+            if (creds(prefs) == null) {
+                status.text = "Not paired"
+                assistStatus.text = "Pair with a desktop to manage cloud coding keys."
+                allButtons.forEach { it.isEnabled = false }
+                return
+            }
+            allButtons.forEach { it.isEnabled = true }
+            Thread {
+                val (snap, err) = client.getProviderKeys()
+                runOnUiThread {
+                    if (snap != null) {
+                        render(snap)
+                    } else {
+                        result.text = "✗ ${err ?: "couldn't load providers"}"
+                    }
+                }
+            }.start()
+        }
+
+        saveBtn.setOnClickListener {
+            val key = keyInput.text?.toString()?.trim().orEmpty()
+            val model = modelInput.text?.toString()?.trim().orEmpty()
+            if (key.isEmpty() && model.isEmpty()) {
+                result.text = "Enter a key and/or a model ID first."
+                return@setOnClickListener
+            }
+            run("Saving…", { client.saveProviderKey("venice", key.ifEmpty { null }, model.ifEmpty { null }) }) {
+                keyInput.setText("")          // never keep the raw key on screen
+                result.text = "✓ Saved"
+            }
+        }
+        testBtn.setOnClickListener {
+            if (creds(prefs) == null) {
+                Toast.makeText(this, "Pair with a desktop first", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val typed = keyInput.text?.toString()?.trim().orEmpty()
+            busy(true)
+            result.text = if (typed.isEmpty()) "Testing saved key…" else "Testing typed key (not saved)…"
+            Thread {
+                val (res, err) = client.testProviderKey("venice", typed.ifEmpty { null })
+                runOnUiThread {
+                    busy(false)
+                    result.text = res?.let { ProviderKeysJsonParser.testSummary(it) } ?: "✗ ${err ?: "test failed"}"
+                }
+            }.start()
+        }
+        clearBtn.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Clear Venice key?")
+                .setMessage("Removes the saved Venice key from the desktop. Cloud coding falls back to local.")
+                .setPositiveButton("Clear") { _, _ ->
+                    run("Clearing…", { client.clearProviderKey("venice") }) {
+                        modelInput.setText("")
+                        result.text = "Cleared"
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+        modeBtns.forEach { (mode, b) ->
+            b.setOnClickListener { run("Updating Coding Assist…", { client.setCodingConfig(mode = mode) }) }
+        }
+        provBtns.forEach { (prov, b) ->
+            b.setOnClickListener { run("Updating provider…", { client.setCodingConfig(provider = prov) }) }
+        }
+
+        refreshCloudUiFn = { refreshAll() }
+        refreshAll()
+    }
+
     private fun setUpBattlesAndSkillsCard(prefs: SharedPreferences) {
         val digestLabel = findViewById<TextView>(R.id.battles_digest_label)
         val activeBtn = findViewById<Button>(R.id.battles_mode_active)
@@ -745,6 +896,7 @@ class SettingsActivity : AppCompatActivity() {
             modeButtons.forEach { btn ->
                 val sel = btn === activeBtnNow
                 btn.setBackgroundResource(if (sel) R.drawable.bg_btn_primary else R.drawable.bg_btn)
+                btn.isSelected = sel   // dark text on the cyan fill (res/color/pill_text.xml)
                 btn.alpha = if (sel) 1.0f else 0.72f
             }
         }

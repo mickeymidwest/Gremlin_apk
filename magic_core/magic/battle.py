@@ -710,13 +710,19 @@ def run_battle(task: Task, repo_path: str, model: Model,
                allow_web: bool = True,
                static_system: bool = False,
                prior_failure: str = "",
-               think: bool = False) -> Transcript:
+               think: bool = False,
+               escalate=None) -> Transcript:
     """on_done: optional `() -> (passed: bool, signal: str)` run when the
     agent says DONE -- False rejects the DONE and feeds the signal back.
     lessons: one-line takeaways from past lost battles on similar tasks
     (see reflexion.py), shown in the opening.
     autocommit: git-snapshot the working copy after every successful edit
-    so the battle is a readable, revertible history (Aider's pattern)."""
+    so the battle is a readable, revertible history (Aider's pattern).
+    escalate: optional opt-in cloud assist (cloud_assist.Escalator), called as
+    escalate(task_prompt, signal, repo_path, check) once the local model has
+    failed 2 CONSECUTIVE deterministic verifications. Its diff only counts if
+    the same deterministic check passes; None (the default, and every Zoids /
+    campaign caller) keeps the battle fully local."""
     _forged = None
     if forged_root:
         try:
@@ -781,6 +787,27 @@ def run_battle(task: Task, repo_path: str, model: Model,
             on_step({"step": _step_n, "kind": kind, "detail": detail[:240], "ok": ok, "edits": _edits_made, "best_pass": _best_pass})
         except Exception:
             pass
+
+    # Opt-in cloud escalation: counts consecutive deterministic verification
+    # failures (any passing check ends the battle, so failures are consecutive
+    # by construction); on the 2nd, ONE cloud turn may propose a diff that only
+    # counts if the same check passes. Never raises into the battle.
+    _verify_fails = {"n": 0, "escalated": False}
+
+    def _maybe_escalate(signal: str, check):
+        _verify_fails["n"] += 1
+        if escalate is None or _verify_fails["escalated"] or _verify_fails["n"] < 2 or readonly:
+            return None
+        _verify_fails["escalated"] = True
+        _emit("cloud_escalation", "2 consecutive failed verifications -- asking the cloud coder", ok=True)
+        try:
+            res = escalate(task.prompt, signal or "", repo_path, check)
+        except Exception as e:  # noqa
+            res = {"verified": False, "detail": f"escalation error: {type(e).__name__}"}
+        res = res if isinstance(res, dict) else {"verified": False}
+        transcript.steps.append(StepRecord(
+            kind="note", content=f"harness: cloud escalation -- {res.get('detail', '')}"[:600]))
+        return res
 
     opening = f"TASK: {task.prompt}\n\nThe repository is your working directory."
     if static_system:
@@ -927,6 +954,12 @@ def run_battle(task: Task, repo_path: str, model: Model,
                 if not passed:
                     transcript.steps.append(StepRecord(
                         kind="note", content=f"DONE rejected -- check still failing:\n{signal}"))
+                    _esc = _maybe_escalate(signal, on_done)
+                    if _esc is not None and _esc.get("verified"):
+                        _emit("done", "cloud-assist fix verified", ok=True)
+                        transcript.final_message = (
+                            f"(cloud assist) {_esc.get('detail', 'verified fix applied')}")
+                        break
                     _fix = ("rewrite the whole file with write_file (a compile error high "
                             "up means the rest is guesswork)" if protect_glob or
                             re.search(r"won't compile|undefined reference|error:|isn't exercising",
@@ -948,6 +981,15 @@ def run_battle(task: Task, repo_path: str, model: Model,
                     kind="tool", tool_name="run_shell", tool_args={"cmd": _check_cmd},
                     tool_result=vc.output, content=("ok" if vc.ok else "error")))
                 if not vc.ok:
+                    def _recheck():
+                        _r = toolhost.run(ToolCall(name="run_shell", args={"cmd": _check_cmd}))
+                        return bool(_r.ok), _r.output
+                    _esc = _maybe_escalate(vc.output, _recheck)
+                    if _esc is not None and _esc.get("verified"):
+                        _emit("done", "cloud-assist fix verified", ok=True)
+                        transcript.final_message = (
+                            f"(cloud assist) {_esc.get('detail', 'verified fix applied')}")
+                        break
                     messages.append({"role": "user", "content":
                         "REJECTED -- you edited files after your last check, and verification fails:\n\n"
                         + vc.output + "\n\nFix this failure and verify before saying DONE."})

@@ -161,6 +161,20 @@ def _review_models(ctx: "ExecContext") -> tuple[str, str]:
     # exercised and trusted before Gemini is actually removed.
     import os as _os
     local_only = _os.environ.get("MAGIC_LOCAL_REVIEW") == "1"
+    # Opt-in cloud coding review (cloud_coding_config mode review_only/assist):
+    # review on the zero-VRAM cloud head instead of swapping Gemma 4 out for
+    # the local 14B reviewers. Second slot = another cloud head, else Gemini
+    # (also zero VRAM); review.py falls back to the local 14B if a cloud
+    # reviewer is unreachable. MAGIC_LOCAL_REVIEW=1 still forces local-only.
+    if not local_only:
+        try:
+            from . import cloud_assist as _ca
+            cloud = _ca.review_heads(ctx.registry, getattr(ctx, "project_root", None))
+        except Exception:
+            cloud = []
+        if cloud:
+            second = cloud[1] if len(cloud) > 1 else ("gemini" if _has("gemini") else cloud[0])
+            return cloud[0], second
     pref = (["qwen2.5-coder-14b", "qwen2.5-14b", primary] if local_only
             else ["gemini", "qwen2.5-coder-14b", "qwen2.5-14b", primary])
     seen = []

@@ -118,3 +118,6 @@ data/magic/battle_digests.jsonl
 data/magic/zoids_scheduler.json
 data/skills/.trash/
 .magic/
+
+# Cloud coding provider key vault (chmod 0600; never commit)
+data/magic/provider_keys.json

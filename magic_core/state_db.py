@@ -351,6 +351,12 @@ class StateDB:
         if "reranker_enabled" in patch:
             updates["reranker_enabled"] = bool(patch["reranker_enabled"])
 
+        if "cloud_coding_config" in patch and isinstance(patch["cloud_coding_config"], dict):
+            # Opt-in cloud coding assist (see magic_core/cloud_assist.py); validated
+            # there, re-validated here so a bad row can never enable spend.
+            from .cloud_assist import validate_config as _cc_validate
+            updates["cloud_coding_config"] = _cc_validate(patch["cloud_coding_config"])
+
         if "battles_pause" in patch and isinstance(patch["battles_pause"], dict):
             bp = patch["battles_pause"]
             updates["battles_pause"] = {

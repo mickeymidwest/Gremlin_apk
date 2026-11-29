@@ -102,7 +102,7 @@ class HookEntry:
 
 _DEFAULT_DESCRIPTIONS: dict[str, str] = {
     "block_destructive_git": "Block git add -A/., reset --hard, checkout -- ., restore, push --force",
-    "protect_sensitive_paths": "Block writes/deletes to campaign_*.json, .env, keys & credentials",
+    "protect_sensitive_paths": "Block writes/deletes to campaign_*.json, .env, provider_keys.json, keys & credentials",
     "enforce_sec_scope": "Fail-closed private-network scope & offensive-flag lock for network auditing tools",
     "approve_privileged_or_net_cmds": "Ask phone approval before systemctl, ufw, nmap, arp-scan, nuclei, adb, pip install, or apt",
     "py_syntax_check": "Run py_compile after Python edits in /fix & /build",
@@ -319,6 +319,7 @@ _SENSITIVE_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private key file", re.compile(r"\.(?:pem|key|p12|pfx|jks|keystore)$", re.I)),
     ("SSH private key", re.compile(r"(?:^|/)id_(?:rsa|ed25519|ecdsa|dsa)$")),
     ("Magic API key file", re.compile(r"(?:^|/)\.magic/gemini_api_key$")),
+    ("provider key vault", re.compile(r"(?:^|/)provider_keys\.json$")),
     (
         "credential file",
         re.compile(
@@ -397,6 +398,7 @@ def _builtin_protect_sensitive_paths(ctx: dict[str, Any]) -> HookDecision:
         # Also catch inline pattern matches like `> .env` or `rm -f data/magic/campaign_foo.json`
         for label, pat in (
             ("campaign state file", r"data/magic/campaign_[^\s'\";&|]+\.json"),
+            ("provider key vault", r"(?:^|[\s/\"'=>])provider_keys\.json(?=$|[\s\"';&|])"),
             (".env file", r"(?:^|[\s/\"'=>])\.env(?:\.(?!example\b)[A-Za-z0-9_.-]+)?(?=$|[\s\"';&|])"),
             ("SSH key/config path", r"(?:^|[\s/\"'=>])\.ssh(?:/[^\s\"';&|]*)?"),
         ):

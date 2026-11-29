@@ -1271,11 +1271,14 @@ async def run_step_with_battle(
         on_done = _on_done
 
     model = BackendModel(be, loop=_loop)
+    # Opt-in cloud assist for /build steps (mode "assist"); None = local-only.
+    from . import cloud_assist as _ca
+    _escalator = _ca.make_escalator(router.registry, store_root or root, purpose="build", loop=_loop)
     tr = await asyncio.to_thread(
         run_battle,
         task, root, model, skills, facts,
         step_budget=step_budget, plan=False, autocommit=True,
-        on_done=on_done, lessons=lessons, plan_helper=plan_helper,
+        on_done=on_done, lessons=lessons, plan_helper=plan_helper, escalate=_escalator,
         on_step=lambda ev: log(f"  [battle step {ev.get('step')}] {ev.get('kind')}: {ev.get('detail')}"),
     )
     ok = not (tr.final_message or "").startswith("(gave up")

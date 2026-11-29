@@ -1892,6 +1892,7 @@ class MagicClient(private val prefs: SharedPreferences, private val appContext: 
         path: String,
         body: JSONObject? = null,
         readTimeoutMs: Int = 15_000,
+        requireOk: Boolean = true,
     ): Pair<String?, String?> {
         val host = prefs.getString("host", null) ?: return null to "Not paired with a desktop"
         val port = prefs.getInt("port", 0)
@@ -1915,11 +1916,57 @@ class MagicClient(private val prefs: SharedPreferences, private val appContext: 
             val stream = if (code in 200..299) c.inputStream else c.errorStream
             val text = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
             val (okFlag, errMsg) = ZoidsJsonParser.parseOkAndError(text)
-            if (code in 200..299 && okFlag) text to null
+            if (code in 200..299 && (okFlag || !requireOk)) text to null
             else null to errMsg.ifEmpty { "HTTP $code" }
         } catch (e: Exception) {
             null to (e.message ?: e.javaClass.simpleName)
         }
+    }
+
+    // ---------------------------------------------- cloud coding providers
+    // The desktop stores keys (0600 vault) and only ever returns masked ones.
+
+    fun getProviderKeys(): Pair<ProvidersSnapshot?, String?> {
+        val (raw, err) = requestDesktopRaw("GET", "/providers/keys")
+        if (raw == null) return null to err
+        return ProviderKeysJsonParser.parseSnapshot(raw) to null
+    }
+
+    fun saveProviderKey(provider: String, apiKey: String?, model: String?): Pair<ProvidersSnapshot?, String?> {
+        val body = JSONObject()
+        if (!apiKey.isNullOrBlank()) body.put("api_key", apiKey.trim())
+        if (!model.isNullOrBlank()) body.put("model", model.trim())
+        val enc = URLEncoder.encode(provider, "UTF-8")
+        val (raw, err) = requestDesktopRaw("POST", "/providers/keys/$enc", body)
+        if (raw == null) return null to err
+        return ProviderKeysJsonParser.parseSnapshot(raw) to null
+    }
+
+    fun clearProviderKey(provider: String): Pair<ProvidersSnapshot?, String?> {
+        val enc = URLEncoder.encode(provider, "UTF-8")
+        val (raw, err) = requestDesktopRaw("DELETE", "/providers/keys/$enc")
+        if (raw == null) return null to err
+        return ProviderKeysJsonParser.parseSnapshot(raw) to null
+    }
+
+    /** Tests the SAVED key, or [apiKey] if given (not stored). A failed test is still a result. */
+    fun testProviderKey(provider: String, apiKey: String? = null): Pair<ProviderTestResult?, String?> {
+        val body = JSONObject()
+        if (!apiKey.isNullOrBlank()) body.put("api_key", apiKey.trim())
+        val enc = URLEncoder.encode(provider, "UTF-8")
+        val (raw, err) = requestDesktopRaw("POST", "/providers/keys/$enc/test", body,
+            readTimeoutMs = 20_000, requireOk = false)
+        if (raw == null) return null to err
+        return ProviderKeysJsonParser.parseTestResult(raw) to null
+    }
+
+    fun setCodingConfig(mode: String? = null, provider: String? = null): Pair<ProvidersSnapshot?, String?> {
+        val body = JSONObject()
+        if (mode != null) body.put("mode", mode)
+        if (provider != null) body.put("provider", provider)
+        val (raw, err) = requestDesktopRaw("POST", "/providers/coding-config", body)
+        if (raw == null) return null to err
+        return ProviderKeysJsonParser.parseSnapshot(raw) to null
     }
 
     fun getBattleStatus(): Pair<BattleStatusSnapshot?, String?> {

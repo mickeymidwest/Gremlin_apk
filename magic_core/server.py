@@ -977,6 +977,75 @@ def create_app(
 
     _restore_persisted_controls()
 
+    # ---------------------------------------------- cloud coding providers
+    # Opt-in Venice AI coding head. Keys live in data/magic/provider_keys.json
+    # (0600, gitignored); these routes only ever return MASKED metadata.
+    def _providers_payload() -> dict:
+        from . import cloud_assist as _ca, provider_keys as _pk
+        return {"providers": _pk.describe(root=project_root),
+                "cloud_coding_config": _ca.get_config(project_root),
+                "modes": list(_ca.MODES), "provider_choices": list(_ca.PROVIDER_CHOICES)}
+
+    def _known_provider(name: str):
+        from . import provider_keys as _pk
+        return name if str(name or "").lower() in _pk.PROVIDERS else None
+
+    @app.route("/providers/keys", methods=["GET"])
+    def providers_keys_route():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        return jsonify({"ok": True, **_providers_payload()})
+
+    @app.route("/providers/keys/<provider>", methods=["POST", "DELETE"])
+    def providers_key_route(provider):
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        if not _known_provider(provider):
+            return jsonify({"ok": False, "error": f"unknown provider {provider!r}"}), 404
+        from . import provider_keys as _pk
+        try:
+            if request.method == "DELETE":
+                _pk.clear_provider(provider.lower(), root=project_root)
+            else:
+                body = request.get_json(silent=True) or {}
+                if not isinstance(body, dict):
+                    return jsonify({"ok": False, "error": "expected JSON object"}), 400
+                _pk.set_provider_key(provider.lower(), api_key=body.get("api_key"),
+                                     model=body.get("model"), root=project_root)
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, **_providers_payload()})
+
+    @app.route("/providers/keys/<provider>/test", methods=["POST"])
+    def providers_key_test_route(provider):
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        if not _known_provider(provider):
+            return jsonify({"ok": False, "error": f"unknown provider {provider!r}"}), 404
+        from . import provider_keys as _pk
+        body = request.get_json(silent=True) or {}
+        override = body.get("api_key") if isinstance(body, dict) else None
+        res = _pk.test_provider_key(provider.lower(), override_key=override, root=project_root)
+        return jsonify({"provider": provider.lower(), **res})
+
+    @app.route("/providers/coding-config", methods=["POST"])
+    def providers_coding_config_route():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        body = request.get_json(silent=True) or {}
+        if not isinstance(body, dict):
+            return jsonify({"ok": False, "error": "expected JSON object"}), 400
+        from . import cloud_assist as _ca
+        try:
+            _ca.set_config(project_root, body)
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, **_providers_payload()})
+
     @app.route("/controls", methods=["GET", "POST"])
     def controls():
         auth_error = _check_auth()

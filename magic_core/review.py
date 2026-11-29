@@ -145,6 +145,20 @@ async def _review_once(
         result = await router.route(reviewer, prompt, system=review_system)
 
     if not result.ok:
+        # Opt-in cloud reviewer down / out of credit: hand the SAME review to the
+        # local 14B reviewer (still fail-closed -- it must approve on its own),
+        # then free its VRAM so the next local load doesn't collide.
+        try:
+            from . import cloud_assist as _ca
+            fb = (_ca.local_review_fallback(router.registry, exclude=(reviewer,))
+                  if _ca.is_cloud_head(reviewer) else None)
+        except Exception:
+            fb = None
+        if fb:
+            rnd = await _review_once(router, fb, patch, goal, review_system)
+            await _unload_if_local(router, fb)
+            rnd.feedback = (f"[{reviewer} unreachable, reviewed locally by {fb}] " + (rnd.feedback or "")).strip()
+            return rnd
         # A reviewer that's unreachable is not the same as a reviewer that
         # approved -- fail closed, request changes (retry), don't apply.
         return ReviewRound(reviewer=reviewer, approved=False,

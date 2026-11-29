@@ -366,6 +366,10 @@ async def _fix(args: str, ctx: CommandContext) -> dict:
             model = BackendModel(ctx.registry.get(coder) or ctx.registry.get("magic"), loop=ctx.loop)
             _cpu = ctx.registry.get("qwen2.5-coder-3b-cpu") or ctx.registry.get("qwen3.5-4b-cpu")
             _plan_helper = BackendModel(_cpu, loop=ctx.loop) if _cpu is not None else None
+            # Opt-in cloud assist (cloud_coding_config mode "assist"): one bounded
+            # cloud turn after 2 consecutive failed verifications; None = local-only.
+            from .. import cloud_assist as _ca
+            _escalator = _ca.make_escalator(ctx.registry, ctx.project_root, purpose="fix", loop=ctx.loop)
 
             tfilter = "" if "campaign" in args.lower() else "not campaign"
             task = Task(id="fix", prompt=args, test_filter=tfilter)
@@ -381,7 +385,8 @@ async def _fix(args: str, ctx: CommandContext) -> dict:
                 desktop_heavy.wait_for_foreground_idle()
                 t = run_battle(task, str(work), model, skills, facts,
                                step_budget=10, time_budget_s=420, on_done=_on_done,
-                               forged_root=ctx.project_root, plan_helper=_plan_helper)
+                               forged_root=ctx.project_root, plan_helper=_plan_helper,
+                               escalate=_escalator)
                 s = verifier.score(task, str(work), t)
                 d = subprocess.run(
                     ["git", "-c", "core.safecrlf=false", "diff", "--no-index", "--",

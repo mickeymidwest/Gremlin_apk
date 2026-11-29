@@ -760,6 +760,7 @@ def run_tiered_bout(
     wait_fn: Optional[Callable[[float], bool]] = None,
     log: Callable[[str], None] = lambda *_: None,
     sandbox_root: Optional[Path] = None,
+    escalate: Optional[Callable[..., dict]] = None,
 ) -> BoutReport:
     """Execute one target bout in an isolated sandbox with tiered thinking,
     static R5 system prompt, circuit breakers, deterministic verification,
@@ -837,6 +838,7 @@ def run_tiered_bout(
                     prior_failure=prior_error,
                     think=use_think,
                     grammar_constrained=bool(tgt.get("grammar_constrained", True)),
+                    escalate=escalate,
                 )
                 last_transcript = transcript
                 tmeta = getattr(transcript, "_telemetry", {}) or {}
@@ -1119,6 +1121,15 @@ def run_nightly_v2(
 
     reports: list[BoutReport] = []
     stop_file = Path(store.root) / "data" / "zoid_stop"
+    # Nightly Zoids are LOCAL-ONLY unless BOTH cloud_coding_config.allow_zoids
+    # is true AND ZOID_ALLOW_CLOUD=1 is set (zoid_escalator returns None otherwise).
+    try:
+        from .. import cloud_assist as _ca
+        _zoid_escalator = _ca.zoid_escalator(store.root)
+    except Exception:
+        _zoid_escalator = None
+    if _zoid_escalator is not None:
+        log("cloud assist ENABLED for this Zoids session (allow_zoids + ZOID_ALLOW_CLOUD=1)")
 
     for tgt in ordered:
         if stop_file.exists():
@@ -1140,6 +1151,7 @@ def run_nightly_v2(
                 fg_busy_fn=fg_busy_fn,
                 wait_fn=wait_fn,
                 log=log,
+                escalate=_zoid_escalator,
             )
             reports.append(rep)
             update_scheduler_target(
