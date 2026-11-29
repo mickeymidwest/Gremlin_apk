@@ -12,3 +12,6 @@ def _isolate_memory(tmp_path, monkeypatch):
     # same for How Mickey Likes Things (magic_core/profile.py) -- the
     # default path would be the real ~/Downloads/gremlin_profile.md
     monkeypatch.setenv("MAGIC_PROFILE_FILE", str(tmp_path / "magic_profile.md"))
+    # REA's sha256 result cache defaults to the repo's data/magic/rea_cache/;
+    # a test must never read real cached results or leave its own behind
+    monkeypatch.setenv("MAGIC_REA_CACHE_DIR", str(tmp_path / "rea_cache"))

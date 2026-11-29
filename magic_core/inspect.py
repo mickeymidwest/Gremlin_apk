@@ -18,11 +18,12 @@ import zipfile
 from pathlib import Path
 from typing import Optional
 
-from . import mcp_bridge
+from . import mcp_bridge, rea_memory
 
 _CLIP = 8000
 _DEFAULT_ROOT = str(Path(__file__).resolve().parent.parent)
-_REA_CACHE: dict[tuple, str] = {}
+_CACHES: dict[str, "rea_memory.ReaCache"] = {}
+REA_BODY_BUDGET = 6500
 
 
 def sniff_artifact_kind(path: Path) -> str:
@@ -51,9 +52,12 @@ def sniff_artifact_kind(path: Path) -> str:
     if low.endswith((".so", ".elf", ".ko")):
         return "elf"
     try:
-        head = path.read_bytes()[:64]
+        with open(path, "rb") as fh:
+            head = fh.read(64)
     except OSError:
         return "file"
+    if rea_memory.is_image_bytes(head):
+        return "image"
     if head.startswith(b"PK\x03\x04"):
         try:
             with zipfile.ZipFile(path, "r") as zf:
@@ -78,41 +82,149 @@ def sniff_artifact_kind(path: Path) -> str:
     return "file"
 
 
-def _cache_key(p: Path, op: str) -> Optional[tuple]:
-    try:
-        st = p.stat()
-        return (str(p.resolve()), st.st_mtime_ns, st.st_size, op)
-    except OSError:
-        return None
+def _cache(root: Optional[str] = None) -> "rea_memory.ReaCache":
+    r = str(root or _DEFAULT_ROOT)
+    c = _CACHES.get(r)
+    if c is None:
+        c = _CACHES[r] = rea_memory.ReaCache(r)
+    return c
 
 
-def _cached_get(p: Path, op: str) -> Optional[str]:
-    ck = _cache_key(p, op)
-    return _REA_CACHE.get(ck) if ck is not None else None
+def _cached_get(p: Path, op: str, args: Optional[dict] = None, root: Optional[str] = None) -> Optional[str]:
+    """Persistent REA result for this file's BYTES (sha256) -- survives
+    restarts, renames and re-uploads of the same file."""
+    sha = rea_memory.file_sha256(p) if p is not None else ""
+    v = _cache(root).get(sha, op, args) if sha else None
+    return v if isinstance(v, str) and v else None
 
 
-def _cached_set(p: Path, op: str, val: str) -> str:
-    ck = _cache_key(p, op)
-    if ck is not None and val:
-        if len(_REA_CACHE) > 64:
-            _REA_CACHE.pop(next(iter(_REA_CACHE)), None)
-        _REA_CACHE[ck] = val
+def _cached_set(p: Path, op: str, val: str, args: Optional[dict] = None, root: Optional[str] = None) -> str:
+    if val and p is not None:
+        sha = rea_memory.file_sha256(p)
+        if sha:
+            _cache(root).set(sha, op, val, args)
     return val
 
 
-def _format_rea_result(tool_name: str, raw_text: str) -> str:
+# REA tools whose output is a pure function of the target bytes + args, so a
+# result can be reused across turns and restarts. Session-, device- and
+# runtime-dependent tools are never cached.
+def _cacheable_tool(tool: str) -> bool:
+    return mcp_bridge.is_static_read_only(tool, {"destructiveHint": False}) and not tool.startswith(
+        ("list_", "get_", "current_", "procedure_", "address_", "read_guidance", "search_guidance"))
+
+
+def _with_summary_detail(tool: str, args: dict) -> dict:
+    """Ask REA for its `detail: summary` level when the tool supports it."""
+    from . import tools as tools_mod
+    t = tools_mod.REGISTRY.get(f"mcp_rea_{tool}"[:60])
+    props = ((getattr(t, "parameters", None) or {}).get("properties") or {})
+    if "detail" in props and "detail" not in args:
+        return {**args, "detail": "summary"}
+    return args
+
+
+# Fields a reverse engineer reads first, in order. Matched against dict keys
+# (case-insensitive substring) anywhere in REA's normalized_result.
+PRIORITY_KEYS = (
+    "package", "declared_name", "application_id", "version", "sdk", "format", "architecture",
+    "permission", "exported", "component", "activit", "service", "receiver", "provider",
+    "endpoint", "url", "host", "domain", "ip", "secret",
+    "import", "librar", "needed", "export", "symbol",
+    "harden", "pie", "nx", "relro", "canary", "fortify", "stack", "aslr", "cfg",
+    "signature", "signer", "certificate", "digest", "sha256",
+    "entry", "main", "class", "method", "summary", "finding", "warning", "risk",
+)
+
+
+def _key_rank(k: str) -> int:
+    lk = str(k).lower()
+    for i, pk in enumerate(PRIORITY_KEYS):
+        if pk in lk:
+            return i
+    return len(PRIORITY_KEYS)
+
+
+def _jlen(v) -> int:
+    return len(json.dumps(v, ensure_ascii=False, separators=(",", ":"), default=str))
+
+
+def shrink_json(value, budget: int):
+    """Return a version of `value` whose compact JSON fits `budget` chars,
+    WITHOUT cutting through a field: dict keys are visited in priority order
+    and dropped whole (counted in "_omitted_keys"), lists keep their first
+    items plus a "...+N more" marker, long strings are cut at a word with a
+    char-count note. The result is always valid JSON."""
+    if _jlen(value) <= budget:
+        return value
+    if isinstance(value, str):
+        room = max(16, budget - 24)
+        cut = value[:room]
+        sp = cut.rfind(" ")
+        if sp > room * 0.6:
+            cut = cut[:sp]
+        return cut + f"…[+{len(value) - len(cut)} chars]"
+    if isinstance(value, list):
+        out, used = [], 2
+        n = len(value)
+        per = max(60, budget // max(1, min(n, 12)))
+        for i, item in enumerate(value):
+            remaining_marker = 16
+            room = budget - used - remaining_marker
+            if room < 30:
+                break
+            it = shrink_json(item, min(per, room))
+            ln = _jlen(it) + 1
+            if used + ln > budget - remaining_marker:
+                break
+            out.append(it)
+            used += ln
+        if len(out) < n:
+            out.append(f"...+{n - len(out)} more")
+        return out
+    if isinstance(value, dict):
+        order = list(value.keys())
+        keys = sorted(order, key=lambda k: (_key_rank(k), order.index(k)))
+        out, used, omitted = {}, 2, []
+        for i, k in enumerate(keys):
+            left = budget - used - 28
+            # a fair share of what's left (priority keys come first and may
+            # take up to twice it), so one huge field can't starve the rest
+            fair = left // max(1, len(keys) - i)
+            room = min(left, max(2 * fair, 160)) - len(str(k)) - 6
+            if room < 24:
+                omitted.append(k)
+                continue
+            v = shrink_json(value[k], room)
+            ln = _jlen({k: v}) - 1
+            if used + ln > budget - 28:
+                omitted.append(k)
+                continue
+            out[k] = v
+            used += ln
+        if omitted:
+            out["_omitted_keys"] = len(omitted)
+        return out
+    return value
+
+
+def compact_json(value, budget: int = REA_BODY_BUDGET) -> str:
+    return json.dumps(shrink_json(value, budget), ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def _format_rea_result(tool_name: str, raw_text: str, budget: int = REA_BODY_BUDGET) -> str:
     """Format a canonical REA MCP Evidence JSON string into a readable report
     that preserves the Evidence ID, subject digest, provider, and normalized
-    result."""
+    result -- as compact JSON sliced by field priority (never mid-field)."""
     text = (raw_text or "").strip()
     if not text:
         return f"[REA MCP · {tool_name}] (empty response)"
     try:
         obj = json.loads(text)
     except ValueError:
-        return f"[REA MCP · {tool_name}]\n{_clip(text, 7500)}"
+        return f"[REA MCP · {tool_name}]\n{_clip(text, budget + 1000)}"
     if not isinstance(obj, dict):
-        return f"[REA MCP · {tool_name}]\n{_clip(text, 7500)}"
+        return f"[REA MCP · {tool_name}]\n{compact_json(obj, budget)}"
     if "error" in obj and isinstance(obj["error"], dict):
         err = obj["error"]
         return (
@@ -124,6 +236,8 @@ def _format_rea_result(tool_name: str, raw_text: str) -> str:
     subj = obj.get("subject") or {}
     prov = obj.get("provider") or {}
     norm = obj.get("normalized_result")
+    if norm is None:
+        norm = obj.get("result", obj)
     header = [
         f"[REA MCP · {op} · {ev_id}]",
         f"Subject: {subj.get('local_path') or subj.get('name') or '?'} "
@@ -131,8 +245,7 @@ def _format_rea_result(tool_name: str, raw_text: str) -> str:
         f"sha256={(subj.get('digest') or {}).get('sha256', '?')})",
         f"Provider: {prov.get('name') or prov.get('id') or 'rea'} v{prov.get('version', '?')}",
     ]
-    body = json.dumps(norm if norm is not None else obj, indent=2)
-    return "\n".join(header) + "\n" + _clip(body, 6500)
+    return "\n".join(header) + "\n" + compact_json(norm, budget)
 
 
 _KNOWN_REA_PREFIX_RE = re.compile(
@@ -214,8 +327,18 @@ def inspect_via_rea(
         elif parsed_tool == "decode_android_resources":
             call_args.setdefault("include_strings", True)
             call_args.setdefault("string_limit", 80)
+        cache_p = resolved_p if (resolved_p is not None and resolved_p.is_file()
+                                 and _cacheable_tool(parsed_tool)) else None
+        cache_args = {k: v for k, v in call_args.items() if k not in ("target", "path", "input_path")}
+        if cache_p is not None:
+            hit = _cached_get(cache_p, f"tool:{parsed_tool}", cache_args, root=root)
+            if hit:
+                return hit
         r = mcp_bridge.call_tool("rea", parsed_tool, call_args, root=root)
-        return _format_rea_result(parsed_tool, r.get("text", ""))
+        out = _format_rea_result(parsed_tool, r.get("text", ""))
+        if cache_p is not None and not r.get("is_error"):
+            _cached_set(cache_p, f"tool:{parsed_tool}", out, cache_args, root=root)
+        return out
 
     if re.match(r"^https?://", clean_target, re.I):
         import requests
@@ -246,7 +369,9 @@ def inspect_via_rea(
         return None
 
     eff_kind = sniff_artifact_kind(p) if kind in ("auto", "file", "") else kind
-    cached = _cached_get(p, f"summary:{eff_kind}")
+    if eff_kind == "image":
+        return None   # images are scanned with vision + OCR (inspect_image), not REA's binary tools
+    cached = _cached_get(p, f"summary:{eff_kind}", root=root)
     if cached:
         return cached
 
@@ -254,45 +379,45 @@ def inspect_via_rea(
     if p.is_dir() or eff_kind == "js" or low.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".asar")):
         r = mcp_bridge.call_tool("rea", "analyze_javascript_application", {"input_path": str(p)}, root=root)
         if not r.get("is_error"):
-            return _cached_set(p, f"summary:{eff_kind}", _format_rea_result("analyze_javascript_application", r.get("text", "")))
+            return _cached_set(p, f"summary:{eff_kind}", root=root, val=_format_rea_result("analyze_javascript_application", r.get("text", "")))
         return None
 
     if eff_kind == "apk" or low.endswith(".apk"):
         sections = []
-        r_sig = mcp_bridge.call_tool("rea", "inspect_apk_signature", {"path": str(p)}, root=root)
+        r_sig = mcp_bridge.call_tool("rea", "inspect_apk_signature", _with_summary_detail("inspect_apk_signature", {"path": str(p)}), root=root)
         if not r_sig.get("is_error"):
-            sections.append(_format_rea_result("inspect_apk_signature", r_sig.get("text", "")))
+            sections.append(_format_rea_result("inspect_apk_signature", r_sig.get("text", ""), budget=2600))
         r_pkg = mcp_bridge.call_tool("rea", "inspect_android_package", {"path": str(p), "detail": "summary"}, root=root)
         if not r_pkg.get("is_error"):
-            sections.append(_format_rea_result("inspect_android_package", r_pkg.get("text", "")))
+            sections.append(_format_rea_result("inspect_android_package", r_pkg.get("text", ""), budget=5600))
         if sections:
-            return _cached_set(p, f"summary:{eff_kind}", _clip("\n\n".join(sections), 9000))
+            return _cached_set(p, f"summary:{eff_kind}", root=root, val="\n\n".join(sections))
         return None
 
     if eff_kind == "wasm" or low.endswith(".wasm"):
         r = mcp_bridge.call_tool("rea", "inspect_wasm_artifact", {"path": str(p), "detail": "summary"}, root=root)
         if not r.get("is_error"):
-            return _cached_set(p, f"summary:{eff_kind}", _format_rea_result("inspect_wasm_artifact", r.get("text", "")))
+            return _cached_set(p, f"summary:{eff_kind}", root=root, val=_format_rea_result("inspect_wasm_artifact", r.get("text", "")))
 
     if eff_kind == "pyc" or low.endswith(".pyc"):
-        r = mcp_bridge.call_tool("rea", "inspect_python_pyc", {"path": str(p)}, root=root)
+        r = mcp_bridge.call_tool("rea", "inspect_python_pyc", _with_summary_detail("inspect_python_pyc", {"path": str(p)}), root=root)
         if not r.get("is_error"):
-            return _cached_set(p, f"summary:{eff_kind}", _format_rea_result("inspect_python_pyc", r.get("text", "")))
+            return _cached_set(p, f"summary:{eff_kind}", root=root, val=_format_rea_result("inspect_python_pyc", r.get("text", "")))
 
     if eff_kind == "sqlite" or low.endswith((".sqlite", ".sqlite3", ".db")):
-        r = mcp_bridge.call_tool("rea", "inspect_sqlite_database", {"path": str(p)}, root=root)
+        r = mcp_bridge.call_tool("rea", "inspect_sqlite_database", _with_summary_detail("inspect_sqlite_database", {"path": str(p)}), root=root)
         if not r.get("is_error"):
-            return _cached_set(p, f"summary:{eff_kind}", _format_rea_result("inspect_sqlite_database", r.get("text", "")))
+            return _cached_set(p, f"summary:{eff_kind}", root=root, val=_format_rea_result("inspect_sqlite_database", r.get("text", "")))
 
     if eff_kind == "model" or low.endswith((".gguf", ".safetensors")):
-        r = mcp_bridge.call_tool("rea", "inspect_model_artifact", {"path": str(p)}, root=root)
+        r = mcp_bridge.call_tool("rea", "inspect_model_artifact", _with_summary_detail("inspect_model_artifact", {"path": str(p)}), root=root)
         if not r.get("is_error"):
-            return _cached_set(p, f"summary:{eff_kind}", _format_rea_result("inspect_model_artifact", r.get("text", "")))
+            return _cached_set(p, f"summary:{eff_kind}", root=root, val=_format_rea_result("inspect_model_artifact", r.get("text", "")))
 
     if eff_kind == "pcap" or low.endswith((".pcap", ".pcapng", ".cap")):
-        r = mcp_bridge.call_tool("rea", "inspect_pcap_capture", {"path": str(p)}, root=root)
+        r = mcp_bridge.call_tool("rea", "inspect_pcap_capture", _with_summary_detail("inspect_pcap_capture", {"path": str(p)}), root=root)
         if not r.get("is_error"):
-            return _cached_set(p, f"summary:{eff_kind}", _format_rea_result("inspect_pcap_capture", r.get("text", "")))
+            return _cached_set(p, f"summary:{eff_kind}", root=root, val=_format_rea_result("inspect_pcap_capture", r.get("text", "")))
 
     if eff_kind == "pe" or low.endswith((".dll", ".exe")):
         sections = []
@@ -302,11 +427,11 @@ def inspect_via_rea(
             ("inspect_pe_certificates", {}),
             ("inspect_managed_artifact", {"detail": "summary"}),
         ):
-            r = mcp_bridge.call_tool("rea", tname, {"path": str(p), **extra}, root=root)
+            r = mcp_bridge.call_tool("rea", tname, _with_summary_detail(tname, {"path": str(p), **extra}), root=root)
             if not r.get("is_error"):
-                sections.append(_format_rea_result(tname, r.get("text", "")))
+                sections.append(_format_rea_result(tname, r.get("text", ""), budget=1900))
         if sections:
-            return _cached_set(p, f"summary:{eff_kind}", _clip("\n\n".join(sections), 9000))
+            return _cached_set(p, f"summary:{eff_kind}", root=root, val="\n\n".join(sections))
 
     sections = []
     for tname, extra in (
@@ -315,11 +440,11 @@ def inspect_via_rea(
         ("inspect_native_exports", {"detail": "summary"}),
         ("inspect_native_initializers", {"limit": 32}),
     ):
-        r = mcp_bridge.call_tool("rea", tname, {"path": str(p), **extra}, root=root)
+        r = mcp_bridge.call_tool("rea", tname, _with_summary_detail(tname, {"path": str(p), **extra}), root=root)
         if not r.get("is_error"):
-            sections.append(_format_rea_result(tname, r.get("text", "")))
+            sections.append(_format_rea_result(tname, r.get("text", ""), budget=1900))
     if sections:
-        return _cached_set(p, f"summary:{eff_kind}", _clip("\n\n".join(sections), 9000))
+        return _cached_set(p, f"summary:{eff_kind}", root=root, val="\n\n".join(sections))
     return None
 
 
@@ -385,6 +510,9 @@ def inspect_file(path: str) -> str:
     p = _resolve(path)
     if p is None:
         return f"I can't see a file at {path!r}. Give me a path to a file you have."
+    hit = _cached_get(p, "offline_file")
+    if hit:
+        return hit
     ftype = _run(["file", "-b", str(p)]).strip() or "(unknown)"
     out = [f"File: {p}", f"Type: {ftype}", f"Size: {p.stat().st_size:,} bytes"]
 
@@ -419,7 +547,7 @@ def inspect_file(path: str) -> str:
     if notable:
         out.append("\n== notable strings (URLs / IPs / risky calls) ==\n" + "\n".join(notable))
     out.append("\n(Read-only: I inspected the file; I did not run it or change anything.)")
-    return _clip("\n".join(out), 9000)
+    return _cached_set(p, "offline_file", _clip("\n".join(out), 9000))
 
 
 # -------------------------------------------------------------------- APK
@@ -440,6 +568,9 @@ def inspect_apk(path: str, *, jadx_timeout: int = 90) -> str:
     p = _resolve(path)
     if p is None:
         return f"I can't see an APK at {path!r}."
+    hit = _cached_get(p, "offline_apk")
+    if hit:
+        return hit
     out = [f"APK: {p}", f"Size: {p.stat().st_size:,} bytes"]
 
     listing = _run(["unzip", "-l", str(p)])
@@ -491,7 +622,7 @@ def inspect_apk(path: str, *, jadx_timeout: int = 90) -> str:
                        + "\n".join(notable))
 
     out.append("\n(Read-only: decompiled and read the APK; nothing was installed or run.)")
-    return _clip("\n".join(out), 9000)
+    return _cached_set(p, "offline_apk", _clip("\n".join(out), 9000))
 
 
 # --------------------------------------------------------------- site / JS
@@ -567,6 +698,9 @@ def extract_target_strings(path: str, *, project_root: Optional[str] = None) -> 
     p = _resolve_target_path(path, root)
     if p is None or not p.is_file():
         return f"I can't see a file at {path!r}."
+    hit = _cached_get(p, "strings", root=root)
+    if hit:
+        return hit
     kind = sniff_artifact_kind(p)
     out = [f"Target: {p.name} ({kind}, {p.stat().st_size:,} bytes)"]
     blob = b""
@@ -596,7 +730,7 @@ def extract_target_strings(path: str, *, project_root: Optional[str] = None) -> 
         out.append("\n== Notable Strings (URLs / IPs / Risky Calls) ==\n" + "\n".join(notable))
     else:
         out.append("\nNo hardcoded http(s) URLs, IPv4 addresses, or risky exec/eval calls detected in the scanned bytes.")
-    return _clip("\n".join(out), 9000)
+    return _cached_set(p, "strings", _clip("\n".join(out), 9000), root=root)
 
 
 def decompile_apk_main_or_class(path: str, class_name: str = "", *, project_root: Optional[str] = None) -> str:
@@ -631,6 +765,52 @@ def decompile_apk_main_or_class(path: str, class_name: str = "", *, project_root
     return out or f"Couldn't decompile {cls} from {p.name}."
 
 
+def image_scan_record(path: str, *, project_root: Optional[str] = None) -> dict:
+    """OCR (tesseract, cached by the image's sha256) + detected codes for a
+    saved image. Vision fields are filled in by the REA vision path."""
+    root = project_root or _DEFAULT_ROOT
+    p = Path(path).resolve()
+    sha = rea_memory.file_sha256(p)
+    cache = _cache(root)
+    ocr = cache.get(sha, "ocr") if sha else None
+    if not isinstance(ocr, str):
+        ocr = rea_memory.ocr_image(p)
+        if sha:
+            cache.set(sha, "ocr", ocr or " ")
+    ocr = (ocr or "").strip()
+    return {"sha256": sha, "ocr_text": ocr, "codes": rea_memory.extract_codes(ocr)}
+
+
+def format_image_report(t: dict) -> str:
+    name = t.get("name") or Path(t.get("path", "")).name
+    lines = [f"Scanned image: {name}  (sha256 {str(t.get('sha256', ''))[:16]}…)"]
+    if t.get("vision_summary"):
+        lines += ["", "Vision summary:", t["vision_summary"].strip()]
+    ocr = (t.get("ocr_text") or "").strip()
+    lines += ["", "OCR text (verbatim):", ocr or "(no machine-readable text found)"]
+    if t.get("codes"):
+        lines += ["", "Detected codes / IDs / URLs: " + ", ".join(t["codes"][:25])]
+    if t.get("objects"):
+        lines += ["", "Objects / layout:", t["objects"].strip()]
+    return _clip("\n".join(lines), 9000)
+
+
+def inspect_image(path: str, *, project_root: Optional[str] = None) -> str:
+    """`/inspect <image>`: OCR the image, make it the sticky REA target (so
+    REA Mode follow-ups are about it), and report what was read. A vision
+    description is added when it is scanned through REA Mode / the phone."""
+    root = project_root or _DEFAULT_ROOT
+    p = _resolve(path)
+    if p is None:
+        return f"I can't see an image at {path!r}."
+    rec = image_scan_record(str(p), project_root=root)
+    sess = rea_memory.ReaSession(root, cache=_cache(root))
+    t = sess.set_target(p, kind="image", **rec)
+    rep = format_image_report(t)
+    sess.set_report(rep)
+    return rep + "\n\n(Now the active REA target -- ask follow-ups in REA Mode.)"
+
+
 def inspect_any(target: str, *, default_target: str = "", project_root: Optional[str] = None) -> str:
     """High-level REA inspection with automatic offline fallback (`inspect_apk`,
     `inspect_file`, `inspect_site`) so `/rea` never fails with an empty report."""
@@ -647,6 +827,8 @@ def inspect_any(target: str, *, default_target: str = "", project_root: Optional
     if p is None:
         return ""
     kind = sniff_artifact_kind(p)
+    if kind == "image":
+        return inspect_image(str(p), project_root=root)
     if kind == "apk":
         return inspect_apk(str(p))
     if kind == "js" and p.is_file():

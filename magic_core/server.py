@@ -3581,7 +3581,24 @@ def create_app(
             "path": st["path"],
         })
 
-    _rea_state: dict = {"active_target": "", "last_report": "", "tool_count_client": None, "tool_count": 0}
+    _rea_state: dict = {"tool_count_client": None, "tool_count": 0}
+    from . import rea_memory as _rea_memory, inspect as _rea_inspect
+    # Sticky active target (file or scanned image) + its Q&A thread, persisted
+    # in data/magic/rea/session.json; results cached by sha256 in rea_cache/.
+    rea_sess = _rea_memory.ReaSession(project_root, cache=_rea_inspect._cache(str(project_root)))
+
+    def _rea_set_target(path) -> str:
+        """Make `path` the active REA target (archiving the previous one's
+        thread). Images get their OCR record if they don't have one yet."""
+        from . import inspect as inspect_mod
+        pp = Path(path).resolve()
+        kind = "image" if inspect_mod.sniff_artifact_kind(pp) == "image" else "file"
+        t = rea_sess.set_target(pp, kind=kind)
+        if kind == "image" and "ocr_text" not in t:
+            rec = inspect_mod.image_scan_record(str(pp), project_root=str(project_root))
+            rea_sess.update(ocr_text=rec["ocr_text"], codes=rec["codes"])
+            rea_sess.set_report(inspect_mod.format_image_report(rea_sess.active))
+        return str(pp)
 
     def _rea_uploads_dir() -> Path:
         d = Path(project_root) / "data" / "rea_uploads"
@@ -3613,17 +3630,17 @@ def create_app(
         from . import inspect as inspect_mod
         root = str(project_root)
         if explicit:
-            p = inspect_mod._resolve_target_path(explicit, root, default_target=_rea_state.get("active_target", ""))
+            p = inspect_mod._resolve_target_path(explicit, root, default_target=rea_sess.active_path())
             if p is not None:
-                _rea_state["active_target"] = str(p)
-                return str(p)
-        cur = _rea_state.get("active_target") or ""
-        if cur and Path(cur).exists():
+                return _rea_set_target(p)
+        cur = rea_sess.active_path()
+        if cur:
             return cur
+        if not rea_sess.auto_pick_allowed():
+            return ""   # explicitly cleared: wait for a new upload / scan / selection
         targets = _rea_targets_list()
         if targets:
-            _rea_state["active_target"] = targets[0]["path"]
-            return targets[0]["path"]
+            return _rea_set_target(targets[0]["path"])
         return ""
 
     def _rea_status_payload() -> dict:
@@ -3641,6 +3658,13 @@ def create_app(
                 "kind": inspect_mod.sniff_artifact_kind(p),
                 "size_bytes": p.stat().st_size,
             }
+        if active_info is not None:
+            a = rea_sess.active
+            active_info = {**active_info, "target_id": a.get("target_id", ""),
+                           "sha256": a.get("sha256", ""),
+                           "kind": "image" if a.get("kind") == "image" else active_info.get("kind"),
+                           "turns": len(rea_sess.history()),
+                           "has_vision": bool(a.get("vision_summary"))}
         client = mcp_bridge.get_client("rea", root=root)
         mcp_ready = client is not None and bool(client.alive)
         if not mcp_ready:
@@ -3699,12 +3723,23 @@ def create_app(
         image_b64 = body.get("image") or body.get("image_b64")
         image_mime = str(body.get("image_mime") or "image/jpeg").strip()
         root = str(project_root)
+        rea_sess.load()
+
+        # an image picked through the generic file upload is a scan, too
+        if file_b64 and not image_b64:
+            try:
+                _peek = _b64.b64decode(str(file_b64)[:96] + "==", validate=False)
+            except Exception:
+                _peek = b""
+            if _rea_memory.is_image_bytes(_peek):
+                image_b64, file_b64 = file_b64, None
+                image_mime = _rea_memory.image_mime(filename) if "." in filename else image_mime
 
         if action == "status":
             return jsonify(_rea_status_payload())
 
         if action == "clear" or history_mod.is_clear_command(message):
-            _rea_state["last_report"] = ""
+            rea_sess.clear()
             conversation_history.clear("rea")
             return jsonify({**_rea_status_payload(), "ok": True, "cleared": True, "answer": "Cleared -- fresh start."}), 200
 
@@ -3724,9 +3759,7 @@ def create_app(
                     p_del.unlink()
                 except OSError:
                     pass
-                if _rea_state.get("active_target") == str(p_del):
-                    _rea_state["active_target"] = ""
-                    _rea_state["last_report"] = ""
+                rea_sess.forget_path(str(p_del))
             st = _rea_status_payload()
             return jsonify({**st, "answer": f"Deleted {_Path(t_del).name}." if t_del else "Deleted."}), 200
 
@@ -3738,35 +3771,23 @@ def create_app(
             ]
             return jsonify({**_rea_status_payload(), "tools": tlist}), 200
 
-        # --- 1. Camera / Screenshot Vision path inside REA Mode ---
-        if image_b64:
-            _vis_be = registry.get("qwen2.5-vl-7b")
-            if _vis_be is None:
-                return jsonify({
-                    **_rea_status_payload(),
-                    "ok": False,
-                    "answer": "Vision model (qwen2.5-vl-7b) is not configured on the desktop.",
-                }), 200
-            vis_prompt = (
-                "You are Magic's Reverse Engineering Assistant (REA) inspecting a photo or screenshot. "
-                "Read all visible text, package names, class/function names, URLs, IP addresses, "
-                "error messages, hex/disassembly, or hardware/PCB markings accurately, then explain "
-                "what it shows and what to inspect next."
-            )
-            if message:
-                vis_prompt += f"\n\nUser request: {message}"
+        def _rea_vision(prompt_txt: str, img_b64: str, mime: str, history_txt: str = "") -> dict:
+            """Run the vision head on one image (swaps it in, then re-warms the primary)."""
+            _vb = registry.get("qwen2.5-vl-7b")
+            if _vb is None:
+                return {"ok": False, "answer": "", "unavailable": True}
 
-            async def _rea_see():
+            async def _see():
                 from .magic import vram
                 primary_name = registry.primary_model_name()
                 await vram.ensure_only(registry, keep="qwen2.5-vl-7b")
                 try:
                     return await magic_reply.answer_vision(
-                        _vis_be, vis_prompt, root, image_b64, image_mime, history=""
+                        _vb, prompt_txt, root, img_b64, mime, history=history_txt
                     )
                 finally:
                     try:
-                        await _vis_be.unload()
+                        await _vb.unload()
                     except Exception:
                         pass
                     if primary_name:
@@ -3780,16 +3801,62 @@ def create_app(
                                 pass
                         asyncio.run_coroutine_threadsafe(_warm_primary(), loop)
 
+            return run_coro(loop, _in_phase(agent_state.AgentState.REASONING, _see()), timeout=180.0)
+
+        # --- 1. Camera / Screenshot scan: saved, OCR'd, described, made the sticky target ---
+        if image_b64:
             try:
-                vres = run_coro(
-                    loop,
-                    _in_phase(agent_state.AgentState.REASONING, _rea_see()),
-                    timeout=180.0,
-                )
-                ans = (vres.get("answer") or "").strip() or "Couldn't read anything from that image."
-                return jsonify({**_rea_status_payload(), "ok": bool(vres.get("ok", True)), "answer": ans}), 200
-            except Exception as e:
-                return jsonify({**_rea_status_payload(), "ok": False, "answer": f"REA Vision error: {type(e).__name__}: {e}"}), 200
+                raw_img = _b64.b64decode(image_b64)
+            except Exception:
+                return jsonify({**_rea_status_payload(), "ok": False, "answer": "I couldn't decode that image."}), 200
+            sha_img = _rea_memory.bytes_sha256(raw_img)
+            ext_img = _rea_memory.image_ext(raw_img[:16], image_mime)
+            dest_img = _rea_uploads_dir() / f"scan-{sha_img[:12]}{ext_img}"
+            try:
+                if not dest_img.exists():
+                    dest_img.write_bytes(raw_img)
+            except OSError as e:
+                return jsonify({**_rea_status_payload(), "ok": False, "answer": f"Couldn't save the scan: {type(e).__name__}"}), 200
+            rec = inspect_mod.image_scan_record(str(dest_img), project_root=root)
+            cache = inspect_mod._cache(root)
+            v_args = {"v": 1, "msg": message}
+            vis_txt = cache.get(sha_img, "vision", v_args)
+            vis_note = ""
+            if not isinstance(vis_txt, str) or not vis_txt.strip():
+                vis_prompt = _rea_memory.VISION_SCAN_PROMPT
+                if message:
+                    vis_prompt += f"\n\nUser request: {message}"
+                try:
+                    vres = _rea_vision(vis_prompt, image_b64, image_mime)
+                except Exception as e:
+                    vres = {"ok": False, "answer": "", "error": f"{type(e).__name__}: {e}"}
+                vis_txt = (vres.get("answer") or "").strip() if vres.get("ok", True) else ""
+                if vres.get("unavailable"):
+                    vis_note = "(Vision model qwen2.5-vl-7b isn't configured -- OCR only.)"
+                elif not vis_txt:
+                    vis_note = f"(The vision head couldn't describe it{': ' + vres['error'] if vres.get('error') else ''} -- OCR only.)"
+                if vis_txt:
+                    cache.set(sha_img, "vision", vis_txt, v_args)
+            parsed = _rea_memory.parse_vision_scan(vis_txt or "")
+            codes = _rea_memory.extract_codes(rec["ocr_text"], parsed["codes"], parsed["visible_text"])
+            if not vis_txt and not rec["ocr_text"]:
+                return jsonify({**_rea_status_payload(), "ok": False,
+                                "answer": f"{vis_note or 'Couldn\'t read anything from that image.'} No text found either."}), 200
+            t_img = rea_sess.set_target(
+                dest_img, kind="image", sha256=sha_img, ocr_text=rec["ocr_text"],
+                vision_summary=parsed["summary"], visible_text=parsed["visible_text"],
+                objects=parsed["objects"], codes=codes, vision_raw=vis_txt or "",
+            )
+            img_report = inspect_mod.format_image_report(t_img)
+            rea_sess.set_report(img_report)
+            if message:
+                rea_sess.record_turn(message, vis_txt or img_report, kind="scan")
+            ans = (vis_txt or img_report).strip()
+            tail = (f"\n\n[Scan saved as the active REA target · OCR {len(rec['ocr_text']):,} chars"
+                    f"{' · ' + str(len(codes)) + ' codes/IDs' if codes else ''} -- ask follow-ups about it, or say `clear` to reset.]")
+            if vis_note:
+                ans = vis_note + "\n\n" + img_report
+            return jsonify({**_rea_status_payload(), "ok": True, "answer": ans + tail}), 200
 
         # --- 2. App / File Upload path ---
         if file_b64:
@@ -3816,14 +3883,14 @@ def create_app(
                     dest = renamed
                 except OSError:
                     pass
-            _rea_state["active_target"] = str(dest.resolve())
+            _rea_set_target(dest)
             try:
                 report = inspect_mod.inspect_any(str(dest.resolve()), project_root=root)
             except Exception as e:  # noqa
                 return jsonify({**_rea_status_payload(), "answer": f"REA hit an error on {dest.name}: {type(e).__name__}: {e}", "ok": False}), 200
             if not report:
                 report = f"Saved {dest.name} ({len(raw):,} bytes), but REA returned no output."
-            _rea_state["last_report"] = report
+            rea_sess.set_report(report)
             header = f"Loaded target: {dest.name} ({sniffed.upper()}, {len(raw):,} bytes)\n\n"
             return jsonify({**_rea_status_payload(), "answer": header + report, "ok": True}), 200
 
@@ -3913,6 +3980,8 @@ def create_app(
                 )
                 try:
                     res = run_coro(loop, cmd_mod.dispatch(slash_text, c_ctx), timeout=300.0)
+                    rea_sess.load()   # /inspect <image> may have switched the target
+                    rea_sess.record_turn(cmd_raw, res.get("answer") or "", kind="command")
                     return jsonify({**_rea_status_payload(), "ok": bool(res.get("ok", True)), "answer": res.get("answer") or "(no output)"}), 200
                 except Exception as e:
                     return jsonify({**_rea_status_payload(), "ok": False, "answer": f"Command error: {type(e).__name__}: {e}"}), 200
@@ -3941,7 +4010,7 @@ def create_app(
             from . import autoresearch as _ar
             from .magic import vram as _vram
 
-            search_q = _rea_extract_web_query(arg_tail, active_target, _rea_state.get("last_report", ""))
+            search_q = _rea_extract_web_query(arg_tail, active_target, rea_sess.report())
             try:
                 web_sources, web_ev = _rea_gather_web(search_q, loop=loop)
             except Exception as e:
@@ -4129,7 +4198,9 @@ def create_app(
                 shortcut_report = inspect_mod.inspect_file(t_eff)
 
         if shortcut_report:
-            _rea_state["last_report"] = shortcut_report
+            if head_word in ("summary", "overview", "inspect"):
+                rea_sess.set_report(shortcut_report)
+            rea_sess.record_turn(cmd_raw, shortcut_report, kind="command")
             return jsonify({**_rea_status_payload(), "ok": True, "answer": shortcut_report}), 200
 
         # --- 4. Direct REA MCP tool call or URL/path inspection ---
@@ -4143,8 +4214,7 @@ def create_app(
                 if is_direct_path_or_url and not _re.match(r"^https?://", cmd_raw, _re.I):
                     p_set = inspect_mod._resolve_target_path(cmd_raw, root)
                     if p_set is not None:
-                        _rea_state["active_target"] = str(p_set)
-                        active_target = str(p_set)
+                        active_target = _rea_set_target(p_set)
                 report = (
                     inspect_mod.inspect_via_rea(cmd_raw, tool=tool_arg, default_target=active_target, project_root=root)
                     or inspect_mod.inspect_any(cmd_raw, default_target=active_target, project_root=root)
@@ -4152,19 +4222,50 @@ def create_app(
             except Exception as e:
                 return jsonify({**_rea_status_payload(), "ok": False, "answer": f"REA error: {type(e).__name__}: {e}"}), 200
             if report:
-                _rea_state["last_report"] = report
+                if is_direct_path_or_url:
+                    rea_sess.set_report(report)
+                rea_sess.record_turn(cmd_raw, report, kind="command")
                 return jsonify({**_rea_status_payload(), "ok": True, "answer": report}), 200
 
         # --- 5. Natural-Language Reverse-Engineering Question (+ Live Internet Search) ---
         from . import action_honesty as _ah, autoresearch as _ar
 
-        ev_parts: list[str] = []
+        ev_parts: list[str] = []   # extra evidence beyond the target block
         base_rep = ""
-        if active_target and _Path(active_target).exists():
-            base_rep = _rea_state.get("last_report") or inspect_mod.inspect_any(active_target, project_root=root)
+        is_img = bool(active_target) and rea_sess.is_image()
+        if active_target and _Path(active_target).exists() and is_img:
+            base_rep = rea_sess.report() or inspect_mod.format_image_report(rea_sess.active)
+            a_img = rea_sess.active
+            known = [a_img.get("vision_summary", ""), a_img.get("ocr_text", ""), a_img.get("visible_text", ""),
+                     a_img.get("objects", ""), " ".join(a_img.get("codes") or []),
+                     " ".join(n.get("a", "") for n in (a_img.get("vision_notes") or []))]
+            if (_rea_memory.needs_visual_requery(cmd_raw, *known)
+                    and registry.get("qwen2.5-vl-7b") is not None
+                    and not _rea_should_search_web(cmd_raw)[1]):
+                try:
+                    img_b = _Path(active_target).read_bytes()
+                    hist_txt = rea_sess.history_block(budget=2500)
+                    vq = (
+                        f"This is the image the user scanned earlier ({a_img.get('name')}). "
+                        f"Earlier scan summary: {_rea_memory.clip_text(a_img.get('vision_summary', ''), 1500)}\n"
+                        f"{hist_txt}\n\nLook closely at the image again and answer the follow-up below. "
+                        "Only describe what is actually visible; if it isn't visible or legible in this image, "
+                        "say so plainly -- never guess.\n\nFollow-up: " + cmd_raw
+                    )
+                    vres2 = _rea_vision(vq, _b64.b64encode(img_b).decode("ascii"),
+                                        _rea_memory.image_mime(active_target))
+                    v_ans = (vres2.get("answer") or "").strip() if vres2.get("ok", True) else ""
+                except Exception:
+                    v_ans = ""
+                if v_ans:
+                    rea_sess.add_vision_note(cmd_raw, v_ans)
+                    rea_sess.record_turn(cmd_raw, v_ans, kind="vision")
+                    return jsonify({**_rea_status_payload(), "ok": True,
+                                    "answer": v_ans + f"\n\n[Looked again at the saved scan {a_img.get('name')}.]"}), 200
+        elif active_target and _Path(active_target).exists():
+            base_rep = rea_sess.report() or inspect_mod.inspect_any(active_target, project_root=root)
             if base_rep:
-                _rea_state["last_report"] = base_rep
-                ev_parts.append(f"=== REA Report for Active Target ({_Path(active_target).name}) ===\n{base_rep[:6000]}")
+                rea_sess.set_report(base_rep)
             if any(w in low_cmd for w in ("url", "string", "secret", "key", "token", "ip", "endpoint", "http", "suspicious", "vuln", "risk", "safe", "malicious")):
                 str_rep = inspect_mod.extract_target_strings(active_target, project_root=root)
                 if str_rep:
@@ -4206,27 +4307,10 @@ def create_app(
             return jsonify({**_rea_status_payload(), "ok": bool(ev_parts), "answer": fallback_txt}), 200
 
         def _build_rea_prompt(parts: list[str], has_web: bool) -> tuple[str, str]:
-            if has_web:
-                sys_p = (
-                    "You are Magic operating in REA Mode (Reverse Engineering Assistant, powered by rea.tools MCP + JADX + static analyzers + live internet search). "
-                    "Answer the user's question directly, technically, and concisely using ONLY the verified REA evidence and Live Internet Search Results below. "
-                    "Cite concrete package/class names, permissions, certificates, SHA-256 digests, exported components, strings/URLs, or decompiled code from REA evidence, "
-                    "and facts/advisories/links from the Live Internet Search Results."
-                )
-            else:
-                sys_p = (
-                    "You are Magic operating in REA Mode (Reverse Engineering Assistant, powered by rea.tools MCP + JADX + static analyzers). "
-                    "Answer the user's reverse-engineering question directly, technically, and concisely using ONLY the verified REA evidence below. "
-                    "Cite concrete package/class names, permissions, certificates, SHA-256 digests, exported components, strings/URLs, or decompiled code from the evidence. "
-                    "If a detail isn't in the current REA output, state which REA command chip (e.g. `decompile <Class>`, `classes <query>`, `strings`, `resources`, `hardening`, `exports`, or `search <query>`) will extract it."
-                )
-            block = "\n\n".join(parts)
-            prompt_p = (
-                f"{block}\n\nUser REA question:\n{cmd_raw}"
-                if block
-                else f"(No active target file is currently loaded in REA Mode.)\nUser REA question:\n{cmd_raw}"
-            )
-            return sys_p, prompt_p
+            # target evidence + extra evidence + the last turns of THIS target's
+            # thread, budgeted (rea_memory) to stay well inside the 16k window
+            return (_rea_memory.grounded_system_prompt(rea_sess, has_web=has_web),
+                    _rea_memory.build_followup_prompt(rea_sess, cmd_raw, parts))
 
         rea_sys, llm_prompt = _build_rea_prompt(ev_parts, bool(web_sources))
 
@@ -4282,6 +4366,11 @@ def create_app(
                 if _hh:
                     ans_llm += _ah.caveat(_hh)
 
+            rea_sess.record_turn(cmd_raw, ans_llm, kind="qa")
+            try:
+                conversation_history.record("rea", cmd_raw, ans_llm, source="rea")
+            except Exception:
+                pass
             out_payload = {**_rea_status_payload(), "ok": True, "answer": ans_llm}
             if web_sources:
                 out_payload["web"] = web_sources

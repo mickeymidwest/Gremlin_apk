@@ -663,6 +663,23 @@ async def _tool_script_fix(args: dict[str, Any], ctx: ExecContext) -> dict[str, 
 
 # --------------------------------------------------------------- registry
 
+def rea_memory_exts() -> tuple:
+    from .rea_memory import IMAGE_EXTS
+    return IMAGE_EXTS
+
+
+def _is_image_file(target: str) -> bool:
+    from .rea_memory import is_image_bytes
+    try:
+        p = Path(target).expanduser()
+        if not p.is_file():
+            return False
+        with open(p, "rb") as fh:
+            return is_image_bytes(fh.read(64))
+    except OSError:
+        return False
+
+
 async def _tool_inspect(args: dict[str, Any], ctx: ExecContext) -> dict[str, Any]:
     """Read-only reverse engineering / inspection of a file, APK, JS app, or URL
     via the real REA MCP server (`rea-agents`, with offline fallback when REA is
@@ -704,6 +721,9 @@ async def _tool_inspect(args: dict[str, Any], ctx: ExecContext) -> dict[str, Any
         fn = rev.inspect_site
     elif low.endswith(".apk"):
         fn = rev.inspect_apk
+    elif low.endswith(rea_memory_exts()) or _is_image_file(target):
+        root = getattr(ctx, "project_root", None)
+        fn = lambda t, _r=root: rev.inspect_image(t, project_root=_r)  # noqa: E731
     else:
         fn = rev.inspect_file
     try:

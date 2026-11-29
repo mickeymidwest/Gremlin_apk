@@ -68,13 +68,58 @@ def register_all(root: str, *, registry=None) -> int:
             continue
         _CLIENTS[name] = client
         _SPECS[name] = spec
-        cap = "read_only" if spec.get("read_only") else "mutates_external"
+        server_ro = bool(spec.get("read_only"))
         for tool in client.list_tools():
+            cap = ("read_only" if server_ro or is_static_read_only(tool)
+                   else "mutates_external")
             try:
                 n += _register_one(registry, name, client, tool, cap, spec)
             except Exception:
                 pass
     return n
+
+
+# Per-tool read-only classification (no chat confirmation). REA sets
+# readOnlyHint=true on only 9 of its ~255 tools -- its static analyzers say
+# false because they record session Evidence -- so a tool also counts as
+# read-only when it is annotated destructiveHint=false, never executes the
+# target (bwrap_sandbox.REA_DYNAMIC_EXEC_TOOLS), has a static-analysis name,
+# and touches no device / browser / network / live process. Anything else keeps
+# the confirmation gate (and dynamic tools keep the sandbox as well).
+_STATIC_PREFIXES = (
+    "inspect_", "search_", "decode_", "analyze_", "list_", "trace_", "project_",
+    "audit_", "identify_", "demangle_", "get_", "compare_", "match_", "find_",
+    "resolve_", "read_", "procedure_", "binary_overview", "xrefs", "address_",
+    "current_", "verify_", "evaluate_", "build_call_path", "build_reconstruction_",
+    "extract_", "recover_",
+)
+_LIVE_TOKENS = (
+    "adb", "frida", "gdb", "rizin", "cutter", "electron", "browser", "web",
+    "javascript_runtime", "process", "native_ui", "desktop_application",
+    "build_computer", "build_task", "build_capture", "build_environment", "jeb",
+    "observe", "capture", "install", "push_", "pull_", "start_", "stop_", "act_on",
+    "screenshot", "playwright", "signal_recording",
+)
+
+
+def is_static_read_only(tool: "dict | str", annotations: Optional[dict] = None) -> bool:
+    if isinstance(tool, dict):
+        name = str(tool.get("name") or "")
+        ann = tool.get("annotations") or {}
+    else:
+        name, ann = str(tool or ""), annotations or {}
+    name = name.removeprefix("mcp_rea_")
+    if not name or bwrap_sandbox.is_dynamic_exec_tool(name):
+        return False
+    if isinstance(tool, dict) and bwrap_sandbox.is_dynamic_exec_tool(tool):
+        return False
+    if ann.get("readOnlyHint") is True:
+        return True
+    if ann.get("destructiveHint", True) is not False:
+        return False
+    if any(tok in name for tok in _LIVE_TOKENS):
+        return False
+    return name.startswith(_STATIC_PREFIXES)
 
 
 def _normalize_args(tool_name: str, schema: dict, raw_args: dict) -> dict:
