@@ -522,11 +522,25 @@ def create_app(
     _IDLE_IGNORE_PATHS = frozenset({"/status", "/health", "/metrics"})
 
     @app.before_request
-    def _track_user_activity() -> None:
-        if request.method == "POST" and request.path not in _IDLE_IGNORE_PATHS:
+    def _track_user_activity():
+        if request.method in ("POST", "DELETE") and request.path not in _IDLE_IGNORE_PATHS:
             now_m = time.monotonic()
             with _activity_lock:
                 _last_user_activity_mono[0] = now_m
+        raw_uri = str(
+            request.environ.get("RAW_URI")
+            or request.environ.get("REQUEST_URI")
+            or ""
+        )
+        if request.method == "DELETE" and (
+            "/builds/.." in raw_uri
+            or "/builds/%2e%2e" in raw_uri.lower()
+            or request.path in ("/builds", "/builds/")
+        ):
+            auth_error = _check_auth()
+            if auth_error:
+                return auth_error
+            return jsonify({"ok": False, "error": "invalid build id (path traversal rejected)"}), 400
 
     # Health: consecutive answer failures. The wedge failure mode (CUDA
     # context corrupted, process still up, every generate() returns an
@@ -668,6 +682,85 @@ def create_app(
         from . import resource as _res
         ok, summary, checks = _res.doctor_report(str(project_root))
         return jsonify({"ok": ok, "summary": summary, "checks": checks})
+
+    @app.route("/battles/status", methods=["GET"])
+    def battles_status():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        from .magic import zoids_v2 as _zv2
+        return jsonify(_zv2.get_battles_status_payload(project_root, state_store=state_store))
+
+    @app.route("/battles/pause", methods=["POST"])
+    def battles_pause():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        body = request.get_json(silent=True) or {}
+        mode = str(body.get("mode") or "").strip().lower()
+        reason = str(body.get("reason") or "").strip()
+        try:
+            state_store.set_battles_pause(mode, reason=reason)
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        from .magic import zoids_v2 as _zv2
+        return jsonify(_zv2.get_battles_status_payload(project_root, state_store=state_store))
+
+    @app.route("/skills", methods=["GET"])
+    def skills_list():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        from .magic import skill_admin
+        status_arg = request.args.get("status", "all")
+        q_arg = request.args.get("q", "")
+        return jsonify(skill_admin.list_skills(project_root, status=status_arg, q=q_arg))
+
+    @app.route("/skills", methods=["POST"])
+    def skills_create():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        from .magic import skill_admin
+        body = request.get_json(silent=True) or {}
+        try:
+            return jsonify(skill_admin.create_skill(project_root, body))
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+
+    @app.route("/skills/scrap-failed", methods=["POST"])
+    def skills_scrap_failed():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        from .magic import skill_admin
+        return jsonify(skill_admin.scrap_failed_skills(project_root))
+
+    @app.route("/skills/<path:skill_id>", methods=["DELETE"])
+    def skills_scrap_one(skill_id: str):
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        from .magic import skill_admin
+        try:
+            return jsonify(skill_admin.scrap_skill(project_root, skill_id))
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        except LookupError as e:
+            return jsonify({"ok": False, "error": str(e)}), 404
+
+    @app.route("/skills/<path:skill_id>/restore", methods=["POST"])
+    def skills_restore_one(skill_id: str):
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        from .magic import skill_admin
+        try:
+            return jsonify(skill_admin.restore_skill(project_root, skill_id))
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        except LookupError as e:
+            return jsonify({"ok": False, "error": str(e)}), 404
 
     def _active_primary_backend():
         active_name = registry.primary_model_name()
@@ -1317,6 +1410,11 @@ def create_app(
         body = request.get_json(silent=True) or {}
         cmd = (body.get("cmd") or "").strip().lstrip("/")
         args = (body.get("args") or "").strip()
+        if cmd.lower() == "override" and args.lower() == "end":
+            from . import runtime_control as _rt
+            from .magic.commands import _format_override_end_report
+            summary = _rt.trigger_override_end(reason="user /override end")
+            return jsonify({"ok": True, "action": "override_end", "answer": _format_override_end_report(summary), **summary})
         if not cmd:
             return jsonify({"ok": True, "answer": help_text(),
                             "commands": [{"name": c.name, "help": c.help}
@@ -1341,7 +1439,7 @@ def create_app(
                     pass
             asyncio.run_coroutine_threadsafe(_w(), loop)
 
-        heavy = cmd in ("fix", "build", "override")
+        heavy = cmd in ("fix", "build", "raw")
         from . import approvals as _approvals_mod
         _cmd_tid = str(body.get("thread") or _state_db_mod.normalize_thread_id(ctx.conversation_key)).strip()
         async def _dispatch_cmd():
@@ -1361,10 +1459,27 @@ def create_app(
             return jsonify({"ok": False, "answer": "That errored or timed out -- try again.",
                             "error": str(e) or type(e).__name__}), 200
 
-        if heavy or result.get("action") in ("fix", "build", "override"):
+        if heavy or result.get("action") in ("fix", "build", "raw"):
             _rewarm_chat()
 
         return jsonify(_note_answer(result) if (result.get("action") == "chat") else result)
+
+    @app.route("/override/end", methods=["POST"])
+    def override_end():
+        e = _check_auth()
+        if e:
+            return e
+        from . import runtime_control as _rt
+        from .magic.commands import _format_override_end_report
+        body = request.get_json(silent=True) or {}
+        reason = str(body.get("reason") or "POST /override/end") if isinstance(body, dict) else "POST /override/end"
+        summary = _rt.trigger_override_end(reason=reason)
+        return jsonify({
+            "ok": True,
+            "action": "override_end",
+            "answer": _format_override_end_report(summary),
+            **summary,
+        })
 
     @app.route("/override/on", methods=["POST"])
     def override_on():
@@ -1550,16 +1665,33 @@ def create_app(
         except Exception:
             pass
 
+    def _is_override_end_msg(msg: str) -> bool:
+        return " ".join((msg or "").strip().lower().split()) == "/override end"
+
+    def _run_override_end_response(reason: str = "user /override end") -> dict:
+        from . import runtime_control as _rt
+        from .magic.commands import _format_override_end_report
+        summary = _rt.trigger_override_end(reason=reason)
+        ans = _format_override_end_report(summary)
+        rep = _chat_reply(ans, action="override_end", ok=True)
+        rep.update(summary)
+        return rep
+
     @app.route("/chat", methods=["POST"])
     def chat():
         auth_error = _check_auth()
         if auth_error:
             return auth_error
-        from . import override_session
-        override_session.touch()
 
         body = request.get_json(silent=True) or {}
         message = body.get("message", "").strip()
+        if _is_override_end_msg(message):
+            return jsonify(_run_override_end_response("user /override end"))
+
+        from . import override_session, runtime_control as _rt
+        _rt.begin_turn()
+        override_session.touch()
+
         attachment_ids = body.get("attachment_ids")
         if isinstance(attachment_ids, str):
             attachment_ids = [attachment_ids]
@@ -2222,10 +2354,16 @@ def create_app(
         auth_error = _check_auth()
         if auth_error:
             return auth_error
-        from . import override_session
-        override_session.touch()
 
         body = request.get_json(silent=True) or {}
+        raw_msg = body.get("message", "").strip()
+        if _is_override_end_msg(raw_msg):
+            return _sse_done("/chat/stream", raw_msg, _run_override_end_response("user /override end"))
+
+        from . import override_session, runtime_control as _rt
+        _rt.begin_turn()
+        override_session.touch()
+
         pending_sync = body.get("pending_sync")
         synced_count = 0
         if pending_sync:
@@ -2437,7 +2575,9 @@ def create_app(
                                 return  # consumer gone/stalled -- abandon the stream
                 except asyncio.CancelledError:
                     try:
-                        err_done = _chat_reply("Stopped.", ok=False)
+                        from . import runtime_control as _rt
+                        _stop_msg = "Aborted by /override end." if _rt.is_cancelled() else "Stopped."
+                        err_done = _chat_reply(_stop_msg, ok=False, action="abort" if _rt.is_cancelled() else "chat")
                         err_done["synced_count"] = synced_count
                         bridge.put_nowait(("done", err_done))
                     except _queue.Full:
@@ -2520,7 +2660,9 @@ def create_app(
                     pump_fut.add_done_callback(job_control.untrack)
                 except job_control.JobAborted:
                     try:
-                        err_done = _chat_reply("Stopped.", ok=False)
+                        from . import runtime_control as _rt
+                        _stop_msg = "Aborted by /override end." if _rt.is_cancelled() else "Stopped."
+                        err_done = _chat_reply(_stop_msg, ok=False, action="abort" if _rt.is_cancelled() else "chat")
                         err_done["synced_count"] = synced_count
                         bridge.put_nowait(("done", err_done))
                     except _queue.Full:
@@ -2740,6 +2882,34 @@ def create_app(
         if auth_error:
             return auth_error
         return jsonify({"builds": builds.list_builds()})
+
+    @app.route("/builds/clear", methods=["POST"])
+    def builds_clear_route():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        body = request.get_json(silent=True)
+        if body is not None and not isinstance(body, dict):
+            return jsonify({"ok": False, "error": "expected JSON object"}), 400
+        keep_latest = bool((body or {}).get("keep_latest", False))
+        try:
+            res = builds.clear_builds(keep_latest=keep_latest)
+        except builds.BuildValidationError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        return jsonify(res)
+
+    @app.route("/builds/<path:build_id>", methods=["DELETE"])
+    def builds_delete_route(build_id: str):
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        try:
+            res = builds.delete_build(build_id)
+        except builds.BuildValidationError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+        except builds.BuildNotFoundError as e:
+            return jsonify({"ok": False, "error": str(e)}), 404
+        return jsonify(res)
 
     @app.route("/builds/<name>", methods=["GET"])
     def builds_download_route(name: str):

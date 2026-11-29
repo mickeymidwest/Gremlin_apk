@@ -261,8 +261,8 @@ def test_15_command_chat_override_and_deep_enforce_rails(tmp_path, monkeypatch):
     assert "<think>" not in r_chat["answer"] and "hidden" not in r_chat["answer"]
     assert secret not in r_chat["answer"]
 
-    # 2. /override strips <think>, scrubs secret, and flags fabricated tool/search claims
-    r_ov = asyncio.run(commands.dispatch("/override tell me straight", ctx))
+    # 2. /raw (legacy unfiltered override channel) strips <think>, scrubs secret, and flags fabricated tool/search claims
+    r_ov = asyncio.run(commands.dispatch("/raw tell me straight", ctx))
     assert r_ov["ok"] is True
     assert "<think>" not in r_ov["answer"] and "hidden" not in r_ov["answer"]
     assert secret not in r_ov["answer"]

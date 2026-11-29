@@ -762,20 +762,18 @@ def verify_step_sync(
         env["PATH"] = str(Path(py_bin).parent) + os.pathsep + "/usr/bin:/bin"
         env["PYTHONPATH"] = wt + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        from . import bwrap_sandbox as _bs, desktop_heavy as _dh
+        from . import bwrap_sandbox as _bs, desktop_heavy as _dh, runtime_control as _rt
         run_parsed_cmd = parsed_cmd
         if _dh.in_heavy_job():
             _dh.wait_for_foreground_idle()
             run_parsed_cmd = _dh.throttled_argv(parsed_cmd)
-        proc = subprocess.run(
+        proc = _rt.run_cancellable(
             run_parsed_cmd,
             shell=False,
             cwd=wt,
             env=env,
-            capture_output=True,
-            text=True,
             timeout=timeout,
-            stdin=subprocess.DEVNULL,
+            label=cmd[:48],
             preexec_fn=_bs._limits(2048, max(10, int(timeout))),
         )
         out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
@@ -1067,14 +1065,14 @@ def _test_project_step_sync(
             return False, fails
 
         if run_tests:
-            from . import desktop_heavy as _dh
+            from . import desktop_heavy as _dh, runtime_control as _rt
             cmd = [py, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
             if test_filter:
                 cmd += ["-k", test_filter]
             if _dh.in_heavy_job():
                 _dh.wait_for_foreground_idle()
                 cmd = _dh.throttled_argv(cmd)
-            t = subprocess.run(cmd, cwd=wt, capture_output=True, text=True, timeout=timeout)
+            t = _rt.run_cancellable(cmd, cwd=wt, timeout=timeout, label="pytest")
             # Exit code 5 means no tests exist in the project yet (not a failure)
             if t.returncode not in (0, 5):
                 out = ((t.stdout or "") + "\n" + (t.stderr or "")).strip()
@@ -1369,8 +1367,15 @@ async def run_build_loop(
     total_steps = len(planned_steps)
     fixer_model = model_names[0] if model_names else teacher_model
 
+    from . import runtime_control as _rt
+    _rt_epoch = _rt.current_epoch()
     # 2. ONE STEP AT A TIME
     for idx, step in enumerate(planned_steps):
+        if _rt.is_cancelled(_rt_epoch):
+            outcomes.append(StepOutcome(step=step, status="skipped", error="Aborted by /override end."))
+            stopped_on_red = True
+            halted_at_step = halted_at_step or step.index
+            continue
         if stopped_on_red:
             outcomes.append(StepOutcome(step=step, status="skipped", error="skipped due to earlier red step"))
             continue
@@ -1547,6 +1552,12 @@ async def run_build_loop(
         step_patch = ""
 
         for attempt_num in range(1, max_step_retries + 1):
+            if _rt.is_cancelled(_rt_epoch):
+                last_error = "Aborted by /override end."
+                outcome.error = last_error
+                stopped_on_red = True
+                halted_at_step = step.index
+                break
             step_files_dict = None
             step_patch = ""
             if not (current_proposal or "").strip():

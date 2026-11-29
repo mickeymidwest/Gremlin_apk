@@ -116,4 +116,5 @@ data/rea_uploads/
 data/magic/*.db*
 data/magic/battle_digests.jsonl
 data/magic/zoids_scheduler.json
+data/skills/.trash/
 .magic/
