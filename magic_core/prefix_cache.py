@@ -17,6 +17,8 @@ from typing import Any, Optional
 
 MIN_PREFIX_CHARS = 256
 _DEFAULT_CAP_MB = 1024
+_LARGE_RAM_CAP_MB = 3072          # >=24GB-RAM boxes (MAGIC_PREFIX_CACHE_MB overrides)
+_LARGE_RAM_TOTAL_MB = 24 * 1024   # same >=24GB line as cpu_backend's resident cap
 _SINGLE_ENTRY_MAX_FRACTION = 0.60
 
 
@@ -43,10 +45,26 @@ def is_enabled() -> bool:
     return _free_ram_mb() >= 16000.0
 
 
+def _total_ram_mb() -> float:
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return float(int(line.split()[1]) // 1024)
+    except Exception:
+        pass
+    return 0.0
+
+
+def default_cap_mb() -> int:
+    """3 GB of prefix checkpoints on >=24GB boxes (the 31GiB desktop), 1 GB below."""
+    return _LARGE_RAM_CAP_MB if _total_ram_mb() >= _LARGE_RAM_TOTAL_MB else _DEFAULT_CAP_MB
+
+
 def cap_mb() -> int:
     raw = os.environ.get("MAGIC_PREFIX_CACHE_MB")
     if raw is None:
-        return _DEFAULT_CAP_MB
+        return default_cap_mb()
     try:
         return max(0, int(raw))
     except ValueError:

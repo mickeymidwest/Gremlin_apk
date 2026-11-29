@@ -14,9 +14,10 @@ thrash or delete anything**. Read `CALIBRATION.md` and `GEMINI.md` too.
 2. **Edit files in place with small, targeted changes.** Never regenerate a whole
    file from memory.
 3. **Heavy work (`/build`, `/fix`, the full pytest suite, gradle) must go through
-   `scripts/heavy.sh`**, which STOPS the magic daemon, runs, and restarts it —
-   because the box has only **7.5 GB RAM** and a resident model (~5 GB) + heavy
-   work swap-thrashes. Never run two heavy commands at once (heavy.sh holds a lock).
+   `scripts/heavy.sh`.** The box is now **31 GiB RAM** (upgraded from 7.5 GB) +
+   8 GB VRAM: heavy.sh runs in *live* mode (daemon untouched) when MemAvailable
+   ≥ 4 GiB, and falls back to stopping/restarting the daemon for GPU jobs or low
+   RAM. Never run two heavy commands at once (heavy.sh holds a lock).
 4. **SSH heredocs break** on triple-quoted strings, parens, and backticks. Write a
    patch script to a local file and `scp` it to the box, then run it — do NOT pipe
    complex Python/edits through `ssh '...'`.

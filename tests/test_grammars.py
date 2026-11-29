@@ -146,3 +146,56 @@ def test_backendmodel_threads_grammar_to_backend():
     m = BackendModel(_Rec())
     m.complete([{"role": "user", "content": "hi"}], grammar=grammars.JSON_OBJECT)
     assert _Rec.last["grammar"] is grammars.JSON_OBJECT
+
+
+def test_react_tools_synced_with_shell_toolhost():
+    from magic_core.magic.toolhost import ShellToolHost
+
+    expected = set(ShellToolHost.TOOLS.keys())
+    actual = set(grammars.get_react_tools())
+    assert expected == actual
+    for required in ("multi_edit", "read_files", "find_symbol", "find_callers", "git_diff", "revert_to_best"):
+        assert required in actual
+        assert f'"{required}"' in grammars.react_turn_grammar(allow_think=False)
+    # Also verify forge_tool and forged_* tools are accepted when passed in toolhost.allowed
+    g_forged = grammars.react_turn_grammar(list(actual) + ["forge_tool", "forged_helper"], allow_think=False)
+    assert '"forge_tool"' in g_forged
+    assert '"forged_helper"' in g_forged
+
+
+def test_react_turn_grammar_allow_think_toggle():
+    g_no_think = grammars.react_turn_grammar(allow_think=False)
+    g_think = grammars.react_turn_grammar(allow_think=True)
+    assert "root    ::= ws turn" in g_no_think
+    assert "<think>" not in g_no_think
+    assert "<think>" in g_think
+    if not grammars_unavailable:
+        assert type(grammars.compile(g_no_think)).__name__ == "LlamaGrammar"
+        assert type(grammars.compile(g_think)).__name__ == "LlamaGrammar"
+
+
+@pytest.mark.skipif(grammars_unavailable, reason="llama_cpp not installed")
+def test_gemma4_backend_drops_think_gbnf_when_thinking_enabled(monkeypatch):
+    captured = {}
+
+    def _ctor(**kwargs):
+        captured["llm"] = _FakeLlm(**kwargs)
+        return captured["llm"]
+
+    monkeypatch.setattr(backend_mod, "Llama", _ctor)
+    be = backend_mod.LlamaCppBackend(
+        ModelInfo(name="gemma4-26b-a4b", kind="local_gguf"),
+        model_path="/fake/gemma4.gguf",
+        chat_format="gemma4",
+    )
+
+    # When grammar includes <think> and Gemma 4 thinking is active (" /think"), drop grammar
+    g_think = grammars.react_turn_grammar(allow_think=True)
+    asyncio.run(be.generate("fix bug /think", system="You are an agent.", grammar=g_think))
+    assert "grammar" not in captured["llm"].chat_calls[-1]
+
+    # When allow_think=False (no <think> rule) and thinking disabled, keep grammar
+    g_no_think = grammars.react_turn_grammar(allow_think=False)
+    asyncio.run(be.generate("fix bug", system="You are an agent.", grammar=g_no_think))
+    assert "grammar" in captured["llm"].chat_calls[-1]
+

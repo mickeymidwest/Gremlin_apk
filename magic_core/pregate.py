@@ -524,8 +524,10 @@ def run_pregate_sync(patch: str, root: str, *, run_tests: bool = True,
             fails.append("patch adds elided/placeholder code instead of the real thing: " + _el)
 
         # (3) full test suite on the patched tree (only if it compiles).
-        # CALIBRATION.md §1: 7.5GB box + a resident model (~5GB) means the full
-        # suite swap-thrashes. If RAM is tight, BLOCK (don't thrash, don't skip
+        # CALIBRATION.md §1: on the old 7.5GB box a resident model (~5GB) + the
+        # full suite swap-thrashed; on the 31GiB box the same floor
+        # (min_test_ram_mb) still guards a Gemma/30B MoE holding RAM. If RAM is
+        # tight, BLOCK (don't thrash, don't skip
         # silently) -- re-run from the CLI via scripts/heavy.sh with the daemon
         # stopped. With headroom, run at IDLE priority so the live daemon never
         # starves.

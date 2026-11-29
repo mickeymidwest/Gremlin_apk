@@ -16,8 +16,25 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
-# defaults tuned to this box (RTX 2070 Super 8GB, ~7.5GB RAM)
-MIN_RAM_GB = 0.9
+# Free-RAM floor for starting heavy work (battles, builds, benches, chat verify
+# loops). Scaled by detected MemTotal: the 31GiB desktop keeps a 2GB margin
+# (a resident MoE's mmap'd experts can be reclaimed fast, so less than that
+# means real pressure); smaller boxes keep the old 0.9GB floor tuned for the
+# ~7.5GB build. VRAM (RTX 2070 Super 8GB) is unchanged and gated elsewhere.
+def _total_ram_gb() -> Optional[float]:
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) / (1024 * 1024)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+_SMALL_BOX_MIN_RAM_GB = 0.9
+_LARGE_BOX_MIN_RAM_GB = 2.0
+MIN_RAM_GB = (_LARGE_BOX_MIN_RAM_GB if (_total_ram_gb() or 0.0) >= 24
+              else _SMALL_BOX_MIN_RAM_GB)
 MIN_DISK_GB = 3.0
 
 

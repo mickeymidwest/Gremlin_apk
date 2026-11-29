@@ -7,7 +7,8 @@
 
 hard_gates:
   pregate:
-    # Minimum available RAM (MB) required before running full test suite (override: MAGIC_PREGATE_MIN_RAM_MB)
+    # Minimum available RAM (MB) required before running full test suite (override: MAGIC_PREGATE_MIN_RAM_MB).
+    # A floor, not a budget: kept at 3000 on the 31GiB box (it only trips under real pressure).
     min_test_ram_mb: 3000
     test_timeout_s: 1200
     # Self-edits, /fix, and /build passes are blocked from modifying any path here.

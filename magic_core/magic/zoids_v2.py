@@ -5,6 +5,7 @@ bounded skill distillation, and Morning Battle Digests.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -27,7 +28,7 @@ from .types import BattleResult, Fact, Score, Skill, Task, Transcript
 from . import verdict as _verdict_mod
 
 DEFAULT_MAX_ATTEMPTS = 3
-DEFAULT_BOUT_TIMEOUT_S = 120.0
+DEFAULT_BOUT_TIMEOUT_S = 180.0
 DEFAULT_REPEAT_ERROR_LIMIT = 2
 DEFAULT_MAX_BOUTS = 8
 DEFAULT_MAX_WALL_MINUTES = 90.0
@@ -368,6 +369,8 @@ def update_scheduler_target(
     score: float,
     passed: bool,
     round_idx: int,
+    trip_reason: str = "",
+    last_error: str = "",
     now: Optional[float] = None,
 ) -> dict[str, Any]:
     """Update spaced-repetition & failure stats after a bout completes."""
@@ -385,10 +388,14 @@ def update_scheduler_target(
         mastered_streak = int(entry.get("mastered_streak") or 0) + (1 if consec_wins >= 2 else 0)
         cooldown_rounds = min(8, 2 ** min(mastered_streak, 3)) if consec_wins >= 2 else 0
         cooldown_until = int(round_idx) + cooldown_rounds
+        stored_trip = ""
+        stored_err = ""
     else:
         consec_wins = 0
         mastered_streak = 0
         cooldown_until = 0
+        stored_trip = str(trip_reason or "").strip()
+        stored_err = str(last_error or "").strip()[-500:]
 
     entry.update({
         "category": category,
@@ -399,6 +406,8 @@ def update_scheduler_target(
         "consecutive_wins": consec_wins,
         "mastered_streak": mastered_streak,
         "cooldown_until_round": cooldown_until,
+        "last_trip_reason": stored_trip,
+        "last_error": stored_err,
         "last_attempted_at": float(time.time() if now is None else now),
     })
     targets_map[name] = entry
@@ -699,6 +708,21 @@ def distill_verified_repair_skill(
 # Tiered bout runner: Attempt 1 think=False -> Attempt 2+ think=True
 # ---------------------------------------------------------------------------
 
+@contextmanager
+def _headless_battle_env():
+    """Fail-fast on interactive `action='ask'` HITL hooks inside unattended battles
+    without altering live `magic.service` approval behavior outside the bout."""
+    prev = os.environ.get("MAGIC_APPROVAL_HEADLESS_DENY")
+    os.environ["MAGIC_APPROVAL_HEADLESS_DENY"] = "1"
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("MAGIC_APPROVAL_HEADLESS_DENY", None)
+        else:
+            os.environ["MAGIC_APPROVAL_HEADLESS_DENY"] = prev
+
+
 @dataclass
 class BoutReport:
     target_name: str
@@ -718,7 +742,10 @@ class BoutReport:
     r5_prefix_hits: int = 0
     r5_cached_tokens: int = 0
     attempt_think_flags: list[bool] = field(default_factory=list)
+    think_flags: list[bool] = field(default_factory=list)
     elapsed_s: float = 0.0
+    compact_error: str = ""
+    unclear_turns: int = 0
 
 
 def run_tiered_bout(
@@ -757,6 +784,7 @@ def run_tiered_bout(
     last_transcript: Optional[Transcript] = None
     total_r5_hits = 0
     max_r5_tokens = 0
+    total_unclear_turns = 0
     think_flags: list[bool] = []
     passed = False
     first_try = False
@@ -767,7 +795,7 @@ def run_tiered_bout(
     t0 = time.monotonic()
 
     try:
-        with desktop_heavy.heavy_scope():
+        with desktop_heavy.heavy_scope(), _headless_battle_env():
             for attempt in range(1, max_attempts + 1):
                 ok_to_run, trip_why = breaker.check_before_attempt()
                 if not ok_to_run:
@@ -814,6 +842,7 @@ def run_tiered_bout(
                 tmeta = getattr(transcript, "_telemetry", {}) or {}
                 total_r5_hits += int(tmeta.get("prefix_cache_hits") or 0)
                 max_r5_tokens = max(max_r5_tokens, int(tmeta.get("prefix_cached_tokens") or 0))
+                total_unclear_turns += int(tmeta.get("unclear_turns") or 0)
 
                 outcome = verify_bout_workspace(
                     verifier, task, work, protect_glob=protect_glob, transcript=transcript,
@@ -876,6 +905,7 @@ def run_tiered_bout(
 
             final_score = float(last_outcome.score.value) if last_outcome else 0.0
             final_verdict = last_outcome.verdict_status if last_outcome else _verdict_mod.INCONCLUSIVE
+            bounded_err = "" if passed else ((last_outcome.compact_error if last_outcome else "") or "")[-500:]
             return BoutReport(
                 target_name=name,
                 category=cat,
@@ -893,8 +923,11 @@ def run_tiered_bout(
                 skill_distilled=distilled_name,
                 r5_prefix_hits=total_r5_hits,
                 r5_cached_tokens=max_r5_tokens,
-                attempt_think_flags=think_flags,
+                attempt_think_flags=list(think_flags),
+                think_flags=list(think_flags),
                 elapsed_s=round(time.monotonic() - t0, 2),
+                compact_error=bounded_err,
+                unclear_turns=total_unclear_turns,
             )
     finally:
         if sandbox_root is None:
@@ -1075,6 +1108,8 @@ def run_nightly_v2(
                 score=rep.score,
                 passed=rep.passed,
                 round_idx=round_idx,
+                trip_reason=rep.trip_reason,
+                last_error=rep.compact_error,
             )
             v_cur = sample_vram_used_mb()
             if v_cur is not None:
