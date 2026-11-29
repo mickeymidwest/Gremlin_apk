@@ -11,9 +11,17 @@ os.environ (leaking API keys/tokens) while running on the host filesystem
   * hard resource caps via setrlimit in a preexec: RLIMIT_AS (memory),
     RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_NOFILE -- so a forged tool can't exhaust
     the box's RAM (Mickey's "sandbox the RAM-critical area for memory control").
-    Written for the old 7.5GB box; the 512MB/1GB per-tool caps stay on the
+    Written for the old 7.5GB box; the 512MB per-tool cap stays on the
     31GiB box on purpose -- a forged tool never needs more, and the resident
     MoE experts + Hive own the rest.
+
+Sandboxed REA MCP tools (run_mcp_tool_sandboxed) are different: Node 26 and
+Java reserve far more ADDRESS SPACE than they use (V8 cage, JVM compressed
+class space), so an RLIMIT_AS cap of 1 GiB killed them at startup -- every
+target-executing REA tool was dead. They get a real memory cap instead: a
+cgroup `MemoryMax` scope (systemd-run --user --scope) sized by
+rea_resources.sandbox_mem_mb(), falling back to RLIMIT_DATA (counts heap /
+private writable memory, not reservations) when no user systemd is reachable.
 
 Falls back to a scrubbed-env + rlimits run (no bwrap) if bwrap is unavailable,
 so it degrades to at least as safe as the old path, never worse. Never raises.
@@ -41,6 +49,54 @@ def _limits(mem_mb: int, cpu_s: int):
         except Exception:
             pass
     return _apply
+
+
+def _mcp_limits(cpu_s: int, data_mb: int = 0):
+    """preexec for a sandboxed MCP server: CPU / file-size / fd caps, and --
+    only when no cgroup scope is available -- an RLIMIT_DATA memory cap.
+    Deliberately NO RLIMIT_AS (see module doc)."""
+    def _apply():
+        try:
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s + 2))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (256 * 1024 * 1024, 256 * 1024 * 1024))
+            resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024))
+            if data_mb > 0:
+                b = int(data_mb) * 1024 * 1024
+                resource.setrlimit(resource.RLIMIT_DATA, (b, b))
+            os.setsid()
+        except Exception:
+            pass
+    return _apply
+
+
+_SCOPE_OK: "bool | None" = None
+
+
+def cgroup_scope_available() -> bool:
+    """True if `systemd-run --user --scope` can place a process in a
+    memory-capped transient scope (probed once)."""
+    global _SCOPE_OK
+    if _SCOPE_OK is None:
+        ok = False
+        if shutil.which("systemd-run"):
+            try:
+                ok = subprocess.run(
+                    ["systemd-run", "--user", "--scope", "-q", "--collect",
+                     "-p", "MemoryMax=64M", "true"],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+                ).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                ok = False
+        _SCOPE_OK = ok
+    return _SCOPE_OK
+
+
+def memory_scope_prefix(mem_mb: int) -> list:
+    """argv prefix running a command inside a transient cgroup scope with a
+    hard memory cap and no swap escape. systemd-run --scope execs the command
+    in place, so its stdin/stdout pipes are the caller's."""
+    return ["systemd-run", "--user", "--scope", "-q", "--collect",
+            "-p", f"MemoryMax={int(mem_mb)}M", "-p", "MemorySwapMax=0", "--"]
 
 
 _SCRUBBED_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8",
@@ -148,6 +204,16 @@ def is_dynamic_exec_tool(tool: "dict | str") -> bool:
     return False
 
 
+# Launch knobs forwarded into the sandbox. REA_GHIDRA_CHECKPOINT_DIR is NOT:
+# the sandbox has no writable bind for it, and a target-executing session must
+# never write into the host's persistent Ghidra checkpoints.
+_SANDBOX_ENV_KEYS = (
+    "PATH", "REA_JADX_MCP_JAR", "REA_WABT_BIN_DIRECTORY", "GHIDRA_INSTALL_DIR", "JAVA_HOME",
+    "GHIDRA_HEADLESS_MAXMEM", "REA_JADX_HEAP_MIB", "REA_JADX_ACTIVE_PROCESSOR_COUNT",
+    "REA_JADX_OPERATION_TIMEOUT_MS",
+)
+
+
 def wrap_bwrap_command(
     argv: list[str],
     *,
@@ -161,10 +227,12 @@ def wrap_bwrap_command(
     Raises RuntimeError when require_bwrap=True and bwrap is unavailable."""
     safe_env = dict(_SCRUBBED_ENV)
     if env:
-        for k in ("PATH", "REA_JADX_MCP_JAR", "REA_WABT_BIN_DIRECTORY", "GHIDRA_INSTALL_DIR", "JAVA_HOME"):
+        for k in _SANDBOX_ENV_KEYS:
             if k in env and env[k]:
                 safe_env[k] = str(env[k])
-    safe_env["NODE_OPTIONS"] = f"--max-old-space-size={int(mem_mb)}"
+    # V8 heap below the cgroup cap so Node fails with a clean OOM error
+    # before the kernel OOM-kills the whole scope.
+    safe_env["NODE_OPTIONS"] = f"--max-old-space-size={max(512, int(mem_mb) * 3 // 4)}"
 
     if not HAVE_BWRAP:
         if require_bwrap:
@@ -232,12 +300,17 @@ def run_mcp_tool_sandboxed(
     arguments: dict,
     *,
     timeout: float = 60.0,
-    mem_mb: int = 1024,
+    mem_mb: "int | None" = None,
 ) -> dict:
     """Execute a dynamic/target-executing MCP tool inside an isolated bubblewrap
     sandbox so reverse-engineering an untrusted binary cannot touch the host
-    filesystem, network, or secrets. Fails closed if bwrap is unavailable."""
-    from .mcp_client import MCPClient
+    filesystem, network, or secrets. Fails closed if bwrap is unavailable.
+    Memory is capped by a cgroup scope (RLIMIT_DATA fallback), sized from the
+    host's free RAM unless `mem_mb` is given."""
+    from . import mcp_client as _mc, rea_resources
+    MCPClient = _mc.MCPClient
+    if mem_mb is None:
+        mem_mb = rea_resources.sandbox_mem_mb(spec)
 
     if not HAVE_BWRAP:
         return {
@@ -258,6 +331,18 @@ def run_mcp_tool_sandboxed(
         mem_mb=mem_mb,
         require_bwrap=True,
     )
+    use_scope = cgroup_scope_available()
+    if use_scope:
+        wrapped_argv = memory_scope_prefix(mem_mb) + wrapped_argv
+        # systemd-run reaches the user manager over its runtime dir
+        rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        safe_env = {**safe_env, "XDG_RUNTIME_DIR": rt}
+        dbus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+        if dbus:
+            safe_env["DBUS_SESSION_BUS_ADDRESS"] = dbus
+    # CPU seconds are summed across threads: a JVM/Node tool on 4 cores burns
+    # them ~4x faster than wall time.
+    cpu_s = max(10, int(timeout)) * 4
     client = MCPClient(
         wrapped_argv[0],
         wrapped_argv[1:],
@@ -265,7 +350,7 @@ def run_mcp_tool_sandboxed(
         cwd="/tmp",
         timeout=timeout,
         name=f"{spec.get('name', 'mcp')}-sandbox",
-        preexec_fn=_limits(mem_mb, max(10, int(timeout))),
+        preexec_fn=_mcp_limits(cpu_s, 0 if use_scope else mem_mb),
         inherit_env=False,
     )
     if not client.start():

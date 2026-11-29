@@ -9,6 +9,14 @@ as `mcp_<server>_<tool>`. By default an MCP tool is treated as mutating (it gets
 the confirmation gate, since a server can do anything); mark a server
 "read_only": true to register its tools without that gate.
 
+Per-call deadlines: `timeout` is the server's base deadline; REA tools get
+tiered deadlines (Ghidra / JADX / whole-program passes, see rea_resources)
+and an optional `"tool_timeouts": {"<tool>": seconds}` overrides any tool. A
+call that overruns is cancelled -- the server itself stays up (mcp_client).
+The REA server is launched with a RAM-aware profile (Ghidra / JADX heap, JADX
+CPUs + operation timeout, persistent Ghidra checkpoints); anything set in the
+spec's own `env` wins.
+
 No servers configured -> no-op. A server that fails to start is skipped, never
 fatal. shutdown() stops them (call on server teardown).
 """
@@ -21,7 +29,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
-from . import bwrap_sandbox
+from . import bwrap_sandbox, rea_resources
 from .mcp_client import MCPClient
 from . import tools as tools_mod
 
@@ -50,13 +58,16 @@ def register_all(root: str, *, registry=None) -> int:
         if name in _CLIENTS and _CLIENTS[name].alive:
             continue
         timeout = float(spec.get("timeout", 20.0) or 20.0)
+        spec = dict(spec)
+        if rea_resources.is_rea_spec(spec):
+            spec["env"] = rea_resources.launch_env(root, spec)
         client = MCPClient(spec.get("command", ""), spec.get("args", []),
                            env=spec.get("env"), cwd=spec.get("cwd"),
                            timeout=timeout, name=name)
         if not client.start():
             continue
         _CLIENTS[name] = client
-        _SPECS[name] = dict(spec)
+        _SPECS[name] = spec
         cap = "read_only" if spec.get("read_only") else "mutates_external"
         for tool in client.list_tools():
             try:
@@ -104,9 +115,11 @@ def _invoke_mcp_tool(
     """Invoke an MCP tool synchronously, staging single-file JS inputs when
     needed and isolating dynamic target-executing tools inside bwrap."""
     args = _normalize_args(tool_name, schema, raw_args)
+    deadline = rea_resources.tool_timeout(
+        tool_name, spec if spec else {"timeout": getattr(client, "timeout", 20.0)})
     if sandboxed and spec:
         return bwrap_sandbox.run_mcp_tool_sandboxed(
-            spec, tool_name, args, timeout=client.timeout
+            spec, tool_name, args, timeout=deadline
         )
     if tool_name == "analyze_javascript_application":
         inp = str(args.get("input_path") or "").strip()
@@ -119,8 +132,8 @@ def _invoke_mcp_tool(
                     staged_args = dict(args)
                     staged_args["input_path"] = str(Path(td).resolve())
                     staged_args.setdefault("source_paths", [p.name])
-                    return client.call_tool(tool_name, staged_args)
-    return client.call_tool(tool_name, args)
+                    return client.call_tool(tool_name, staged_args, timeout=deadline)
+    return client.call_tool(tool_name, args, timeout=deadline)
 
 
 def _register_one(registry, server_name: str, client: MCPClient, tool: dict,
