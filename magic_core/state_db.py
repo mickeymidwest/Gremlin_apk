@@ -357,6 +357,12 @@ class StateDB:
             from .cloud_assist import validate_config as _cc_validate
             updates["cloud_coding_config"] = _cc_validate(patch["cloud_coding_config"])
 
+        if "zoids_schedule_enabled" in patch:
+            updates["zoids_schedule_enabled"] = bool(patch["zoids_schedule_enabled"])
+
+        if "last_user_chat_ts" in patch and patch["last_user_chat_ts"] is not None:
+            updates["last_user_chat_ts"] = float(patch["last_user_chat_ts"])
+
         if "battles_pause" in patch and isinstance(patch["battles_pause"], dict):
             bp = patch["battles_pause"]
             updates["battles_pause"] = {
@@ -1362,6 +1368,34 @@ class StateDB:
             }
         self.save_controls_patch({"battles_pause": payload})
         return self.get_battles_pause(now=cur_now)
+
+    # ---------------------------------------- Zoids schedule + chat guard
+
+    def get_zoids_schedule_enabled(self) -> bool:
+        """Auto 4 AM schedule toggle (default ON when never set)."""
+        v = self.load_controls_state().get("zoids_schedule_enabled")
+        return True if v is None else bool(v)
+
+    def set_zoids_schedule_enabled(self, enabled: bool) -> bool:
+        """Turning the schedule ON also lifts an indefinite app pause (the old
+        "Paused" pill), so the one switch is the single source of truth; a
+        one-off "Skip 24h" is left alone."""
+        self.save_controls_patch({"zoids_schedule_enabled": bool(enabled)})
+        if enabled and self.get_battles_pause().get("mode") == "paused":
+            self.set_battles_pause("active")
+        return self.get_zoids_schedule_enabled()
+
+    def get_last_user_chat_ts(self) -> Optional[float]:
+        v = self.load_controls_state().get("last_user_chat_ts")
+        try:
+            return float(v) if v is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def note_user_chat(self, ts: Optional[float] = None) -> float:
+        cur = float(time.time() if ts is None else ts)
+        self.save_controls_patch({"last_user_chat_ts": cur})
+        return cur
 
     def stats(self) -> dict[str, Any]:
         with self._read_conn() as conn:

@@ -3,6 +3,8 @@ package com.gremlin.app
 import android.content.Intent
 import android.content.SharedPreferences
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.view.Gravity
@@ -39,15 +41,27 @@ class SettingsActivity : AppCompatActivity() {
     private var testTts: TextToSpeech? = null
     private var refreshBattlesUiFn: (() -> Unit)? = null
     private var refreshCloudUiFn: (() -> Unit)? = null
+    // Live Zoids battle polling (~5s) only while Settings is visible.
+    private val zoidsPollHandler = Handler(Looper.getMainLooper())
+    private var zoidsPollTick: Runnable? = null
+    private var settingsVisible = false
 
     override fun onResume() {
         super.onResume()
+        settingsVisible = true
         refreshBattlesUiFn?.invoke()
         refreshCloudUiFn?.invoke()
     }
 
+    override fun onPause() {
+        super.onPause()
+        settingsVisible = false
+        zoidsPollTick?.let { zoidsPollHandler.removeCallbacks(it) }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        zoidsPollTick?.let { zoidsPollHandler.removeCallbacks(it) }
         testTts?.shutdown()
     }
 
@@ -885,87 +899,165 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun setUpBattlesAndSkillsCard(prefs: SharedPreferences) {
         val digestLabel = findViewById<TextView>(R.id.battles_digest_label)
-        val activeBtn = findViewById<Button>(R.id.battles_mode_active)
+        val scheduleSwitch = findViewById<SwitchMaterial>(R.id.battles_schedule_switch)
+        val scheduleSubtitle = findViewById<TextView>(R.id.battles_schedule_subtitle)
         val skipBtn = findViewById<Button>(R.id.battles_mode_skip)
-        val pausedBtn = findViewById<Button>(R.id.battles_mode_paused)
+        val startStopBtn = findViewById<Button>(R.id.battles_start_stop)
+        val liveStatus = findViewById<TextView>(R.id.battles_live_status)
         val manageBtn = findViewById<Button>(R.id.open_skills_manager_button)
-        val modeButtons = listOf(activeBtn, skipBtn, pausedBtn)
         val client = MagicClient(prefs, applicationContext)
+        var running = false
+        var skipActive = false
+        var suppressSwitch = false
 
-        fun styleModes(activeBtnNow: Button) {
-            modeButtons.forEach { btn ->
-                val sel = btn === activeBtnNow
-                btn.setBackgroundResource(if (sel) R.drawable.bg_btn_primary else R.drawable.bg_btn)
-                btn.isSelected = sel   // dark text on the cyan fill (res/color/pill_text.xml)
-                btn.alpha = if (sel) 1.0f else 0.72f
-            }
+        fun styleSkip(active: Boolean) {
+            skipActive = active
+            skipBtn.setBackgroundResource(if (active) R.drawable.bg_btn_primary else R.drawable.bg_btn)
+            skipBtn.isSelected = active   // dark text on the cyan fill (res/color/pill_text.xml)
+            skipBtn.alpha = if (active) 1.0f else 0.82f
         }
 
-        fun renderBattleStatus(st: BattleStatusSnapshot) {
-            val active = when (st.mode) {
-                "skip_tonight" -> skipBtn
-                "paused" -> pausedBtn
-                else -> activeBtn
-            }
-            styleModes(active)
-            val stateLine = when (st.mode) {
-                "skip_tonight" -> "Skipping until ${st.pausedUntil ?: "24h"}"
-                "paused" -> "Paused indefinitely"
-                else -> "Active (nightly idle-guarded)"
-            }
-            val runSummary = if (st.boutsAttempted > 0) {
-                val pct = ((st.passRate ?: 0.0) * 100.0).roundToInt()
-                "Last run: ${st.boutsPassed}/${st.boutsAttempted} passed ($pct%) · ${st.verifiedExemplars} exemplars"
+        fun styleStartStop(isRunning: Boolean, stopping: Boolean) {
+            running = isRunning
+            if (isRunning) {
+                startStopBtn.text = if (stopping) "Stopping\u2026" else "Stop Battle"
+                startStopBtn.setBackgroundResource(R.drawable.bg_btn_danger)   // red, light text
+                startStopBtn.setTextColor(getColor(R.color.magic_text_primary))
             } else {
-                "Last run: none yet · ${st.verifiedExemplars} exemplars"
+                startStopBtn.text = "Start Battle Now"
+                startStopBtn.setBackgroundResource(R.drawable.bg_btn_primary)  // cyan, dark text
+                startStopBtn.setTextColor(getColor(R.color.magic_bg))
             }
-            digestLabel.text = "$stateLine\n$runSummary"
+            startStopBtn.isEnabled = !stopping
         }
+
+        fun renderDigest(st: BattleStatusSnapshot) {
+            digestLabel.text = if (st.boutsAttempted > 0) {
+                val pct = ((st.passRate ?: 0.0) * 100.0).roundToInt()
+                "Last run: ${st.boutsPassed}/${st.boutsAttempted} passed ($pct%) \u00b7 ${st.verifiedExemplars} exemplars"
+            } else {
+                "Last run: none yet \u00b7 ${st.verifiedExemplars} exemplars"
+            }
+        }
+
+        fun schedulePoll(isRunning: Boolean, poll: () -> Unit) {
+            zoidsPollTick?.let { zoidsPollHandler.removeCallbacks(it) }
+            if (!isRunning || !settingsVisible) return
+            val tick = Runnable { if (settingsVisible) poll() }
+            zoidsPollTick = tick
+            zoidsPollHandler.postDelayed(tick, 5_000L)
+        }
+
+        lateinit var pollLive: () -> Unit
+
+        fun renderLive(st: ZoidsLiveStatus) {
+            suppressSwitch = true
+            scheduleSwitch.isChecked = st.scheduleEnabled
+            suppressSwitch = false
+            scheduleSubtitle.text = ZoidsJsonParser.scheduleSubtitle(st)
+            styleSkip(st.pauseMode == "skip_tonight")
+            styleStartStop(st.running, st.stopRequested)
+            liveStatus.text = ZoidsJsonParser.liveStatusLine(st)
+            schedulePoll(st.running, pollLive)
+        }
+
+        pollLive = {
+            Thread {
+                val (st, _) = client.getZoidsStatus()
+                runOnUiThread { st?.let { renderLive(it) } ?: schedulePoll(running, pollLive) }
+            }.start()
+        }
+
+        val controls = listOf<View>(scheduleSwitch, skipBtn, startStopBtn)
 
         fun refreshAll() {
             if (creds(prefs) == null) {
                 digestLabel.text = "Pair with a desktop to manage Zoids battles & skill cards."
-                modeButtons.forEach { it.isEnabled = false }
+                liveStatus.text = "Not paired"
+                controls.forEach { it.isEnabled = false }
                 manageBtn.text = "Manage Skill Cards"
                 return
             }
-            modeButtons.forEach { it.isEnabled = true }
+            controls.forEach { it.isEnabled = true }
             Thread {
+                val (live, _) = client.getZoidsStatus()
                 val (bst, _) = client.getBattleStatus()
                 val (sk, _) = client.getSkills(status = "all", query = "")
                 runOnUiThread {
-                    bst?.let { renderBattleStatus(it) }
+                    live?.let { renderLive(it) }
+                    bst?.let { renderDigest(it) }
                     sk?.let {
                         val c = it.counts
-                        manageBtn.text = "Manage Skill Cards · ${c.passed} Passed · ${c.failed} Failed · ${c.draft} Draft"
+                        manageBtn.text = "Manage Skill Cards \u00b7 ${c.passed} Passed \u00b7 ${c.failed} Failed \u00b7 ${c.draft} Draft"
                     }
                 }
             }.start()
         }
 
-        fun applyMode(mode: String) {
+        fun requirePaired(): Boolean {
             if (creds(prefs) == null) {
                 Toast.makeText(this, "Pair with a desktop first", Toast.LENGTH_SHORT).show()
-                return
+                return false
             }
-            modeButtons.forEach { it.isEnabled = false }
+            return true
+        }
+
+        scheduleSwitch.setOnCheckedChangeListener { _, checked ->
+            if (suppressSwitch) return@setOnCheckedChangeListener
+            if (!requirePaired()) {
+                suppressSwitch = true; scheduleSwitch.isChecked = !checked; suppressSwitch = false
+                return@setOnCheckedChangeListener
+            }
+            scheduleSwitch.isEnabled = false
             Thread {
-                val (updated, err) = client.setBattlePause(mode)
+                val (st, err) = client.setZoidsSchedule(checked)
                 runOnUiThread {
-                    modeButtons.forEach { it.isEnabled = true }
-                    if (updated != null) {
-                        renderBattleStatus(updated)
-                        Toast.makeText(this, "Battles: ${updated.mode}", Toast.LENGTH_SHORT).show()
+                    scheduleSwitch.isEnabled = true
+                    if (st != null) {
+                        renderLive(st)
+                        Toast.makeText(this, if (st.scheduleEnabled) "Auto 4 AM schedule ON" else "Auto 4 AM schedule OFF",
+                            Toast.LENGTH_SHORT).show()
                     } else {
-                        Toast.makeText(this, err ?: "Failed to update pause state", Toast.LENGTH_SHORT).show()
+                        suppressSwitch = true; scheduleSwitch.isChecked = !checked; suppressSwitch = false
+                        Toast.makeText(this, err ?: "Couldn't change the schedule", Toast.LENGTH_SHORT).show()
                     }
                 }
             }.start()
         }
 
-        activeBtn.setOnClickListener { applyMode("active") }
-        skipBtn.setOnClickListener { applyMode("skip_tonight") }
-        pausedBtn.setOnClickListener { applyMode("paused") }
+        skipBtn.setOnClickListener {
+            if (!requirePaired()) return@setOnClickListener
+            skipBtn.isEnabled = false
+            val mode = if (skipActive) "active" else "skip_tonight"
+            Thread {
+                val (_, err) = client.setBattlePause(mode)
+                val (st, _) = client.getZoidsStatus()
+                runOnUiThread {
+                    skipBtn.isEnabled = true
+                    st?.let { renderLive(it) }
+                    if (err != null) Toast.makeText(this, err, Toast.LENGTH_SHORT).show()
+                }
+            }.start()
+        }
+
+        startStopBtn.setOnClickListener {
+            if (!requirePaired()) return@setOnClickListener
+            val stopping = running
+            startStopBtn.isEnabled = false
+            liveStatus.text = if (stopping) "Stopping battle\u2026" else "Unloading GPU models & starting battle\u2026"
+            Thread {
+                val (st, err) = if (stopping) client.stopZoidsBattle() else client.startZoidsBattle()
+                val fresh = st ?: client.getZoidsStatus().first
+                runOnUiThread {
+                    startStopBtn.isEnabled = true
+                    fresh?.let { renderLive(it) }
+                    if (err != null) Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+                    else Toast.makeText(this, if (stopping) "Battle stopped \u2014 chat is ready" else "Battle started \u2014 chat pauses until it ends",
+                        Toast.LENGTH_SHORT).show()
+                }
+            }.start()
+        }
+
         manageBtn.setOnClickListener {
             startActivity(Intent(this, SkillsActivity::class.java))
         }
