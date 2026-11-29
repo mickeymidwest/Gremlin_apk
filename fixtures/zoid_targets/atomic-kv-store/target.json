@@ -1,0 +1,9 @@
+{
+  "name": "atomic-kv-store",
+  "category": "pyarch",
+  "task_id": "atomickvstore",
+  "difficulty": "medium",
+  "step_budget": 18,
+  "max_tokens": 2560,
+  "prompt": "A crash-safe JSON key/value file (`kvstore.py`): atomic temp-file + os.replace writes in the same directory, 0o600 permissions, no temp files left behind on failure, and a locked read-modify-write update().\n\nFiles: `kvstore.py`. The tests (`test_kvstore.py`) are the spec -- each failing test pins down a real bug.\nFix the implementation (keep every public name and signature; do NOT edit test_* files), until `python -m pytest -q` is fully green.\nLoop: read the code + tests -> run pytest -> fix ONE failure -> rerun -> next failure. More than one bug is planted, possibly in different files."
+}

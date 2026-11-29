@@ -245,6 +245,21 @@ def rerank(
     return get_reranker().rerank(query, items, text_fn, top_k)
 
 
+def score(query: str, texts: Sequence[str]) -> Optional[list[float]]:
+    """Cross-encoder relevance scores for `texts`, or None when the reranker
+    is disabled / unavailable / fails (callers then fall back to lexical)."""
+    r = get_reranker()
+    q = (query or "").strip()
+    if not q or not texts or not r.is_enabled():
+        return None
+    try:
+        cap = r.max_chars()
+        out = r._score_texts(q, [(t or "")[:cap].strip() or " " for t in texts], r.model_name())
+        return [float(x) for x in out]
+    except Exception:
+        return None
+
+
 def stats() -> dict[str, Any]:
     return get_reranker().stats()
 

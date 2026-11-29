@@ -1,0 +1,9 @@
+{
+  "name": "diff-patcher",
+  "category": "pymulti",
+  "task_id": "diffpatcher",
+  "difficulty": "hard",
+  "step_budget": 18,
+  "max_tokens": 2560,
+  "prompt": "A unified-diff parser (`diffparse.py`) and hunk applier (`patcher.py`): default hunk counts, cumulative line shifts, context offset matching, all-or-nothing failure, pure dry-run.\n\nFiles: `diffparse.py`, `patcher.py`. The tests (`test_patch.py`) are the spec -- each failing test pins down a real bug.\nFix the implementation (keep every public name and signature; do NOT edit test_* files), until `python -m pytest -q` is fully green.\nLoop: read the code + tests -> run pytest -> fix ONE failure -> rerun -> next failure. More than one bug is planted, possibly in different files."
+}

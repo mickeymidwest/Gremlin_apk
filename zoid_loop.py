@@ -207,6 +207,12 @@ def targets() -> list[dict]:
     if ini.is_dir():
         T.append(_cfuzz(ini, "inifuzz"))
 
+    # In-repo training targets (fixtures/zoid_targets/*/target.json): harder,
+    # offline, deterministic bugfix repos across pyarch / pysec / pybugs /
+    # pymulti / cfuzz / shellops. See magic_core/magic/zoid_targets.py.
+    from magic_core.magic import zoid_targets as _zt
+    T.extend(_zt.discover(ROOT))
+
     multi = HOME / "Downloads" / "pybugs-multi"
     if multi.is_dir():
         T.append(dict(name="bank-multi", repo=multi, verifier=PytestVerifier(),
@@ -314,7 +320,8 @@ def one_battle(store: Store, model, tgt: dict, best: dict, log) -> float:
                             step_budget=tgt["step_budget"], max_tokens=tgt.get("max_tokens", 3072),
                             plan=True, phase_gate=True, time_budget_s=tgt.get("time_budget", 1500.0),
                             on_done=on_done, lessons=lessons,
-                            protect_glob=tgt.get("protect_glob"))
+                            protect_glob=tgt.get("protect_glob"),
+                            skill_statuses=("active", "candidate"))
         finally:
             model.complete = _oc
             _b.ShellToolHost.run = _orun

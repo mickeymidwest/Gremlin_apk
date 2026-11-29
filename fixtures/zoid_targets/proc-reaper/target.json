@@ -1,0 +1,9 @@
+{
+  "name": "proc-reaper",
+  "category": "shellops",
+  "task_id": "procreaper",
+  "difficulty": "hard",
+  "step_budget": 18,
+  "max_tokens": 2560,
+  "prompt": "A subprocess runner (`reaper.py`) with timeout, process-group SIGTERM -> grace -> SIGKILL escalation that also reaps grandchildren, and partial stdout capture.\n\nFiles: `reaper.py`. The tests (`test_reaper.py`) are the spec -- each failing test pins down a real bug.\nFix the implementation (keep every public name and signature; do NOT edit test_* files), until `python -m pytest -q` is fully green.\nLoop: read the code + tests -> run pytest -> fix ONE failure -> rerun -> next failure. More than one bug is planted, possibly in different files."
+}

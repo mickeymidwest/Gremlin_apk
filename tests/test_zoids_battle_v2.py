@@ -175,9 +175,19 @@ def test_tiered_thinking_toggle_and_static_r5_system_reuse(tmp_path):
     assert len(unique_systems) == 1
 
 
+def _git_fixed_work(work):
+    """A work dir like run_battle leaves it: magic-start baseline + the fix."""
+    import subprocess
+    for args in (["init", "-q"], ["add", "-A"], ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "start"],
+                 ["tag", "magic-start"]):
+        subprocess.run(["git", "-C", str(work), *args], check=True, capture_output=True)
+    (work / "mod.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    return work
+
+
 def test_lora_exemplar_harvesting_verified_only_and_deduplicated(tmp_path):
     root = tmp_path / "root"
-    work = _make_buggy_repo(tmp_path / "work")
+    work = _git_fixed_work(_make_buggy_repo(tmp_path / "work"))
     task = Task(id="add", prompt="Fix add in mod.py", verify_cmd="python -m pytest -q")
     tr = zoids_v2.Transcript(task_id="add", final_message="Fixed a + b.")
 

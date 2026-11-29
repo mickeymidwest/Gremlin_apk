@@ -18,6 +18,7 @@ import os
 import re
 import shlex
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
@@ -308,6 +309,28 @@ async def _build_android_new(spec: str, ctx: CommandContext) -> dict:
                 desktop_heavy.get_manager().release()
 
 
+def _record_fix_outcome(ctx, store, task, tr, score, diff: str, *, head: str = "") -> None:
+    """Close the learning loop for a real /fix run: credit/blame the Passed
+    cards that were injected, and on a VERIFIED pass (pytest 1.00) with a
+    non-empty diff save an uncapped `source="fix"` LoRA exemplar. Best-effort:
+    never changes the /fix result."""
+    won = score.value >= 0.999
+    try:
+        from . import lifecycle as _lc
+        _lc.record_injected_outcome(store, list(tr.skills_available or []), won, f"fix_{int(time.time())}")
+    except Exception:
+        pass
+    if not won:
+        return
+    try:
+        from .exemplar_harvest import save_coding_exemplar
+        save_coding_exemplar(ctx.project_root, source="fix", prompt=f"[fix] {task.prompt}", transcript=tr,
+                             diff=diff, verified_note=f"pytest {score.value:.2f} on a repo copy",
+                             head=head, tags=["fix"])
+    except Exception:
+        pass
+
+
 async def _fix(args: str, ctx: CommandContext) -> dict:
     """Run one Magic battle against a throwaway copy of the Magic repo,
     scored by the repo's own pytest. Returns the diff -- applying it is a
@@ -421,6 +444,7 @@ async def _fix(args: str, ctx: CommandContext) -> dict:
                 if score2.value > score.value:
                     tr, score, diff, _escalated = tr2, score2, diff2, True
             shutil.rmtree(work.parent, ignore_errors=True)
+            _record_fix_outcome(ctx, store, task, tr, score, diff, head=("qwen2.5-coder-14b" if _escalated else coder))
 
             return {
                 "ok": score.value >= 0.999,

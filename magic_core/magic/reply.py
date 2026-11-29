@@ -294,37 +294,15 @@ def _reply(answer: str, *, action: str = "chat", ok: bool = True,
 
 
 def _static_skills_block(root: str, limit: int | None = None) -> tuple[str, set[str]]:
-    """Message-independent top active skills placed in the static R5 prefix.
+    """Retired: always returns ``("", set())``.
 
-    Returns ``(formatted_block, included_skill_names)``. Changes only when
-    ``data/skills/`` changes on disk (automatically rolling R5's SHA-256 key).
+    It used to put the top-N cards by track record into the static R5 prefix of
+    EVERY chat turn, independent of the message -- in practice the same three
+    Android cards on "how do you like the RAM upgrade". Cards are now injected
+    only when they actually match the message (`_skills_block`). Kept so callers
+    and the R5 prefix layout stay unchanged (an empty block simply drops out).
     """
-    if os.environ.get("MAGIC_SAFE_MODE") == "1":
-        return "", set()
-    from .skill_retrieval import track_bonus
-    from .store import Store
-    try:
-        skills = [s for s in Store(root).read_skills() if s.status != "deprecated"]
-    except Exception:
-        return "", set()
-    if not skills:
-        return "", set()
-    cap = _SKILLS_LIMIT if limit is None else int(limit)
-    if cap <= 0:
-        return "", set()
-    ranked = sorted(
-        skills,
-        key=lambda s: (-track_bonus(s), s.name),
-    )[:cap]
-    lines = ["Core learned skill cards (use whichever fit):"]
-    names: set[str] = set()
-    for idx, s in enumerate(ranked):
-        names.add(s.name)
-        lines.append(f"- {s.name}: {s.purpose}")
-        if idx < _SKILLS_FULL_LIMIT:
-            for step in s.procedure[:_SKILLS_PROC_STEPS]:
-                lines.append(f"    * {step}")
-    return "\n".join(lines), names
+    return "", set()
 
 
 def _skills_block(root: str, message: str, limit: int | None = None,
@@ -338,12 +316,14 @@ def _skills_block(root: str, message: str, limit: int | None = None,
     from .skill_retrieval import rank_skills
     from .store import Store
     try:
-        skills = [s for s in Store(root).read_skills() if s.status != "deprecated"]
+        skills = [s for s in Store(root).read_skills() if s.status == "active"]
     except Exception:
         return ""
     if not skills:
         return ""
-    hits = rank_skills(skills, message or "", limit=limit)
+    # Passed cards only, and only ones that genuinely match this message (a
+    # zero-match message injects nothing); FlashRank orders the matches.
+    hits = rank_skills(skills, message or "", limit=limit, statuses=("active",), use_reranker=True)
     if exclude_names:
         hits = [s for s in hits if s.name not in exclude_names]
     if not hits:

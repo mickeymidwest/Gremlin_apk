@@ -98,3 +98,73 @@ def loadable(skills: Sequence[Skill]) -> list[Skill]:
     not deprecated. (candidates are loaded too -- that is how they earn
     the record that promotes them.)"""
     return [s for s in skills if s.status != "deprecated"]
+
+
+# ---------------------------------------------------------------------------
+# Live / Zoids v2 outcome tracking for cards that were actually INJECTED
+# ---------------------------------------------------------------------------
+# Credit goes only to cards that were put in front of the model for this
+# bout/run (transcript.skills_available) -- never to cards that merely matched
+# a regex somewhere. Promotion/demotion here uses stricter "consistent"
+# thresholds than audit() because every outcome is a verified pass/fail.
+LIVE_PROMOTE_WINS = 3          # Draft -> Passed: >= 3 verified wins AND wins >= 2x losses
+LIVE_DRAFT_FAIL_LOSSES = 4     # Draft -> Failed: >= 4 losses AND losses >= 3x wins
+LIVE_ACTIVE_FAIL_LOSSES = 6    # Passed -> Failed: >= 6 losses AND losses > 2x wins
+
+
+def _live_transition(s: Skill, *, allow_promotion: bool) -> str:
+    r = s.record
+    if s.status == "candidate":
+        if allow_promotion and r.wins >= LIVE_PROMOTE_WINS and r.wins >= 2 * r.losses:
+            s.status = "active"
+            return f"{s.name}: Draft -> Passed ({r.wins}W/{r.losses}L)"
+        if r.losses >= LIVE_DRAFT_FAIL_LOSSES and r.losses >= 3 * max(1, r.wins):
+            s.status = "deprecated"
+            return f"{s.name}: Draft -> Failed ({r.wins}W/{r.losses}L)"
+    elif s.status == "active":
+        if r.losses >= LIVE_ACTIVE_FAIL_LOSSES and r.losses > 2 * r.wins:
+            s.status = "deprecated"
+            return f"{s.name}: Passed -> Failed ({r.wins}W/{r.losses}L)"
+    return ""
+
+
+def record_injected_outcome(store, injected_ids, won: bool, battle_id: str = "",
+                            *, allow_promotion: bool = True) -> list[str]:
+    """Update win/loss on every card in `injected_ids` with this verified
+    outcome, apply the live promotion/demotion rules, and persist ONLY the
+    touched cards (one file each -- no full-library rewrite / git churn).
+    Returns human-readable status transitions."""
+    wanted = {str(i) for i in (injected_ids or ()) if i}
+    if not wanted:
+        return []
+    changes: list[str] = []
+    for s in store.read_skills():
+        if s.id not in wanted or s.status == "deprecated":
+            continue
+        old_path = store._skill_path(s.name)
+        s.record.uses += 1
+        if won:
+            s.record.wins += 1
+        else:
+            s.record.losses += 1
+        s.record.score_deltas.append(1.0 if won else 0.0)
+        del s.record.score_deltas[:-50]
+        if battle_id:
+            s.record.last_used_battle = battle_id
+        why = _live_transition(s, allow_promotion=allow_promotion)
+        if s.status == "deprecated":
+            store._deprecated_dir.mkdir(parents=True, exist_ok=True)
+            from .store import slug as _slug
+            store._write_skill_file(store._deprecated_dir / f"{_slug(s.name)}__{s.id[-8:]}.yaml", s)
+            if old_path.exists():
+                old_path.unlink()
+        else:
+            store._write_skill_file(old_path, s)
+        if why:
+            changes.append(why)
+    try:
+        from .store import invalidate_skills_cache
+        invalidate_skills_cache()
+    except Exception:
+        pass
+    return changes

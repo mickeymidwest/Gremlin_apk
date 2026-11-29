@@ -32,7 +32,9 @@ def score_skill_query(skill: Skill, query: str) -> int:
     score = 0
     if skill.trigger_matcher:
         try:
-            if re.search(skill.trigger_matcher, hay, re.IGNORECASE):
+            # leading word boundary: a trigger like "use|call" must not fire
+            # inside "because" / "recall" (prefix triggers like "functio" still work)
+            if re.search(r"(?<![A-Za-z0-9_])(?:" + skill.trigger_matcher + ")", hay, re.IGNORECASE):
                 score += 6
         except re.error:
             pass
@@ -65,16 +67,35 @@ def rank_skills(
     limit: int = 3,
     min_score: int = 2,
     embed_fn: Optional[Callable[[str, str], float]] = None,
+    statuses: Sequence[str] = ("active", "candidate"),
+    use_reranker: bool = False,
+    rerank_min: float = 0.01,
+    strong_lexical: int = 8,
 ) -> list[Skill]:
-    """Return up to `limit` non-deprecated skills matching `query`, best first."""
+    """Return up to `limit` skills that genuinely match `query`, best first.
+
+    Only cards with a real lexical/trigger match (score >= min_score) are
+    eligible -- a query nothing matches returns [] (inject 0 cards). Among
+    the matches, relevance leads: track record is only a small tiebreaker
+    (it used to dominate, so the same high-win cards appeared everywhere).
+    With `use_reranker` and the CPU FlashRank reranker enabled, the matched
+    pool is re-ordered by cross-encoder relevance; otherwise lexical order
+    stands. Deprecated (Failed) cards are never returned.
+
+    With the reranker ON it also GATES: a lexically matched card is kept only
+    if FlashRank confirms it (score >= rerank_min) or the lexical match is
+    strong (>= strong_lexical: a trigger hit plus 2+ corroborating words). A
+    lone keyword hit ("upgrade" in "how do you like the RAM upgrade") then no
+    longer drags in package-upgrade cards."""
+    allowed = {s for s in statuses if s != "deprecated"}
     scored: list[tuple[float, int, Skill]] = []
     for idx, s in enumerate(skills):
-        if getattr(s, "status", "") == "deprecated":
+        if getattr(s, "status", "") not in allowed:
             continue
         rel = score_skill_query(s, query)
         if rel < min_score:
             continue
-        rank = float(rel) + track_bonus(s)
+        rank = float(rel) + 0.25 * track_bonus(s)
         if embed_fn is not None:
             try:
                 rank += float(embed_fn(query, f"{s.name} {s.purpose} {s.trigger_when}"))
@@ -82,10 +103,24 @@ def rank_skills(
                 pass
         scored.append((rank, -idx, s))
     scored.sort(key=lambda t: (-t[0], -t[1]))
+    pool = [s for _r, _i, s in scored]
+    if use_reranker and pool and (query or "").strip():
+        try:
+            from .. import reranker as _rr
+            ce = _rr.score(query, [f"{s.name}: {s.purpose}. When: {s.trigger_when}. " + " ".join(s.procedure[:3])
+                                   for s in pool])
+        except Exception:
+            ce = None
+        if ce is not None:   # else: fail open to the lexical order above
+            lex = {id(s): score_skill_query(s, query) for s in pool}
+            keep = [(c, i, s) for i, (s, c) in enumerate(zip(pool, ce))
+                    if c >= rerank_min or lex[id(s)] >= strong_lexical]
+            keep.sort(key=lambda t: (-t[0], t[1]))
+            pool = [s for _c, _i, s in keep]
 
     out: list[Skill] = []
     seen: set[str] = set()
-    for _r, _i, s in scored:
+    for s in pool:
         if s.name in seen:
             continue
         seen.add(s.name)

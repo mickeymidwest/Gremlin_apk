@@ -1,0 +1,9 @@
+{
+  "name": "jwt-lite",
+  "category": "pysec",
+  "task_id": "jwtlite",
+  "difficulty": "hard",
+  "step_budget": 18,
+  "max_tokens": 2560,
+  "prompt": "HS256 JWT sign/verify (`jwt_lite.py`) without libraries: base64url re-padding, alg allow-list (reject `none`), constant-time signature compare, exp/nbf with leeway.\n\nFiles: `jwt_lite.py`. The tests (`test_jwt.py`) are the spec -- each failing test pins down a real bug.\nFix the implementation (keep every public name and signature; do NOT edit test_* files), until `python -m pytest -q` is fully green.\nLoop: read the code + tests -> run pytest -> fix ONE failure -> rerun -> next failure. More than one bug is planted, possibly in different files."
+}

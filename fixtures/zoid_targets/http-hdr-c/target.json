@@ -1,0 +1,9 @@
+{
+  "name": "http-hdr-c",
+  "category": "cfuzz",
+  "task_id": "httphdrc",
+  "difficulty": "hard",
+  "step_budget": 18,
+  "max_tokens": 2560,
+  "prompt": "A C HTTP header-line parser (`src/httphdr.c`, contract in `src/httphdr.h`): length-bounded input (not NUL-terminated), exact-fit NUL termination, obs-fold / bad-token / CRLF-injection rejection, OWS trimming.\n\nFiles: `src/httphdr.c`. The tests (`src/httphdr.h`, `test_httphdr_cases.c`, `test_httphdr.py`) are the spec -- each failing test pins down a real bug.\nFix the implementation (keep every public name and signature; do NOT edit test_* files), until `python -m pytest -q` is fully green.\nLoop: read the code + tests -> run pytest -> fix ONE failure -> rerun -> next failure. More than one bug is planted, possibly in different files.\nThis is C: build/run is done by the pytest wrapper with clang -fsanitize=address,undefined, so an AddressSanitizer/UBSan report in the output IS the failing bug -- read the stack frame it points at. Fix only src/*.c (the header documents the contract)."
+}

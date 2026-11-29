@@ -40,6 +40,14 @@ DEFAULT_ATTEMPT_TIMEOUT_S = 180.0
 DEFAULT_REPEAT_ERROR_LIMIT = 2
 DEFAULT_MAX_BOUTS = 8
 DEFAULT_MAX_WALL_MINUTES = 90.0
+# Anti-repetition: a target solved first-try on 2+ consecutive rounds is
+# "mastered" and sits out at least this many rounds, so each battle mixes
+# unseen / failing targets instead of re-grinding solved toys.
+FIRST_TRY_MASTERED_STREAK = 2
+FIRST_TRY_MASTERED_COOLDOWN = 5
+# A passed (not on cooldown) target's priority never exceeds this, keeping
+# it strictly behind unseen (>= 65) and recently-failed (>= 45) targets.
+PASSED_PRIORITY_CEILING = 35.0
 
 MAX_DISTILLED_SKILLS = 40
 
@@ -364,6 +372,9 @@ def priority_score_for_target(
         fail_hist_boost = min(failures, 5) * 4.0
         score = weakness + recent_fail_boost + regression_boost + cat_weak_boost + fail_hist_boost
         reason = "weak_or_failed" if score >= 20.0 else "due_review"
+        if last_score_val is not None and last_score_val >= 0.999:
+            score = min(score, PASSED_PRIORITY_CEILING)  # solved last time -> behind unseen/failing
+            reason = "due_review"
 
     return {
         "name": str(tgt.get("name") or ""),
@@ -431,8 +442,38 @@ def schedule_bouts(
     ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
     ordered = [dict(tgt, _sched_meta=meta) for _, _, tgt, meta in ranked]
     if max_bouts is not None and max_bouts > 0:
-        ordered = ordered[: int(max_bouts)]
+        ordered = _balance_categories(ordered, int(max_bouts))
     return ordered
+
+
+def _balance_categories(ordered: list[dict[str, Any]], max_bouts: int) -> list[dict[str, Any]]:
+    """Truncate to `max_bouts` without letting one category take every slot:
+    first pass takes priority order with a per-category cap of
+    ceil(max_bouts / n_categories) (min 1), second pass fills any leftover
+    slots in plain priority order. Works for any category set (pybugs,
+    pyarch, pysec, pymulti, cfuzz, shellops, ...)."""
+    if len(ordered) <= max_bouts:
+        return ordered
+    cats = {category_for_target(t) for t in ordered}
+    per_cat = max(1, -(-max_bouts // max(1, len(cats))))
+    picked: list[dict[str, Any]] = []
+    used: dict[str, int] = {}
+    for t in ordered:
+        c = category_for_target(t)
+        if used.get(c, 0) < per_cat:
+            picked.append(t)
+            used[c] = used.get(c, 0) + 1
+            if len(picked) >= max_bouts:
+                break
+    if len(picked) < max_bouts:
+        ids = {id(t) for t in picked}
+        for t in ordered:
+            if id(t) not in ids:
+                picked.append(t)
+                if len(picked) >= max_bouts:
+                    break
+    order = {id(t): i for i, t in enumerate(ordered)}
+    return sorted(picked, key=lambda t: order[id(t)])
 
 
 def update_scheduler_target(
@@ -446,6 +487,7 @@ def update_scheduler_target(
     trip_reason: str = "",
     last_error: str = "",
     now: Optional[float] = None,
+    first_try: bool = False,
 ) -> dict[str, Any]:
     """Update spaced-repetition & failure stats after a bout completes."""
     sched = load_scheduler_state(store)
@@ -459,13 +501,17 @@ def update_scheduler_target(
     best_score = max(prev_best, float(score))
     if passed:
         consec_wins = int(entry.get("consecutive_wins") or 0) + 1
+        consec_first = int(entry.get("consecutive_first_try") or 0) + 1 if first_try else 0
         mastered_streak = int(entry.get("mastered_streak") or 0) + (1 if consec_wins >= 2 else 0)
         cooldown_rounds = min(8, 2 ** min(mastered_streak, 3)) if consec_wins >= 2 else 0
+        if consec_first >= FIRST_TRY_MASTERED_STREAK:
+            cooldown_rounds = max(cooldown_rounds, FIRST_TRY_MASTERED_COOLDOWN)
         cooldown_until = int(round_idx) + cooldown_rounds
         stored_trip = ""
         stored_err = ""
     else:
         consec_wins = 0
+        consec_first = 0
         mastered_streak = 0
         cooldown_until = 0
         stored_trip = str(trip_reason or "").strip()
@@ -478,6 +524,7 @@ def update_scheduler_target(
         "last_score": round(float(score), 4),
         "best_score": round(best_score, 4),
         "consecutive_wins": consec_wins,
+        "consecutive_first_try": consec_first,
         "mastered_streak": mastered_streak,
         "cooldown_until_round": cooldown_until,
         "last_trip_reason": stored_trip,
@@ -621,27 +668,15 @@ def yield_if_foreground_busy(
 # ---------------------------------------------------------------------------
 
 def _format_verified_reply(transcript: Transcript, work_dir: Path, outcome: VerificationOutcome) -> str:
-    """Format a compact verified solution summary + git diff / final actions."""
-    parts: list[str] = []
-    if transcript.final_message:
-        parts.append(transcript.final_message.strip())
-    # Capture concise unified diff inside isolated sandbox git repo if initialized
-    try:
-        diff_res = subprocess.run(
-            ["git", "-C", str(work_dir), "diff", "magic-start..HEAD"],
-            capture_output=True, text=True, timeout=10,
-        )
-        diff_txt = (diff_res.stdout or "").strip()
-        if diff_txt:
-            parts.append("```diff\n" + diff_txt[:3500] + "\n```")
-    except Exception:
-        pass
-    if len(parts) == 0:
-        model_turns = [st.content.strip() for st in transcript.steps if st.kind == "model" and st.content.strip()]
-        if model_turns:
-            parts.append(model_turns[-1][:2500])
-    parts.append(f"Verified score={outcome.score.value:.2f} ({outcome.verdict_status}).")
-    return "\n\n".join(parts).strip()
+    """Final message + compact reasoning summary + the verified diff (tracked
+    AND new untracked files). Returns "" when there is no diff at all, so the
+    harvester never saves a patch-less "Fixed it." exemplar."""
+    from .exemplar_harvest import battle_diff, format_coding_reply
+    diff = battle_diff(work_dir)
+    if not diff:
+        return ""
+    return format_coding_reply(transcript, diff,
+                               verified_note=f"score={outcome.score.value:.2f} ({outcome.verdict_status})")
 
 
 def harvest_verified_exemplar(
@@ -656,13 +691,34 @@ def harvest_verified_exemplar(
     transcript: Transcript,
     outcome: VerificationOutcome,
     work_dir: Path,
+    target: str = "",
+    max_per_target: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Append deduplicated LoRA exemplar ONLY on deterministic verification pass."""
+    """Append deduplicated LoRA exemplar ONLY on deterministic verification pass.
+
+    Zoids bouts are capped at `max_per_target` (skill_dedupe.MAX_PER_TARGET=2)
+    distinct verified solutions per target, and a solution whose normalized
+    diff already exists for that target is refused -- so a solved toy puzzle
+    can't flood the dataset night after night. (Real /fix and /build wins are
+    saved through other paths and are not capped.)"""
+    from . import skill_dedupe as _sd
     if not (outcome.verified and outcome.score.value >= 0.999):
         return {"ok": False, "saved": False, "reason": "unverified_or_failed"}
     reply_text = _format_verified_reply(transcript, work_dir, outcome)
     if not reply_text:
-        return {"ok": False, "saved": False, "reason": "empty_reply"}
+        return {"ok": False, "saved": False, "reason": "empty_diff"}
+    tgt = str(target or "").strip() or _sd.exemplar_target({"meta": {"battle_id": battle_id}}) or task.id
+    cap = _sd.MAX_PER_TARGET if max_per_target is None else int(max_per_target)
+    try:
+        existing = lora_dataset._read_records(lora_dataset.dataset_path(project_root))
+    except Exception:
+        existing = []
+    ok, why, sol_hash = _sd.admit_zoid_exemplar(
+        [r for r in existing if (r.get("meta") or {}).get("source") == "zoids_battle"],
+        tgt, reply_text, max_per_target=cap)
+    if not ok:
+        return {"ok": True, "saved": False, "duplicate": why == "duplicate_solution",
+                "reason": why, "target": tgt, "solution_hash": sol_hash}
     prompt = f"[{category}] {task.prompt.strip()}"
     res = lora_dataset.save_exemplar(
         project_root,
@@ -677,6 +733,8 @@ def harvest_verified_exemplar(
             "battle_id": battle_id,
             "attempt": int(attempt),
             "first_try": bool(first_try),
+            "target": tgt,
+            "solution_hash": sol_hash,
         },
     )
     return res
@@ -687,6 +745,13 @@ def _skill_words(text: str) -> set[str]:
 
 
 def _is_duplicate_skill(candidate: Skill, existing: Sequence[Skill]) -> bool:
+    """True if `candidate` duplicates an existing card. Live cards use the
+    stricter 0.55 overlap below; retired (Failed) cards are checked too, at
+    skill_dedupe.NEAR_DUP_JACCARD, so Zoids can't keep re-distilling a card
+    that already lost its place."""
+    from . import skill_dedupe as _sd
+    if _sd.find_duplicate(candidate, [s for s in existing if s.status == "deprecated"]) is not None:
+        return True
     cand_name = candidate.name.strip().lower()
     cand_words = _skill_words(f"{candidate.purpose} {' '.join(candidate.procedure)}")
     for s in existing:
@@ -821,6 +886,8 @@ class BoutReport:
     compact_error: str = ""
     unclear_turns: int = 0
     attempt_deadline_hits: int = 0
+    cards_injected: int = 0
+    card_updates: list[str] = field(default_factory=list)
 
 
 def run_tiered_bout(
@@ -863,6 +930,7 @@ def run_tiered_bout(
     max_r5_tokens = 0
     total_unclear_turns = 0
     attempt_deadline_hits = 0
+    injected_ids: set[str] = set()
     think_flags: list[bool] = []
     passed = False
     first_try = False
@@ -921,8 +989,10 @@ def run_tiered_bout(
                     grammar_constrained=bool(tgt.get("grammar_constrained", True)),
                     escalate=escalate,
                     turn_lookahead=True,
+                    skill_statuses=("active", "candidate"),
                 )
                 last_transcript = transcript
+                injected_ids.update(transcript.skills_available or [])
                 tmeta = getattr(transcript, "_telemetry", {}) or {}
                 total_r5_hits += int(tmeta.get("prefix_cache_hits") or 0)
                 max_r5_tokens = max(max_r5_tokens, int(tmeta.get("prefix_cached_tokens") or 0))
@@ -961,6 +1031,20 @@ def run_tiered_bout(
                     log(f"  [{name}] circuit breaker aborted after attempt {attempt}: {trip_why}")
                     break
 
+            # Card tracking: credit/blame ONLY the cards injected into this bout,
+            # once per bout, with its verified outcome; apply promote/demote.
+            card_updates: list[str] = []
+            if injected_ids:
+                try:
+                    from . import lifecycle as _lc
+                    card_updates = _shielded_call(_lc.record_injected_outcome, store, sorted(injected_ids),
+                                                  passed, bid) or []
+                    for ch in card_updates:
+                        log(f"  [{name}] skill card {ch}")
+                except ZoidStopRequested:
+                    raise
+                except Exception as e:
+                    log(f"  [{name}] card tracking skipped: {type(e).__name__}: {e}")
             exemplar_saved = False
             distilled_name: Optional[str] = None
             if passed and last_outcome is not None and last_transcript is not None:
@@ -976,6 +1060,7 @@ def run_tiered_bout(
                     transcript=last_transcript,
                     outcome=last_outcome,
                     work_dir=work,
+                    target=name,
                 )
                 exemplar_saved = bool(ex.get("saved") and not ex.get("duplicate"))
                 if repaired:
@@ -1019,6 +1104,8 @@ def run_tiered_bout(
                 compact_error=bounded_err,
                 unclear_turns=total_unclear_turns,
                 attempt_deadline_hits=attempt_deadline_hits,
+                cards_injected=len(injected_ids),
+                card_updates=card_updates,
             )
     finally:
         if sandbox_root is None:
@@ -1276,6 +1363,7 @@ def run_nightly_v2(
                 round_idx=round_idx,
                 trip_reason=rep.trip_reason,
                 last_error=rep.compact_error,
+                first_try=rep.first_try,
             )
             _live(store.root, passed=n_passed, failed=n_failed)
             v_cur = sample_vram_used_mb()
