@@ -7,8 +7,9 @@ budget, and one 120 s deadline for every MCP call (shorter than REA's own 330 s
 Ghidra startup). This module derives all of those from the host instead:
 
   * `launch_env(root, spec)`  -- env for the long-lived REA server: Ghidra /
-    JADX heap + JADX CPUs + operation timeout, and a persistent Ghidra
-    checkpoint dir so analysed Programs survive REA restarts;
+    JADX heap + JADX CPUs + operation timeout, a persistent Ghidra checkpoint
+    dir so analysed Programs survive REA restarts, and REA_RIZIN_COMMAND /
+    REA_TSHARK_COMMAND / REA_BINWALK_COMMAND when those tools are on PATH;
   * `sandbox_mem_mb()`        -- cgroup memory cap for one sandboxed (target-
     executing) REA tool call, clamped to what is free right now;
   * `tool_timeout(name, spec)` -- per-tool MCP deadline tiers.
@@ -21,6 +22,7 @@ the big tier still leaves the resident Gemma MoE experts their host RAM.
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 from typing import Optional
 
@@ -40,6 +42,14 @@ PROFILES: dict[str, dict] = {
     # anything under 24 GiB total
     "small": {"ghidra_maxmem": "2G", "jadx_heap_mib": 1536, "jadx_cpus": 2,
               "jadx_timeout_ms": 180_000, "sandbox_mem_mb": 2048},
+}
+
+# Optional external analyzers REA drives when it is told where they are
+# (absolute paths). Auto-detected on PATH at launch unless the spec sets them.
+TOOL_COMMANDS = {
+    "REA_RIZIN_COMMAND": "rizin",
+    "REA_TSHARK_COMMAND": "tshark",
+    "REA_BINWALK_COMMAND": "binwalk",
 }
 
 SANDBOX_MIN_MB = 1536           # Node 26 + REA need well over 1 GiB just to boot
@@ -141,6 +151,11 @@ def launch_env(root: str | os.PathLike, spec: dict, *,
     }
     for k, v in defaults.items():
         env.setdefault(k, v)
+    for var, exe in TOOL_COMMANDS.items():
+        if not env.get(var):
+            found = shutil.which(exe, path=env.get("PATH") or os.environ.get("PATH"))
+            if found:
+                env[var] = os.path.realpath(found)
     if "REA_GHIDRA_CHECKPOINT_DIR" not in env:
         try:
             env["REA_GHIDRA_CHECKPOINT_DIR"] = str(checkpoint_dir(root))

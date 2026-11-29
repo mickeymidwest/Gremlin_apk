@@ -1,0 +1,23 @@
+[
+  {
+    "name": "rea",
+    "command": "/home/YOU/.nvm/versions/node/vXX/bin/node",
+    "args": [
+      "/home/YOU/.nvm/versions/node/vXX/lib/node_modules/rea-agents/scripts/rea.mjs",
+      "mcp"
+    ],
+    "env": {
+      "PATH": "/home/YOU/.nvm/versions/node/vXX/bin:/home/YOU/.local/bin:/usr/local/bin:/usr/bin:/bin",
+      "REA_JADX_MCP_JAR": "/home/YOU/.local/share/rea/android/jadx-headless-mcp-0.7.1-all.jar",
+      "REA_WABT_BIN_DIRECTORY": "/home/YOU/.local/share/rea/wabt/wabt-1.0.42/bin",
+      "GHIDRA_INSTALL_DIR": "/home/YOU/.local/share/rea/ghidra/ghidra_12.2_PUBLIC",
+      "REA_RIZIN_COMMAND": "/usr/bin/rizin",
+      "REA_TSHARK_COMMAND": "/usr/bin/tshark",
+      "REA_BINWALK_COMMAND": "/usr/bin/binwalk"
+    },
+    "cwd": "/home/YOU/Downloads/gremlin",
+    "read_only": false,
+    "timeout": 120.0,
+    "_comment": "Copy to data/mcp_servers.json (gitignored, chmod 600). Magic fills in the RAM-aware knobs (GHIDRA_HEADLESS_MAXMEM, REA_JADX_HEAP_MIB, REA_JADX_ACTIVE_PROCESSOR_COUNT, REA_JADX_OPERATION_TIMEOUT_MS, REA_GHIDRA_CHECKPOINT_DIR) and auto-detects rizin/tshark/binwalk on PATH unless you set them here. Optional: \"tool_timeouts\": {\"open_binary\": 900}, \"sandbox_mem_mb\": 4096. Static tools are read-only (no confirmation) per magic_core/mcp_bridge.is_static_read_only."
+  }
+]
