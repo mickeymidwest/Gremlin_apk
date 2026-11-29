@@ -8,6 +8,15 @@ Status: **rebuild done** (2026-09-05→06). Magic runs on Magic — the old
 consult/council/specialists machinery is deleted, the service is live. This file
 is the spec; the sections below are the current state, not a plan.
 
+> **Current state (2026-11-29) — the 31 GiB box.** i3-10100 (4c/8t), **32 GB RAM
+> (31 GiB usable)**, RTX 2070 Super 8 GB. Primary model **Gemma 4 26B-A4B MoE**
+> (experts in host RAM, attention + last layers on the GPU, 16k context) with
+> **native vision** through its own mmproj on the CPU. REA Mode is now a full
+> software **and hardware** reverse-engineering cockpit running on main Magic's
+> engine; `/do` runs in a read-only bubblewrap jail with a deterministic answer
+> oracle. Android app **v4.83**. The build log below is history (it starts on the
+> old 7.5 GB box); **§13** is the summary of everything that changed for 32 GB.
+
 ### Build log
 
 **The harness — done, 98 tests green:**
@@ -134,16 +143,26 @@ edit_file/skill-card fixes). Needs `setup-security-tools.sh` (clang).
 
 ## 1. Primary model
 
-**Qwen2.5-7B-Instruct** (not abliterated). Won an 11-model bench on the RTX 2070S
-(Q4_K_M): 8/8 at ~65 tok/s — top score *and* fastest, and no thinking phase to
-manage. Full table in the build log. Alternates registered: `qwen2.5-coder-7b`
-(coding specialist for `/build` `/fix`), `qwen3-8b` (hybrid thinking, toggle
-`no_think` off for hard problems), `llama-3.1-8b-abliterated` (fallback).
+**Gemma 4 26B-A4B MoE** (`gemma4-26b-a4b`, Unsloth QAT `UD-Q4_K_XL` GGUF, 14.2 GB),
+live since 2026-11-28 — possible only because of the 32 GB RAM upgrade:
 
-Run config: `n_ctx 32768`, `flash_attn true`, `n_gpu_layers -1` (never
-partial-offload the primary), **`kv_cache_type q8_0`** — the sweep's `q4_0` is
-llama-specific and breaks Qwen2.5. ~5.6 GiB VRAM at 32k, room for the Jellyfin
-transcode. Fallback: Gemini.
+- **Split:** `cpu_tensor_patterns` keeps the experts of blocks 0–25 in host RAM
+  (mmap); attention + blocks 26–29 run on the GPU. ~5.5 GiB peak VRAM.
+- **Run config:** `n_ctx 16384` (the 8 GB-VRAM ceiling — RAM doesn't raise it),
+  `flash_attn true`, **`kv_cache_type q8_0`**, `chat_format gemma4`,
+  temperature 1.0 / top_p 0.95 / top_k 64.
+- **Native vision:** `mmproj_path` = Gemma 4's own projector
+  (`unsloth/gemma-4-26B-A4B-it-qat-GGUF` `mmproj-F16.gguf`, sha256 `d00f211a…`),
+  `mmproj_offload: false` — the llama-cpp-python equivalent of llama-server's
+  `--no-mmproj-offload`: the projector lives in system RAM and encodes on the
+  CPU, costs no VRAM and doesn't shrink the context. Loaded on the first image.
+  REA scans and chat images go straight to the resident model (no swap); the old
+  `qwen2.5-vl-7b` swap is only a fallback.
+- Gemma 4 runs **in-process** (llama-cpp-python 0.3.34), not as `llama-server`.
+- Fallbacks: Gemini; opt-in Venice coding head (off by default, §13).
+
+History: Qwen2.5-7B-Instruct won the original 11-model bench on the 7.5 GB box
+(8/8 at ~65 tok/s) and was primary until the RAM upgrade.
 
 ## 2. Salvage from the old build
 
@@ -248,8 +267,8 @@ the list.
 | cmd | does |
 |---|---|
 | `/chat` | plain chat — folds in the memory file + recent away turns + this thread's history. The app's default. |
-| `/inspect` | reverse-engineer / inspect a binary, APK, JS/Electron/.NET/WASM app, or URL via the REA MCP server (`rea-agents` in `data/mcp_servers.json`, with offline fallback). Usage: `/inspect [rea_tool] <target>`. |
-| `/do` | answer a question that needs live data — Magic runs read-only shell (`df`, `ps`, `systemctl status`, `docker ps`) and shows the commands it ran |
+| `/inspect` | reverse-engineer / inspect a binary, APK, JS/Electron/.NET/WASM app, image, or URL via the REA MCP server (`rea-agents` in `data/mcp_servers.json`, with offline fallback). Usage: `/inspect [rea_tool] <target>`. An image becomes the sticky REA target (OCR + vision). See §13 for REA Mode. |
+| `/do` | answer a question that needs live data — Magic runs read-only shell (`df`, `ps`, `systemctl status`, `docker ps`) **inside a read-only bubblewrap jail** (no writes, no network) and shows the commands it ran; a deterministic oracle rejects answers that cite unrun probes or figures no probe printed |
 | `/memory` | what Magic remembers about you: `list` / `forget <n>` / `clear`. Same `~/Downloads/gremlin_memory.txt` you can edit by hand. |
 | `/profile` | how Mickey likes things: `show` / `keep <n>` / `drop <n>` / `add <section> <text>`. Guesses from chat land under Noticed until he keeps them. `~/Downloads/gremlin_profile.md`, editable by hand, never pushed. |
 | `/skill` | `list` / `show <name>` / `new <desc>` / `improve <name> \| <fix>` / `seed` (8 starter cards) / `suggest` (recurring asks → skill candidates). Drafts with Magic → Gemini fallback → the same gate as the auto-reckoning. |
@@ -602,3 +621,88 @@ plus one machine-safety rail: scrubbing the user's OWN secrets (API keys,
 tokens) out of the text, so a roleplay can't be steered into leaking the box's
 credentials. The content itself passes through verbatim.
 (`reply.answer_private`; `tests/test_answer_private.py`)
+
+## 13. The 31 GiB upgrade — everything that changed for 32 GB RAM (2026-11-28 → 11-29)
+
+The box went from 7.5 GB to **32 GB RAM (31 GiB usable)**; the 8 GB GPU is
+unchanged. Every 7.5 GB-era cap was re-audited. What moved:
+
+### RAM alignment + warm-chat latency (`feat/32gb-ram-alignment`)
+- **Primary → Gemma 4 26B-A4B MoE** with experts in host RAM (§1); it is the
+  Hydra "general" head. Hydra's deep-head gate is relative now
+  (`deep_ram_check()`: MemAvailable + swappable RAM of the resident offloading
+  model vs `MAGIC_DEEP_MIN_RAM_MB`, default 14000) instead of an absolute 24 GB.
+- `qwen3.5-4b-cpu` stays **soft-pinned** warm on ≥24 GB boxes; the 1.5B classifier
+  stays hard-pinned. Prefix-cache cap 3072 MB on ≥24 GB; `MIN_RAM_GB` scales.
+- Latency pass: background Hive work waits a grace window and runs on the last
+  2 CPUs at nice 10; micro-compaction batches; pinned CPU workers aren't killed
+  on a timeout; live KV reuse; no hidden thinking on warm Gemma 4 turns.
+
+### Opt-in cloud coding head (`feat/cloud-coding-providers`, v4.77)
+- Venice AI coding head — **off by default**. Key vault at
+  `data/magic/provider_keys.json` (0600, gitignored), outbound secret redaction,
+  review routing, escalation only after 2 local failures. Builds cleanup and
+  Skills/Battles UI in the app.
+
+### Zoids v2 battles
+- Bout budget 420 s split from a 180 s per-attempt deadline (attempt 1 can't
+  starve the think=True repair).
+- **Manual control** (v4.78–4.79): Start/Stop Battle from Settings, Auto 4 AM
+  schedule toggle, active-chat guard (the 4 AM run skips if you chatted in the
+  last 15 min), manual runs capped at 90 min; the systemd 4:00 AM timer itself
+  is untouched.
+- **27 training targets** (was 9): 18 new offline repos in
+  `fixtures/zoid_targets/` (pyarch, pysec, pybugs, pymulti, cfuzz with
+  ASan/UBSan, shellops), each proven failing-then-solvable by
+  `tests/test_zoids_targets_integrity.py`. Anti-repetition scheduler
+  (first-try-mastered cooldown, category balance).
+- Skill pipeline: relevance-gated cards (FlashRank cross-encoder on ≥16 GB),
+  no Draft/Failed cards in real work, Draft→Passed promotion from Zoids wins,
+  verified `/fix` + `/build` exemplars with real diffs, `scripts/export_lora_dataset.py`.
+
+### REA — reverse engineering, sized for 32 GB
+- **Sandbox that works** (`feat/rea-32gb-upgrade`): the old 1 GiB `RLIMIT_AS` killed
+  Node/Java at startup (all 38 target-executing REA tools were dead); they now
+  run in a cgroup `MemoryMax` scope (1.5–6 GiB from free RAM).
+- **Per-tool deadlines that cancel instead of killing REA**: Ghidra 600 s,
+  JADX 360 s, whole-program 1800 s; a timeout cancels the request and pings —
+  REA (and its open sessions) survives.
+- **RAM-aware launch profile** (`magic_core/rea_resources.py`): Ghidra heap 6G
+  (was 2G), JADX 4 GiB / 4 CPUs / 300 s ops, persistent Ghidra checkpoints in
+  `data/magic/rea/ghidra_checkpoints/` (reopen 19.6 s → 6.7 s);
+  `REA_RIZIN_COMMAND` / `REA_TSHARK_COMMAND` / `REA_BINWALK_COMMAND` auto-detected.
+- **Memory + grounding** (`feat/rea-memory-grounding`): sha256-keyed result cache
+  (`data/magic/rea_cache/`), sticky active target + its own Q&A thread
+  (`data/magic/rea/session.json`, survives restarts), compact JSON evidence
+  sliced by field priority, 137 of 255 static REA tools need no confirmation.
+- **On main Magic's engine** (`feat/rea-unify-and-native-vision`): REA follow-ups
+  run through `reply.answer` as a *scoped turn* on the dedicated `rea` thread —
+  target + grounding rules pinned, off-target side trips skipped.
+- **Native vision**: scans use Gemma 4's own projector (≤1024 px copy, full image
+  kept for OCR). The stereo-photo scan that took 429 s on the old CPU VLM swap
+  now encodes in ~14 s. A scan is always pinned even if vision fails; `rescan`.
+- **OCR**: tesseract (needs `tesseract-data-eng`) with dual sparse passes —
+  normal + inverted/sharpened at 1×/2×/3× — so white-on-black labels read.
+- **Smart web grounding**: what's IN the photo stays local; "how does it work" /
+  specs / manual / teardown questions search the web with the scan's PRINTED
+  text, never the vision model's guess (Fernway "The Travel Filter" is a vape
+  exhale filter, not a water filter).
+- **Hardware RE** (`magic_core/hardware_re.py`, app **Hardware** tab): Identify &
+  Spec, Pull Case / Teardown (iFixit API v2.0, optional `IFIXIT_API_KEY`, internal
+  photos), Parts & Chips, System Map (power path / buses / flex links), FCC ID
+  Lookup, **Label Parts** — boxes drawn on your photo from Gemma's 0–1000
+  detections (`magic_core/rea_label.py`).
+- Phone camera: full-resolution capture, EXIF-upright, ≤1600 px JPEG 88,
+  keep-screen-on during scans, in-app crash catcher (v4.80–4.83).
+
+### `/do` hardening
+- Read-only **bubblewrap jail** for every read-only battle shell: `--ro-bind / /`
+  + `$HOME`, private `/tmp`, no network, host `/proc` visible; the token deny-list
+  is now the second layer.
+- **Deterministic on_done oracle** (`magic_core/magic/do_oracle.py`, no LLM):
+  every cited probe must have run with output, every figure must trace to probe
+  output — otherwise DONE is rejected and the model must re-probe.
+
+### Unchanged on purpose
+- The systemd zoid timer (4:00 AM / Thursday pause), Private Mode, and the
+  8 GB-VRAM caps (q4_0 KV on the 12B/14B entries, 16k Gemma context).
