@@ -138,6 +138,41 @@ def is_clear_command(message: str) -> bool:
     return bool(_CLEAR_PATTERN.match((message or "").strip()))
 
 
+_ANCHOR_DEBUG_CUE_RE = re.compile(
+    r"\b(?:debug(?:ging)?|fix(?:ing)?|investigat(?:e|ing)|trace|root\s+cause|bug|"
+    r"crash(?:ing|es)?|failing|broken|traceback|exception|stack\s*trace|goal\s*:)\b",
+    re.I,
+)
+_ANCHOR_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_/:.-])((?:[\w.-]+/)*[\w.-]+\.(?:py|kt|kts|java|js|ts|tsx|c|h|cc|cpp|rs|go|sh|yaml|yml|json|toml|md))\b"
+)
+_ANCHOR_CONSTRAINT_RE = re.compile(
+    r"(?:constraint\s*:\s*([^\n.]+)|"
+    r"\b((?:must\s+not|do\s+not\s+touch|don't\s+touch|never\s+(?:edit|modify|change|delete)|keep\s+[^.\n]{3,60}\s+intact)[^.\n]*))",
+    re.I,
+)
+_ANCHOR_RULED_OUT_RE = re.compile(
+    r"(?:ruled\s+out\s*:\s*([^\n.]+)|"
+    r"\b((?:ruled\s+out|not\s+the\s+(?:cause|issue|bug)|isn't\s+the\s+(?:cause|issue)|"
+    r"already\s+ruled\s+out|eliminated\s+as\s+cause)[^.\n]*))",
+    re.I,
+)
+
+
+def _merge_unique(existing: list[str], additions: list[str], limit: int = 12) -> list[str]:
+    out = list(existing)
+    seen = {x.lower() for x in out}
+    for item in additions:
+        clean = _scrub_summary(" ".join((item or "").split()))[:200]
+        if not clean:
+            continue
+        k = clean.lower()
+        if k not in seen:
+            seen.add(k)
+            out.append(clean)
+    return out[-limit:]
+
+
 def _key_id(key: str) -> str:
     """Stable, filesystem-safe id for a conversation key.
 
@@ -351,6 +386,7 @@ class ConversationHistory:
                 pass
             seq = len(self._all_turns(key)) or len(dq)
             self._db_insert_turn(key, seq, turn)
+            self.update_anchor_from_turn(key, turn.user, turn.assistant)
             try:
                 from . import state_db as _state_db
                 _state_db.get_state_db(self._root).index_turn(
@@ -555,6 +591,9 @@ class ConversationHistory:
         blocks.reverse()
 
         parts: list[str] = []
+        anchor_block = self.render_anchor(key)
+        if anchor_block:
+            parts.append(anchor_block)
         if summary:
             parts.append("Condensed summary of EARLIER in this same conversation "
                          "(older messages, so you don't lose the thread): " + summary)
@@ -564,10 +603,10 @@ class ConversationHistory:
         return "\n\n".join(parts)
 
     def clear(self, key: str) -> None:
-        """Wipe this conversation -- memory, the file, and the summary."""
+        """Wipe this conversation -- memory, the file, the anchor, and the summary."""
         with self._lock:
             self._cache.pop(key, None)
-            for p in (self._path(key), self._summary_path(key)):
+            for p in (self._path(key), self._summary_path(key), self._anchor_path(key)):
                 try:
                     p.unlink()
                 except OSError:
@@ -596,6 +635,128 @@ class ConversationHistory:
                 _state_db.get_state_db(self._root).delete_thread(key)
             except Exception:
                 pass
+
+    # ---- pinned per-thread debugging anchor (survives compaction) ---------
+
+    def _anchor_path(self, key: str) -> Path:
+        return self._dir / f"{_key_id(key)}.anchor.json"
+
+    def get_anchor(self, key: str) -> dict:
+        """Return the pinned per-thread debugging anchor."""
+        empty = {"goal": "", "constraints": [], "ruled_out": [], "files_in_play": []}
+        with self._lock:
+            p = self._anchor_path(key)
+            if not p.exists():
+                return empty
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(d, dict):
+                    return empty
+                return {
+                    "goal": str(d.get("goal") or ""),
+                    "constraints": [str(x) for x in (d.get("constraints") or []) if str(x).strip()],
+                    "ruled_out": [str(x) for x in (d.get("ruled_out") or []) if str(x).strip()],
+                    "files_in_play": [str(x) for x in (d.get("files_in_play") or []) if str(x).strip()],
+                }
+            except (OSError, ValueError):
+                return empty
+
+    def set_anchor(
+        self,
+        key: str,
+        *,
+        goal: Optional[str] = None,
+        constraints: Optional[list[str]] = None,
+        ruled_out: Optional[list[str]] = None,
+        files_in_play: Optional[list[str]] = None,
+        merge: bool = True,
+    ) -> dict:
+        """Update or replace the pinned per-thread debugging anchor on disk."""
+        with self._lock:
+            cur = self.get_anchor(key) if merge else {
+                "goal": "", "constraints": [], "ruled_out": [], "files_in_play": []
+            }
+            if goal is not None:
+                cur["goal"] = _scrub_summary(" ".join(str(goal).split()))[:300]
+            if constraints is not None:
+                cur["constraints"] = _merge_unique(
+                    cur["constraints"] if merge else [], list(constraints), limit=12
+                )
+            if ruled_out is not None:
+                cur["ruled_out"] = _merge_unique(
+                    cur["ruled_out"] if merge else [], list(ruled_out), limit=12
+                )
+            if files_in_play is not None:
+                cur["files_in_play"] = _merge_unique(
+                    cur["files_in_play"] if merge else [], list(files_in_play), limit=16
+                )
+            if any((cur["goal"], cur["constraints"], cur["ruled_out"], cur["files_in_play"])):
+                try:
+                    _atomic_write_text(
+                        self._anchor_path(key),
+                        json.dumps({**cur, "updated_at": time.time()}, indent=2),
+                    )
+                except OSError:
+                    pass
+            return cur
+
+    def update_anchor_from_turn(self, key: str, user_msg: str, assistant_msg: str) -> dict:
+        """Deterministically extract debugging anchor updates from a turn."""
+        u = user_msg or ""
+        a = assistant_msg or ""
+        combined = f"{u}\n{a}"
+        files = []
+        for m in _ANCHOR_FILE_RE.finditer(combined):
+            fp = m.group(1)
+            if not fp.startswith("http") and fp not in files:
+                files.append(fp)
+
+        constraints: list[str] = []
+        for m in _ANCHOR_CONSTRAINT_RE.finditer(combined):
+            val = (m.group(1) or m.group(2) or "").strip()
+            if val:
+                constraints.append(val)
+
+        ruled_out: list[str] = []
+        for m in _ANCHOR_RULED_OUT_RE.finditer(combined):
+            val = (m.group(1) or m.group(2) or "").strip()
+            if val:
+                ruled_out.append(val)
+
+        cur = self.get_anchor(key)
+        goal_update: Optional[str] = None
+        gm = re.search(r"(?:^|\n)\s*goal\s*:\s*([^\n]+)", u, re.I)
+        if gm:
+            goal_update = gm.group(1).strip()
+        elif not cur["goal"] and (_ANCHOR_DEBUG_CUE_RE.search(u) or (files and len(u) >= 16)):
+            goal_update = " ".join(u.split())[:240]
+
+        if not any((goal_update, constraints, ruled_out, files)):
+            return cur
+        return self.set_anchor(
+            key,
+            goal=goal_update,
+            constraints=constraints or None,
+            ruled_out=ruled_out or None,
+            files_in_play=files or None,
+            merge=True,
+        )
+
+    def render_anchor(self, key: str) -> str:
+        """Format the pinned per-thread anchor for injection at the top of turns."""
+        a = self.get_anchor(key)
+        lines: list[str] = []
+        if a["goal"]:
+            lines.append(f"- Goal: {a['goal']}")
+        if a["constraints"]:
+            lines.append("- Constraints: " + "; ".join(a["constraints"]))
+        if a["ruled_out"]:
+            lines.append("- Ruled out: " + "; ".join(a["ruled_out"]))
+        if a["files_in_play"]:
+            lines.append("- Files in play: " + ", ".join(a["files_in_play"]))
+        if not lines:
+            return ""
+        return "Pinned thread anchor (survives compaction):\n" + "\n".join(lines)
 
     # ---- long-thread compaction (summarise the aged-out older turns) -------
 

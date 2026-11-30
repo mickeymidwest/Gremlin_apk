@@ -1,8 +1,10 @@
-"""Magic -- Magic's harness.
+"""Zoid -- Magic's harness.
 
-Magic is the model (the pilot). Magic is the frame it runs in: memory,
-tools, the skill system, and the improvement loop. See MAGIC.md at the
-repo root for the spec this package is built against.
+Magic is the pilot (the model). Zoid is the harness/frame it runs in: memory,
+tools, the skill system, and the improvement loop. Organoid is the four core
+self-healing functions (persistent DNA, regenerative engine, multi-mind fusion,
+resource governor). See MAGIC.md at the repo root for the spec this package
+is built against.
 
 Layout (built in order, see MAGIC.md section headings):
   types      -- plain dataclasses, JSON/YAML round-trip helpers

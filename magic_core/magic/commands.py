@@ -156,6 +156,13 @@ async def _chat(args: str, ctx: CommandContext) -> dict:
     ok = bool(res.get("action_ok", True)) and bool(answer)
     if ok:
         record(args, answer)
+    try:
+        from .. import pulse as _pulse_mod
+        _prefix = _pulse_mod.get_pulse_monitor().consume_chat_prefix()
+        if _prefix and answer:
+            answer = _prefix + answer
+    except Exception:
+        pass
     out = {
         "ok": ok,
         "answer": answer,
@@ -1131,10 +1138,18 @@ async def _do_single(args: str, ctx: CommandContext) -> dict:
                         forged_root=ctx.project_root, on_done=do_oracle.on_done_for(args))
         cmds = [f"$ {s.tool_args.get('cmd', '')}" for s in tr.steps
                 if s.kind == "tool" and s.tool_name == "run_shell"]
-        verdict = do_oracle.check(tr.final_message or "", do_oracle.probes_from_transcript(tr), args)
-        note = ("\n\n[verified against probe output]" if verdict.passed
-                else "\n\n[unverified -- " + verdict.signal.replace("\n", " ").replace("- ", "", 1) + "]")
-        ans = (tr.final_message or "(no answer)") + (note if tr.final_message else "") + (
+        final_msg = (tr.final_message or "").strip()
+        gave_up = (not final_msg) or final_msg.startswith("(gave up:")
+        verdict = do_oracle.check(final_msg, do_oracle.probes_from_transcript(tr), args)
+        oracle_ok = (not gave_up) and verdict.passed
+        if gave_up:
+            note = ("\n\n[unverified -- did not complete with a grounded answer]"
+                    if final_msg else "")
+        elif verdict.passed:
+            note = "\n\n[verified against probe output]"
+        else:
+            note = "\n\n[unverified -- " + verdict.signal.replace("\n", " ").replace("- ", "", 1) + "]"
+        ans = (final_msg or "(no answer)") + note + (
             "\n\n" + "\n".join(cmds) if cmds else "")
         learned: list[str] = []
         if learn and len([s for s in tr.steps if s.kind == "tool"]) >= 3:
@@ -1146,10 +1161,17 @@ async def _do_single(args: str, ctx: CommandContext) -> dict:
             if n:
                 store.write_skills(skills)
                 learned = [p.payload.get("name") or p.payload.get("target", "?") for p in kept]
-        return ans + (f"\n\n[learned: {', '.join(learned)}]" if learned else "")
+        return oracle_ok, ans + (f"\n\n[learned: {', '.join(learned)}]" if learned else "")
 
-    return {"ok": True, "action": "do",
-            "answer": await asyncio.get_event_loop().run_in_executor(None, run)}
+    oracle_ok, ans = await asyncio.get_event_loop().run_in_executor(None, run)
+    try:
+        from .. import pulse as _pulse_mod
+        _prefix = _pulse_mod.get_pulse_monitor().consume_chat_prefix()
+        if _prefix:
+            ans = _prefix + ans
+    except Exception:
+        pass
+    return {"ok": True, "action": "do", "verified": oracle_ok, "answer": ans}
 
 
 async def _do(args: str, ctx: CommandContext) -> dict:

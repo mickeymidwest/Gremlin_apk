@@ -1,21 +1,27 @@
-# Magic — Magic's harness
+# Zoid — Magic's harness
 
-**Magic** = the model (the pilot). **Magic** = the frame it runs in: memory,
-tools, the skill system, the improvement loop. Think Zoid — Magic is the body and
-hardpoints, Magic is the pilot, skills/tools are the loadout.
+**Magic** = the pilot (the model). **Zoid** = the harness/frame it runs in:
+memory, tools, the skill system, the improvement loop. **Organoid** = the four
+core self-healing functions (persistent DNA, regenerative engine, multi-mind
+fusion, resource governor). Think Zoid — Zoid is the body and hardpoints,
+Magic is the pilot, skills/tools are the loadout.
 
-Status: **rebuild done** (2026-09-05→06). Magic runs on Magic — the old
-consult/council/specialists machinery is deleted, the service is live. This file
-is the spec; the sections below are the current state, not a plan.
+Status: **live** — Magic runs on Zoid (the old consult/council/specialists
+machinery is deleted, `magic.service` is live). This file is the spec; the
+sections below are the current state, not a plan.
 
-> **Current state (2026-11-29) — the 31 GiB box.** i3-10100 (4c/8t), **32 GB RAM
-> (31 GiB usable)**, RTX 2070 Super 8 GB. Primary model **Gemma 4 26B-A4B MoE**
+> **Current state (2026-11-30) — Dell G5 5000 (31 GiB box).** i3-10100 (4c/8t),
+> **32 GB RAM (31 GiB usable)**, **RTX 2070 Super 8 GB VRAM**, **currently
+> spinning HDD (no NVMe SSD yet)**. Primary model **Gemma 4 26B-A4B MoE**
 > (experts in host RAM, attention + last layers on the GPU, 16k context) with
-> **native vision** through its own mmproj on the CPU. REA Mode is now a full
-> software **and hardware** reverse-engineering cockpit running on main Magic's
-> engine; `/do` runs in a read-only bubblewrap jail with a deterministic answer
-> oracle. Android app **v4.83**. The build log below is history (it starts on the
-> old 7.5 GB box); **§13** is the summary of everything that changed for 32 GB.
+> **native vision** via `mmproj-F16.gguf` on the CPU, plus **Venice.ai
+> pay-as-you-go escalation** (opt-in coding/plan/diagnosis escalation & review)
+> and Gemini fallback. REA Mode is a full software **and hardware**
+> reverse-engineering cockpit running on Zoid's main engine; `/do` runs in a
+> read-only bubblewrap jail with a deterministic `on_done` oracle; `PulseMonitor`
+> watches hardware & ports; debugging threads pin a compaction-surviving
+> `anchor`. The build log below includes early history (from the old 7.5 GB
+> box); **§1** and **§13** reflect the current 32 GB hardware and architecture.
 
 ### Build log
 
@@ -39,12 +45,12 @@ is the spec; the sections below are the current state, not a plan.
 - **Conversation memory** — `notes.py` (durable `magic_memory.txt` + talking
   marker) + `conversation.py` `Threads` (multi-thread, per-owner).
 
-**The model:**
-- **Qwen2.5-7B-Instruct** is primary (11-model bench: 8/8 @ 65 tok/s, no thinking
-  phase). `qwen2.5-coder-7b` for `/build` `/fix`, `qwen3-8b` alternate,
-  `llama-3.1-8b-abliterated` the one uncensored option, `gemini` fallback.
-  `q8_0` KV for Qwen2.5 (q4_0 makes it degenerate — tested).
-- `config/models.yaml` pruned 15 entries → 5.
+**Historical baseline model (superseded by Gemma 4 26B-A4B — see §1):**
+- **Qwen2.5-7B-Instruct** was the original primary on the 7.5 GB box (11-model
+  bench: 8/8 @ 65 tok/s, no thinking phase), with `qwen2.5-coder-7b` for
+  `/build` `/fix`, `qwen3-8b` alternate, `llama-3.1-8b-abliterated` uncensored
+  option, and `gemini` fallback (`q8_0` KV for Qwen2.5).
+- `config/models.yaml` pruned 15 entries → 5 before the 32 GB expansion.
 
 **5b — the old machinery is gone:** deleted `consult.py` `council.py`
 `specialists.py` `bench.py` `distill.py` (2.7k lines). `/chat` answers via
@@ -68,8 +74,9 @@ on a wedged model context — `/status` `healthy` field), richer `/status`
   `/status` caches `nvidia-smi` (was restarting the service mid-`/fix`).
 - `run_battle` has a wall-clock cap.
 
-**Extra commands:** `/do` (read-only live-data — df / ps / systemctl status),
-`/skill seed` (8 starter cards), `/skill suggest` (mine recurring asks into skill
+**Extra commands:** `/do` (read-only live-data inside `bwrap` + `on_done` oracle),
+`/skill seed` (`seed_skills._SEED`, currently 96 cards — started at 8, expanded
+to 67, then 96 with Zoids v2), `/skill suggest` (mine recurring asks into skill
 candidates).
 
 **APK:** commands + `/` autocomplete, single-Magic hologram, keyboard fix,
@@ -125,16 +132,14 @@ Magic won 26 steps) and `~/Downloads/fuzz-practice-2` (binary TLV
 parser, heap overflow past a header count -- won 10 steps after the
 edit_file/skill-card fixes). Needs `setup-security-tools.sh` (clang).
 
-**Open:**
-- **/fix + /build are desktop-CLI only.** A multi-step battle needs the model
-  resident AND pytest/gradle running beside it; on this box (7.5GB RAM, HDD swap)
-  that pushes RAM past ~5GB, the box swap-thrashes, the server stops answering
-  `/status`, and the watchdog restarts it mid-run. Through the app they now return
-  "run `magic magic fix …` on the desktop". The battle loop itself is sound
-  (offline tests + the campaign regression test prove it) — it's the hardware
-  that can't host it alongside live chat. `/build android` (a gradle subprocess,
-  no model) still runs under the server fine.
-- First real campaign (Qwen2.5-7B on mathkit): fixed the easy bug, converged too
+**Open / hardware constraints:**
+- **/fix + /build remain desktop-CLI (`_HEAVY_ON_DESKTOP`)** on the server path
+  pending CPU-contention review on the 4c/8t CPU + spinning HDD (originally
+  moved off the server on the old 7.5 GB box to avoid swap-thrash and watchdog
+  restarts). Through the app they return "run `magic magic fix …` on the
+  desktop", while Zoids v2 battles run cleanly via `zoids_runner.py` / 4 AM
+  timer and `/build android` (gradle subprocess) runs under the server fine.
+- First real campaign (historical Qwen2.5-7B run on mathkit): fixed the easy bug, converged too
   early on the old heuristic (fixed). Clamp-scoring quirk chased — scoring is
   sound (regression test added), it was model nondeterminism.
 - Unify `notes.py` flat memory with Magic `Fact` semantic memory.
@@ -159,28 +164,31 @@ live since 2026-11-28 — possible only because of the 32 GB RAM upgrade:
   REA scans and chat images go straight to the resident model (no swap); the old
   `qwen2.5-vl-7b` swap is only a fallback.
 - Gemma 4 runs **in-process** (llama-cpp-python 0.3.34), not as `llama-server`.
-- Fallbacks: Gemini; opt-in Venice coding head (off by default, §13).
+- Fallbacks & escalation: Gemini fallback; opt-in **Venice.ai pay-as-you-go**
+  coding/review head (`cloud_assist.py`, off by default, outbound secret
+  redaction, supports patch review, multi-file planning, first-failure diagnosis,
+  and 2-failure diff escalation — §13).
 
-History: Qwen2.5-7B-Instruct won the original 11-model bench on the 7.5 GB box
-(8/8 at ~65 tok/s) and was primary until the RAM upgrade.
+History: Qwen2.5-7B-Instruct won the original 11-model bench on the old 7.5 GB box
+(8/8 at ~65 tok/s) and was superseded by Gemma 4 26B-A4B after the 32 GB RAM upgrade.
 
 ## 2. Salvage from the old build
 
 KEEP (port): `backends/`, `registry.py`, `tools.py`, `history.py`, `persona.py`,
 `server.py`, `snapshots.py`, `eviction.py`, `process_lock.py`, `root_exec.py`,
-`sandbox.py`, `hf_hub.py`.
+`sandbox.py`, `hf_hub.py`, `intent.py`, `actions.py` (grammar-pinned NL-action
+layer, matching §12).
 
 KEEP as tools: `build_project.py`, `builds.py`, `script_edit.py`,
 `update_check.py`, `away_sync.py`.
 
-REBUILD into Magic's loop: `self_improve.py` + `review.py` + `teacher.py` +
+REBUILD into Zoid's loop: `self_improve.py` + `review.py` + `teacher.py` +
 `mutation_log.py` → battle/reckoning/gate. `agent_state.py` → battle state machine.
 `pressure.py` → prompt assembly.
 
 DROP: `council.py` (old), `specialists.py`, `consult.py`, `bench.py`,
-`router.py` multi-model paths, `intent.py` + `actions.py` (regex NL routing —
-replaced by explicit commands + the model's own tool-calling), most of `main.py`
-and `model_scan.py` (keep `set_primary_model`).
+`router.py` multi-model paths, most of `main.py` and `model_scan.py` (keep
+`set_primary_model`).
 
 Skeleton from the prototype (`~/Projects/einherjar`, scratch ref): types, store,
 lifecycle, reckoning (+ `revise_skill`), battle, verifier, campaign, toolhost,
@@ -200,7 +208,7 @@ RECKONING between battles: one model call proposes (`new_skill` / `revise_skill`
 from the Verifier — model "simulation" is allowed for choosing what to try next,
 never for accepting a change.
 
-### Seed skill catalogue (67 cards, `seed_skills.py` → `data/skills/`)
+### Seed skill catalogue (96 cards in `seed_skills.py` → `data/skills/`, up from 8 starter → 67)
 
 Loaded into a battle when `trigger_matcher` hits the task text (cap 8), and
 folded into plain chat (cap 3). Grouped:
@@ -271,8 +279,8 @@ the list.
 | `/do` | answer a question that needs live data — Magic runs read-only shell (`df`, `ps`, `systemctl status`, `docker ps`) **inside a read-only bubblewrap jail** (no writes, no network) and shows the commands it ran; a deterministic oracle rejects answers that cite unrun probes or figures no probe printed |
 | `/memory` | what Magic remembers about you: `list` / `forget <n>` / `clear`. Same `~/Downloads/gremlin_memory.txt` you can edit by hand. |
 | `/profile` | how Mickey likes things: `show` / `keep <n>` / `drop <n>` / `add <section> <text>`. Guesses from chat land under Noticed until he keeps them. `~/Downloads/gremlin_profile.md`, editable by hand, never pushed. |
-| `/skill` | `list` / `show <name>` / `new <desc>` / `improve <name> \| <fix>` / `seed` (8 starter cards) / `suggest` (recurring asks → skill candidates). Drafts with Magic → Gemini fallback → the same gate as the auto-reckoning. |
-| `/defense` | check your own box: `surface` / `updates` / `ssh` / `secrets <path>` / `report`. Read-only, defensive. |
+| `/skill` | `list` / `show <name>` / `new <desc>` / `improve <name> \| <fix>` / `seed` (96 seed cards) / `suggest` (recurring asks → skill candidates). Drafts with Magic → Gemini fallback → the same gate as the auto-reckoning. |
+| `/defense` | check your own box & LAN: `surface` / `updates` / `ssh` / `secrets <path>` / `lan` / `ports` / `web` / `adb` / `alerts` / `report`. Read-only observation & audit (fixes require separate confirmation + snapshot). |
 | `/build` | `build android <dir> [as <name>]` builds an APK on the desktop → Settings → Builds. Freeform `/build <goal>` is desktop-CLI only (too heavy for the server). |
 | `/fix` | Magic battle-loop on the harness code. Desktop-CLI only on this box. |
 | `/model` | pick / inspect the base model: `list` / `search <q>` / `use <name>` |
@@ -319,7 +327,9 @@ In scope:
   diff against a known-good baseline; catch a service that got exposed by
   accident.
 - **Harden:** audit the box against a baseline (CIS-style, `lynis`, sshd/kernel
-  sysctl/firewall), propose and — with a snapshot first — apply fixes.
+  sysctl/firewall); `/defense` itself is strictly read-only, while any actual
+  remediation is proposed separately and — with a snapshot + user confirmation
+  first — applied via confirmed action tools.
 - **Canaries & honeypots:** bespoke tripwires (a fake credential file, a
   decoy port, a canary token) that aren't in any public playbook, so an
   automated intruder can't look up how to avoid them. This is the "not in the
@@ -329,10 +339,12 @@ In scope:
 
 Out of scope (the boundary, unchanged): building exploits, C2, payloads,
 credential theft, lateral-movement or worming tooling, or detection-evasion
-tooling — regardless of stated purpose. "Android pentesting" as a general skill.
-Anything aimed at a system that isn't mickey's. Direction is the test: custom
-**defense** attackers can't look up — yes; custom **offense** built to slip past
-defenders — no.
+tooling — regardless of stated purpose. Offensive `"Android pentesting"`
+against third-party devices or unauthorized targets is out of scope (whereas
+`apk-recon` — static, defensive inspection of Mickey's own or authorized
+bug-bounty APKs via REA/JADX — stays in scope). Anything aimed at a system that
+isn't mickey's. Direction is the test: custom **defense** attackers can't look
+up — yes; custom **offense** built to slip past defenders — no.
 
 The grey middle (fire a known exploit at your *own* box to confirm a patch, fuzz
 your *own* app) stays **interactive, mickey-driven, case by case** — never a
@@ -357,14 +369,16 @@ building a parallel system.
   own more detailed entries instead of a duplicate generic one. Read it
   back with `GET /admin/log?n=50` (admin token required).
 - **Stop** (`POST /admin/stop`, admin token required): sets `data/zoid_stop`,
-  which `zoid_loop.py`'s nightly practice loop already checks between
-  rounds and halts on — this just makes that reachable over HTTP instead of
-  `touch`ing the file over SSH. It doesn't touch work already running.
+  which `zoid_loop.py` / `zoids_v2.py` checks safely between rounds/bouts and
+  halts AFTER the current round/step completes (NOT an instant mid-generation
+  stop).
 - **Abort** (`POST /admin/abort`, admin token required): cancels jobs running
   through `run_coro` and stops their child processes. Uncommitted self-edits
-  and script fixes undo themselves. `pacman`, `sudo`, `systemctl` and `snapper`
-  are left alone, an in-progress generation runs to its end, and streaming
-  chats aren't tracked.
+  and script fixes log an `in_flight` record before applying and undo themselves
+  on cancel. Protected system processes (`pacman`, `sudo`, `systemctl`,
+  `snapper`) are left alone and reported explicitly in `still_running` /
+  `"still running: ..."`; an in-progress generation runs to its end, and
+  streaming chats aren't tracked.
 - **Named service control** (`service_status`/`service_restart`,
   `magic_core/service_control.py`): roadmap #107. Separate from
   `run_command` on purpose -- allow-list-based, not denylist-based:
@@ -530,11 +544,13 @@ model's blind spot lands a change.
   so the gate still holds; a `QuotaExhausted` is a hard wall that stops the run
   cleanly rather than retrying into it.
 
-**4. Resource governor.** Keep the machine at max without redlining the 8GB
-card / 7.5GB RAM.
+**4. Resource governor.** Keep the machine at max without redlining the RTX 2070 Super
+8 GB VRAM, 31 GiB usable host RAM, or the spinning HDD.
 - Organs: `magic/vram.py` `ensure_only` (never two local GGUFs resident),
   `heavy.sh` (pause the daemon + timers for a heavy job, flock one at a time),
-  zram + `deploy/ram_watchdog.py`, zoid's `_mem_gate` (reclaim idle JVM daemons)
+  zram + `deploy/ram_watchdog.py`, `pulse.py` (`PulseMonitor`, 15s sampler with
+  20-sample ring buffer watching HDD `iowait`, CPU/GPU temps, swap growth, and
+  listening port baseline deltas), zoid's `_mem_gate` (reclaim idle JVM daemons)
   and `_disk_gate` (N9).
 - Recovery: tight RAM → reclaim Gradle/Kotlin daemons, then wait it out; low disk
   → skip the round; a heavy job already holding the card → refuse a second.
@@ -593,11 +609,11 @@ invent a tool, which is where a weak model otherwise drifts into garbage.
 `tests/magic/test_react_grammar.py`, `tests/test_intent_grammar.py`)
 
 
-## 12. Magic is the only layer that talks to the model (2026-11-11)
+## 12. Zoid is the only layer that talks to the pilot (2026-11-11)
 
 **Law.** The person never talks to the raw LLM. Talking to "Magic" *is*
-talking to Magic, always. Every path from a human message to the model goes
-through a Magic entrypoint, and the reply comes back through Magic:
+talking to Magic through Zoid, always. Every path from a human message to the
+model goes through a Zoid entrypoint, and the reply comes back through Zoid:
 
 - normal chat → `reply.answer` / `reply.answer_stream` (memory, skills,
   pitfalls, grounding, self-correct, loops);
@@ -638,11 +654,33 @@ unchanged. Every 7.5 GB-era cap was re-audited. What moved:
   2 CPUs at nice 10; micro-compaction batches; pinned CPU workers aren't killed
   on a timeout; live KV reuse; no hidden thinking on warm Gemma 4 turns.
 
-### Opt-in cloud coding head (`feat/cloud-coding-providers`, v4.77)
-- Venice AI coding head — **off by default**. Key vault at
+### Opt-in cloud coding head (`feat/cloud-coding-providers`, v4.77 + self-review upgrades)
+- **Venice.ai pay-as-you-go escalation** — **off by default**. Key vault at
   `data/magic/provider_keys.json` (0600, gitignored), outbound secret redaction,
-  review routing, escalation only after 2 local failures. Builds cleanup and
+  review routing, optional multi-file battle planning & first-failure diagnosis
+  (`cloud_assist.Escalator.plan` / `.diagnose`), and patch escalation after 2
+  local failures while keeping battle execution steps local. Builds cleanup and
   Skills/Battles UI in the app.
+
+### Self-review & reliability upgrades (2026-11-30)
+- **Sharper battle first-shot reasoning** (`magic_core/magic/battle.py`):
+  deterministic `_impact_brief` (target symbol definition, callers, matching test
+  files) gathered before unlocking edits; `_plan` / `_score_plan` require root
+  cause, symbols/files to touch, and verification test; optional Venice
+  escalation for multi-file plans and first-failure diagnosis.
+- **Proactive hardware `PulseMonitor`** (`magic_core/pulse.py`): zero-LLM 15s
+  sampler with 20-sample (~5 min) ring buffer reading `/proc/stat`,
+  `/proc/meminfo`, `/proc/diskstats` (spinning HDD `iowait`), `/sys/class/thermal`,
+  cached `nvidia-smi`, and `/proc/net/tcp{,6}`; deduplicated threshold alerts,
+  `GET /pulse` + `POST /pulse/ack`, and alert prefixing on next `/chat` or `/do`.
+- **Deep-dive thread `anchor`** (`magic_core/history.py`, `project_brain.py`):
+  pinned per-thread `anchor` (`goal`, `constraints`, `ruled_out`,
+  `files_in_play`) surviving compaction and injected at the top of turns.
+- **Abort/stop & web-search clarity**: `/admin/abort` reports `still_running`
+  protected processes and logs `in_flight` self-edit/script-fix records before
+  apply; `/admin/stop` (`data/zoid_stop`) explicitly documents between-rounds/steps
+  halting; `autoresearch` keeps simple math, definitions, and textbook concepts
+  offline without false `"cannot verify"` refusals.
 
 ### Zoids v2 battles
 - Bout budget 420 s split from a 180 s per-attempt deadline (attempt 1 can't

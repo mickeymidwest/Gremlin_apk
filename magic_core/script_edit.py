@@ -145,6 +145,18 @@ async def apply_fix(
     backup = backup_path(path)
     shutil.copy2(path, backup)
 
+    if project_root:
+        try:
+            mutation_log.append_mutation(project_root, {
+                "kind": "script_edit_inflight",
+                "status": "in_flight",
+                "target_file": str(path.resolve()),
+                "problem": problem,
+                "backup_path": str(backup),
+            })
+        except Exception:
+            pass
+
     path.write_text(new_content)
 
     if path.suffix == ".py":
@@ -166,6 +178,16 @@ async def apply_fix(
         except asyncio.CancelledError:
             path.write_text(original_content)
             backup.unlink(missing_ok=True)
+            if project_root:
+                try:
+                    mutation_log.append_mutation(project_root, {
+                        "kind": "script_edit_aborted",
+                        "status": "aborted",
+                        "target_file": str(path.resolve()),
+                        "problem": problem,
+                    })
+                except Exception:
+                    pass
             raise
         if not result.ok:
             path.write_text(original_content)  # revert
