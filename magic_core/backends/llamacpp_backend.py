@@ -1150,8 +1150,27 @@ class LlamaCppBackend(ModelBackend):
         used twice in quick succession doesn't pay reload cost twice."""
         async with self._lock:
             self._drop_mm_handler()
-            self._llm = None
+            llm, self._llm = self._llm, None
             self._cvec_keepalive = None
+            self._free_llm(llm)
+
+    @staticmethod
+    def _free_llm(llm) -> None:
+        """Free a dropped Llama's VRAM NOW. llama-cpp-python's Llama sits in
+        reference cycles (its ExitStack callbacks), so `self._llm = None` alone
+        left the weights on the GPU until a gc pass happened to run -- live
+        2026-11-29: after /private/end unloaded the 26B uncensored Gemma its
+        6.2 GB stayed allocated with nothing loaded, and the next load failed
+        with "Failed to load model from file"."""
+        if llm is None:
+            return
+        try:
+            llm.close()
+        except Exception:
+            pass
+        del llm
+        import gc
+        gc.collect()
 
     def idle_seconds(self) -> float:
         """0.0 whenever nothing is actually loaded (nothing to evict,
@@ -1164,7 +1183,8 @@ class LlamaCppBackend(ModelBackend):
 
     async def close(self) -> None:
         self._drop_mm_handler()
-        self._llm = None
+        llm, self._llm = self._llm, None
+        self._free_llm(llm)
         self._executor.shutdown(wait=False)
 
     # ------------------------------------------------------------ vision
