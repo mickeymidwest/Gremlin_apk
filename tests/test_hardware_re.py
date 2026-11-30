@@ -315,3 +315,18 @@ def test_ifixit_wiki_markup_is_cleaned():
            "[link|https://guide-images.example/x|this trick].")
     assert hw.clean_wiki(raw) == ("Heat an iOpener and apply it. Screen seam: Do not pry at this seam. "
                                   "Use the Anti-Clamp or this trick.")
+
+
+@pytest.mark.parametrize("msg", ["Raspberry Pi 4 Model B", "hw_identify Raspberry Pi 4 Model B"])
+def test_tool_arg_hw_action_routes_to_hardware_re(env, msg):
+    make, queries, _ = env
+    g = _Gemma()
+    c = make(g)
+    r = c.post("/rea", headers=H, json={"tool": "hw_identify", "message": msg})
+    assert r.status_code == 200
+    d = r.get_json()
+    assert d["ok"] is True
+    hist = g.text_calls[-1]["history"]
+    assert "HARDWARE IDENTIFY" in hist
+    assert "Raspberry Pi 4" in hist
+    assert "Raspberry Pi 4" in (queries[0] if queries else "")

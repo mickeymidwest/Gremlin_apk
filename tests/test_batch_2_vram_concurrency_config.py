@@ -431,8 +431,13 @@ def test_27_background_compaction_skips_gpu_when_recently_used_or_locked(tmp_pat
         gpu.idle = 60.0
         r2 = client.post("/chat", json={"message": "hello again"}, headers={"Authorization": "Bearer tok"})
         assert r2.status_code == 200
-        time.sleep(0.25)
-        summary_calls_after = [p for p in gpu.calls if "running summary" in p.lower() or "earlier messages" in p.lower()]
+        deadline = time.monotonic() + 2.0
+        summary_calls_after = []
+        while time.monotonic() < deadline:
+            summary_calls_after = [p for p in gpu.calls if "running summary" in p.lower() or "earlier messages" in p.lower()]
+            if summary_calls_after:
+                break
+            time.sleep(0.05)
         assert len(summary_calls_after) >= 1
     finally:
         loop.call_soon_threadsafe(loop.stop)

@@ -2108,7 +2108,6 @@ def create_app(
                                             completion_tokens=turn_usage.get("completion_tokens", 0),
                                             head=result.get("head", ""),
                                             source=result.get("source", ""))
-            _maybe_compact(conv_key)
             result["synced_count"] = synced_count
             # Cumulative usage for the WHOLE conversation, not just this turn.
             result["conversation_usage"] = conversation_history.usage_totals(conv_key)
@@ -2116,6 +2115,7 @@ def create_app(
             _emit_turn_timing("/chat", result, _timing, _t_req0)
         finally:
             _fg_exit()
+        _maybe_compact(conv_key)
         _spawn_watchdog(message, result.get("answer", ""))
         _fire_post_turn("/chat", message, result)
         return jsonify(result)
@@ -2789,13 +2789,13 @@ def create_app(
                                             completion_tokens=turn_usage.get("completion_tokens", 0),
                                             head=final.get("head", ""),
                                             source=final.get("source", ""))
-                                _maybe_compact(conv_key)
                                 final["synced_count"] = synced_count
                                 final["conversation_usage"] = conversation_history.usage_totals(conv_key)
                                 _emit_turn_timing("/chat/stream", final, _timing, _t_req0)
                                 if not _fg_released:
                                     _fg_released = True
                                     _fg_exit()
+                                _maybe_compact(conv_key)
                                 _spawn_watchdog(message, ans_text)
                                 if _pulse_prefix and final.get("answer"):
                                     final["answer"] = _pulse_prefix + str(final["answer"])
@@ -4242,7 +4242,12 @@ def create_app(
         active_target = _rea_active_target(explicit_target)
 
         # --- 3. Explicit tool or quick-command button ---
-        cmd_raw = (f"{tool_arg} {message}".strip() if tool_arg else message).strip()
+        norm_tool = (tool_arg or "").strip().lower().replace("-", "_")
+        norm_head = (message.strip().split(None, 1)[0].lower().replace("-", "_") if message.strip() else "")
+        if tool_arg and norm_tool != norm_head:
+            cmd_raw = f"{tool_arg} {message}".strip()
+        else:
+            cmd_raw = (message or tool_arg or "").strip()
         if not cmd_raw:
             st = _rea_status_payload()
             t_label = st["active_target"]["name"] if st.get("active_target") else "none (upload an APK/file or tap Phone Apps)"
@@ -4549,10 +4554,14 @@ def create_app(
             return jsonify({**_rea_status_payload(), "ok": True, "answer": shortcut_report}), 200
 
         # --- 4. Direct REA MCP tool call or URL/path inspection ---
-        parsed_t, _ = inspect_mod.parse_tool_and_target(cmd_raw, tool_arg)
+        is_hw_tool = norm_tool in _hw.ACTIONS or norm_head in _hw.ACTIONS
+        parsed_t, _ = (None, None) if is_hw_tool else inspect_mod.parse_tool_and_target(cmd_raw, tool_arg)
         is_direct_path_or_url = bool(
-            _re.match(r"^https?://", cmd_raw, _re.I)
-            or (len(cmd_raw.split()) == 1 and inspect_mod._resolve_target_path(cmd_raw, root) is not None)
+            not is_hw_tool
+            and (
+                _re.match(r"^https?://", cmd_raw, _re.I)
+                or (len(cmd_raw.split()) == 1 and inspect_mod._resolve_target_path(cmd_raw, root) is not None)
+            )
         )
         if parsed_t or is_direct_path_or_url:
             try:
