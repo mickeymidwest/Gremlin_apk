@@ -245,6 +245,132 @@ def _CODING_VETO_SAFE(text: str) -> bool:
     return bool(_GENERIC_CODING.search(text) and not _TIME_SENSITIVE.search(text) and not _CLI_TOOL.search(text))
 
 
+_EXPLICIT_WEB_ASK = re.compile(
+    r"\b(?:look\s+(?:that|this|it)\s+up|look\s+up\b|google\s+(?:that|this|it|for)\b|"
+    r"search\s+(?:the\s+(?:web|internet|net)|online|for|that|this|it|up)\b|fact[- ]?check)\b",
+    re.I,
+)
+_NUM_WORD = (
+    r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|"
+    r"forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion)"
+)
+_NUM_TOKEN = rf"(?:-?\d[\d,]*(?:\.\d+)?|\b{_NUM_WORD}(?:[\s-]+{_NUM_WORD})*\b)"
+_DATE_OR_YEAR_SPAN_RE = re.compile(
+    r"^\s*(?:19|20)\d\d\s*[-/]\s*(?:19|20)?\d\d\s*\??\s*$"
+    r"|^\s*\d{1,4}\s*[-/]\s*\d{1,2}\s*[-/]\s*\d{1,4}\s*\??\s*$"
+)
+_PURE_EXPR_RE = re.compile(
+    r"^\s*(?:in\s+[^,]{1,35},\s*)?"
+    r"(?:what(?:'?s|\s+is)\s+(?:the\s+(?:value|sum|result|answer)\s+of\s+)?|"
+    r"how\s+much\s+is\s+|calculate\s+|compute\s+|evaluate\s+)?"
+    r"\(?-?\d[\d,]*(?:\.\d+)?\)?(?:\s*(?:[-+*/×÷^%]|\*\*)\s*\(?-?\d[\d,]*(?:\.\d+)?\)?)+"
+    r"\s*(?:=\s*\??|\?)?\s*$",
+    re.I,
+)
+_MATH_QUERY_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.-])-?\d[\d,]*(?:\.\d+)?\s*(?:\+|\*|×|÷|\^|\*\*)\s*-?\d[\d,]*(?:\.\d+)?(?![A-Za-z0-9_.-])"
+    rf"|\b(?:what(?:'?s|\s+is)|how\s+much\s+is|calculate|compute|evaluate|solve)\s+"
+    rf"-?\d[\d,]*(?:\.\d+)?\s*[-/%]\s*-?\d[\d,]*(?:\.\d+)?(?![-/\d])"
+    rf"|{_NUM_TOKEN}\s+(?:plus|minus|times|multiplied\s+by|divided\s+by|mod|modulo|to\s+the\s+power\s+of)\s+{_NUM_TOKEN}"
+    r"|\b\d+(?:\.\d+)?\s*(?:%|percent)\s+of\s+\$?\d[\d,]*(?:\.\d+)?\b"
+    r"|\b(?:\d+(?:\.\d+)?\s+(?:squared|cubed)|(?:square|cube)\s+root\s+of\s+\d+|sqrt\s*\(?\s*\d+|factorial\s+of\s+\d+|\d+\s*!)"
+    r"|\b(?:sum|product|quotient|remainder|average|mean|median|gcd|lcm|greatest\s+common\s+divisor|least\s+common\s+multiple)\s+of\s+-?\d"
+    r"|\b(?:pythagorean\s+theorem|quadratic\s+formula|prime\s+factors?\s+of\s+\d+|is\s+\d+\s+a?\s*prime(?:\s+number)?|"
+    r"area\s+of\s+a\s+(?:circle|triangle|square|rectangle|trapezoid)|circumference\s+of\s+a\s+circle|"
+    r"volume\s+of\s+a\s+(?:sphere|cube|cylinder|cone)|degrees?\s+in\s+a\s+(?:circle|triangle|right\s+angle|straight\s+line)|"
+    r"(?:how\s+many\s+)?sides?\s+(?:does|in|on|has)\s+a\s+(?:triangle|square|pentagon|hexagon|heptagon|octagon|nonagon|decagon))\b"
+    r"|\b(?:solve|simplify|factor)\s+(?:for\s+[a-z]\b|[-+*/^()0-9a-z\s=]{3,})"
+    r"|\b\d*[a-z]\s*[+-]\s*\d+\s*=\s*-?\d+\b",
+    re.I,
+)
+_UNITS = (
+    r"(?:inch|inches|foot|feet|ft|yard|yards|yd|mile|miles|mm|millimeters?|cm|centimeters?|"
+    r"meters?|km|kilometers?|ounce|ounces|oz|pound|pounds|lbs?|gram|grams|kg|kilograms?|"
+    r"ml|milliliters?|liters?|cup|cups|pint|pints|quart|quarts|gallon|gallons|tbsp|tablespoons?|"
+    r"tsp|teaspoons?|celsius|fahrenheit|kelvin|second|seconds|minute|minutes|hour|hours|"
+    r"day|days|week|weeks|month|months|year|years|decade|decades|century|centuries|"
+    r"bit|bits|byte|bytes|kilobytes?|kb|megabytes?|mb|gigabytes?|gb|terabytes?|tb)"
+)
+_UNIT_CONVERSION_RE = re.compile(
+    rf"\b(?:how\s+many\s+{_UNITS}\s+(?:are\s+)?(?:there\s+)?in\s+(?:a|an|one|\d[\d,.]*)\s+{_UNITS}"
+    rf"|convert\s+-?\d[\d,.]*\s*°?\s*{_UNITS}\s+(?:to|into|in)\s+°?\s*{_UNITS}"
+    rf"|-?\d[\d,.]*\s*°?\s*{_UNITS}\s+(?:in|to|into)\s+°?\s*{_UNITS})\b",
+    re.I,
+)
+_DEFINITION_OR_LANG_RE = re.compile(
+    r"^\s*(?:in\s+[^,]{1,35},\s*)?define\s+(?:the\s+(?:word|term)\s+)?[\"']?[a-z][a-z'-]{1,30}[\"']?\s*[?.!]*$"
+    r"|\b(?:what\s+does|what(?:'?s|\s+is))\s+(?:the\s+(?:word|term|phrase|idiom)\s+)?[\"']?[a-z][a-z'-]{1,30}[\"']?\s+mean\s*(?:in\s+english)?\s*[?.!]*$"
+    r"|\b(?:definition|meaning|etymology)\s+of\s+(?:the\s+(?:word|term|phrase|idiom)\s+)?[\"']?[a-z][a-z'-]{1,30}[\"']?\s*[?.!]*$"
+    r"|\b(?:synonyms?|antonyms?|plural|past\s+tense|part\s+of\s+speech)\s+(?:for|of)\s+[\"']?[a-z][a-z'-]{1,30}[\"']?"
+    r"|\bwhat\s+rhymes\s+with\s+[\"']?[a-z][a-z'-]{1,25}[\"']?"
+    r"|\b(?:how\s+do\s+(?:you|i)\s+spell|spell\s+the\s+word)\s+[\"']?[a-z][a-z'-]{1,30}[\"']?"
+    r"|\b(?:how\s+do\s+you\s+say|translate)\b.{1,40}\b(?:in|into|to)\s+"
+    r"(?:spanish|french|german|italian|portuguese|japanese|chinese|mandarin|korean|arabic|russian|hindi|latin|greek|dutch|swedish|polish)\b"
+    r"|\b(?:difference\s+between|when\s+to\s+use)\s+[\"']?(?:affect\s+(?:and|vs\.?)\s+effect|its\s+(?:and|vs\.?)\s+it'?s|"
+    r"their\s*,?\s*there\s*(?:,?\s*and\s+they'?re)?|your\s+(?:and|vs\.?)\s+you'?re|who\s+(?:and|vs\.?)\s+whom|"
+    r"then\s+(?:and|vs\.?)\s+than|fewer\s+(?:and|vs\.?)\s+less|lay\s+(?:and|vs\.?)\s+lie|i\.e\.?\s+(?:and|vs\.?)\s+e\.g\.?)[\"']?",
+    re.I,
+)
+_CHECKIN_OR_TOY_RE = re.compile(
+    r"\b(?:you\s+(?:still\s+)?(?:there|awake|around)|still\s+there|can\s+you\s+hear\s+me|testing\s+1\s*2\s*3|mic\s+check)\b"
+    r"|^\s*(?:in\s+[^,]{1,35},\s*)?(?:name|list|give\s+me|pick|choose)\s+"
+    r"(?:a|an|one|two|three|four|five|\d+)\s+(?:random\s+|primary\s+|common\s+|simple\s+|basic\s+)?"
+    r"(?:colou?rs?|numbers?|animals?|fruits?|words?|letters?|shapes?|continents?|days?\s+of\s+the\s+week|months?\s+of\s+the\s+year)\b",
+    re.I,
+)
+_EXTERNAL_MEDIA_OR_ATTRIBUTION_RE = re.compile(
+    r"\b(?:movie|film|show|series|anime|cartoon|manga|comic|episode|season|song|track|album|"
+    r"book|novel|game|band|rapper|singer|actor|actress|director|directed|creator|author|"
+    r"wrote|written\s+by|created\s+by|invented|discovered|founded|built|starring|played|"
+    r"cast|plot|ending|villain|character|who|when|where)\b",
+    re.I,
+)
+_GENERAL_CONCEPT_RE = re.compile(
+    r"\b(?:photosynthesis|mitosis|meiosis|osmosis|cellular\s+respiration|water\s+cycle|"
+    r"rock\s+cycle|carbon\s+cycle|nitrogen\s+cycle|states\s+of\s+matter|plate\s+tectonics|"
+    r"natural\s+selection|greenhouse\s+effect|food\s+chain|doppler\s+effect|"
+    r"kinetic\s+energy|potential\s+energy|thermodynamics|electromagnetism|"
+    r"covalent\s+bonds?|ionic\s+bonds?|acids?\s+and\s+bases?|periodic\s+table|"
+    r"protons?\s*,?\s*neutrons?\s*(?:,?\s*and\s+electrons?)?|dna\s+(?:and|vs\.?)\s+rna|"
+    r"gravity|inertia|friction|refraction|diffraction|condensation|evaporation|"
+    r"boiling\s+point\s+of\s+water|freezing\s+point\s+of\s+water|(?:temp(?:erature)?\s+does\s+water|water\s+(?:boils?|freezes?))|"
+    r"speed\s+of\s+light|speed\s+of\s+sound|chemical\s+(?:formula|symbol)\s+(?:for|of)\s+"
+    r"(?:water|salt|oxygen|carbon\s+dioxide|gold|silver|iron|sodium|hydrogen|helium|nitrogen)|"
+    r"why\s+is\s+the\s+sky\s+blue|why\s+is\s+grass\s+green|how\s+do\s+rainbows?\s+form|"
+    r"what\s+causes\s+(?:thunder|lightning|tides|seasons|rainbows?|earthquakes?)|why\s+do\s+leaves\s+change\s+colou?r|"
+    r"primary\s+colou?rs?|how\s+many\s+continents|planets?\s+in\s+(?:the|our)\s+solar\s+system|"
+    r"supply\s+and\s+demand|compound\s+interest|opportunity\s+cost|what\s+is\s+inflation|"
+    r"big\s+o\s+notation|recursion|polymorphism|encapsulation|linked\s+lists?|binary\s+search|hash\s+tables?|"
+    r"stack\s+(?:and|vs\.?)\s+queue|tcp\s+(?:and|vs\.?)\s+udp|http\s+(?:and|vs\.?)\s+https|"
+    r"metaphor|simile|alliteration|oxymoron|hyperbole|personification|onomatopoeia|palindrome|anagram)\b",
+    re.I,
+)
+
+
+def is_offline_knowledge(message: str) -> bool:
+    """True for intrinsic questions that need no web lookup: basic arithmetic,
+    invariant unit conversions, word definitions/grammar, conversational check-ins,
+    and standard textbook concepts (unless explicitly asked to search or paired
+    with live/current/CLI/academic/media cues)."""
+    t = _clean_prompt_text(message)
+    if not t:
+        return False
+    if _EXPLICIT_WEB_ASK.search(t) or _TIME_SENSITIVE.search(t) or _tech_lookup(t):
+        return False
+    if re.search(r"\b(papers?|stud(?:y|ies)|arxiv|peer[- ]reviewed)\b", t, re.I):
+        return False
+    if _CHECKIN_OR_TOY_RE.search(t):
+        return True
+    if (_PURE_EXPR_RE.match(t) and not _DATE_OR_YEAR_SPAN_RE.match(t)) or _MATH_QUERY_RE.search(t) or _UNIT_CONVERSION_RE.search(t):
+        return True
+    if _DEFINITION_OR_LANG_RE.search(t):
+        return True
+    if _GENERAL_CONCEPT_RE.search(t) and not _EXTERNAL_MEDIA_OR_ATTRIBUTION_RE.search(t):
+        return True
+    return False
+
+
 def should_search(message: str) -> bool:
     """True only for a genuine factual / current-info request about the
     outside world. Deterministic and side-effect free -- this is the whole
@@ -253,13 +379,16 @@ def should_search(message: str) -> bool:
     The gate, in order:
       1. Questions about THIS machine or Magic himself never web-search
          (they go through the local look / plain chat instead).
-      2. A "strong" lookup -- a factual-lookup phrase anywhere ("how many",
+      2. Basic arithmetic, invariant unit conversions, definitions/grammar,
+         check-ins, and standard textbook concepts stay offline unless the
+         user explicitly asks to search or adds a live/time-sensitive cue.
+      3. A "strong" lookup -- a factual-lookup phrase anywhere ("how many",
          "who won", "what is the"), a declarative-lookup ("price of X"), or
          a terse topic lookup ("resident evil 2026") -- always qualifies,
          and crucially OVERRIDES a greeting or an opinion word in the same
          message. That is what lets "how many people liked the new RE, I
          thought it was awesome" search despite the word "thought".
-      3. General multi-word external questions (yes/no, 'why did', 'does X')
+      4. General multi-word external questions (yes/no, 'why did', 'does X')
          also qualify once local, creative, opinion, smalltalk, self-addressed,
          and generic coding questions are excluded."""
     multi = _split_multi_items(message)
@@ -275,6 +404,8 @@ def should_search(message: str) -> bool:
         # creative/writing ask (hard veto -- even with a factual phrase in it).
         # A CLI/tooling how-to ("a bash script for apt upgrade") is NOT creative
         # writing, so a real tech-lookup overrides the "script for" veto.
+        return False
+    if is_offline_knowledge(text):
         return False
     fl = bool(_FACTUAL_LOOKUP.search(text))
     decl = bool(_DECLARATIVE_LOOKUP.search(text))
@@ -842,7 +973,14 @@ def _correction_followup(message: str, history: str = "") -> bool:
     """Re-search when a user pushes back or clarifies what show/fact they meant
     in an ongoing web/factual thread (even without a '?' or 'who' opener)."""
     m = (message or "").strip()
-    if not history or len(m) < 8 or _SELF_LOCAL.search(m) or _CREATIVE.search(m) or _SMALLTALK.search(m):
+    if (
+        not history
+        or len(m) < 8
+        or _SELF_LOCAL.search(m)
+        or _CREATIVE.search(m)
+        or _SMALLTALK.search(m)
+        or is_offline_knowledge(m)
+    ):
         return False
     if not _CORRECTION_CUES.search(m) or not _content_tokens(m):
         return False
@@ -850,7 +988,7 @@ def _correction_followup(message: str, history: str = "") -> bool:
         "Looked it up just now:" in history
         or bool(_DRAFT_FACT_CLAIMS.search(history))
         or any(
-            (not _SELF_LOCAL.search(u) and not _CODING_VETO_SAFE(u) and not _CREATIVE.search(u) and _content_tokens(u))
+            (not _SELF_LOCAL.search(u) and not _CODING_VETO_SAFE(u) and not _CREATIVE.search(u) and not is_offline_knowledge(u) and _content_tokens(u))
             for u in (ln[len("User:"):].strip() for ln in history.splitlines() if ln.startswith("User:"))
         )
     )
@@ -863,7 +1001,7 @@ def _tech_followup(message: str, history: str = "") -> bool:
     follow-up isn't answered from stale memory."""
     if not history or not _TECH_ASK.search(message or ""):
         return False
-    if _SELF_LOCAL.search(message or ""):
+    if _SELF_LOCAL.search(message or "") or is_offline_knowledge(message or ""):
         return False
     users = [l[len("User:"):] for l in history.splitlines() if l.startswith("User:")]
     return bool(_CLI_TOOL.search(" ".join(users[-3:])))
@@ -882,11 +1020,23 @@ def needs_fact_check(message: str, draft: str) -> bool:
     multi = _split_multi_items(m)
     if multi:
         if not any(
-            not (_SELF_LOCAL.search(it) or _CREATIVE.search(it) or _SMALLTALK.search(it) or _CODING_VETO_SAFE(it))
+            not (
+                _SELF_LOCAL.search(it)
+                or _CREATIVE.search(it)
+                or _SMALLTALK.search(it)
+                or _CODING_VETO_SAFE(it)
+                or is_offline_knowledge(it)
+            )
             for it in multi
         ):
             return False
-    elif _SELF_LOCAL.search(m) or _CREATIVE.search(m) or _SMALLTALK.search(m) or _CODING_VETO_SAFE(m):
+    elif (
+        _SELF_LOCAL.search(m)
+        or _CREATIVE.search(m)
+        or _SMALLTALK.search(m)
+        or _CODING_VETO_SAFE(m)
+        or is_offline_knowledge(m)
+    ):
         return False
     return bool(_DRAFT_FACT_CLAIMS.search(d))
 
@@ -895,7 +1045,13 @@ def can_fallback_search(message: str) -> bool:
     """True when a question-shaped prompt can safely trigger a fallback web search
     if the model admitted it doesn't know or claimed to search without evidence."""
     t = (message or "").strip()
-    if len(t) < _MIN_FALLBACK_SEARCH_CHARS or _SELF_LOCAL.search(t) or _CREATIVE.search(t) or _SMALLTALK.search(t):
+    if (
+        len(t) < _MIN_FALLBACK_SEARCH_CHARS
+        or _SELF_LOCAL.search(t)
+        or _CREATIVE.search(t)
+        or _SMALLTALK.search(t)
+        or is_offline_knowledge(t)
+    ):
         return False
     return bool(_looks_like_question(t) or _FACTUAL_LOOKUP.search(t) or _DECLARATIVE_LOOKUP.search(t))
 
@@ -1074,7 +1230,7 @@ async def gather(message: str, *, limit: int | None = None, history: str = "", f
         if not targets and force:
             targets = [
                 it for it in multi
-                if not _SELF_LOCAL.search(it) and not _CREATIVE.search(it) and not _SMALLTALK.search(it)
+                if not _SELF_LOCAL.search(it) and not _CREATIVE.search(it) and not _SMALLTALK.search(it) and not is_offline_knowledge(it)
             ]
         if not targets:
             return None, ""

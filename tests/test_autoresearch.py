@@ -82,6 +82,29 @@ NO_SEARCH = [
     "are you an ai",
     "whats your code written in",
     "what model are you running",
+    # basic arithmetic, unit conversions, definitions, check-ins, and textbook concepts
+    "what is 2+2",
+    "In one sentence, what is 2+2?",
+    "what's 17 times 23?",
+    "what is two plus two?",
+    "what is 100 / 4?",
+    "what is 25% of 80?",
+    "what is the square root of 144?",
+    "how many sides does a hexagon have?",
+    "how many cm in an inch?",
+    "how many seconds are in an hour?",
+    "convert 100 fahrenheit to celsius",
+    "define ephemeral",
+    "what does ubiquitous mean?",
+    "what is the definition of serendipity?",
+    "how do you spell definitely?",
+    "difference between affect and effect",
+    "hey, quick check -- you there?",
+    "what is photosynthesis?",
+    "why is the sky blue?",
+    "how do rainbows form?",
+    "at what temperature does water boil?",
+    "what is big o notation?",
 ]
 
 
@@ -258,3 +281,82 @@ def test_gather_survives_search_raising(monkeypatch):
     monkeypatch.setattr(autoresearch.web_search, "search", _boom)
     srcs, ev = asyncio.run(autoresearch.gather("what is the capital of australia"))
     assert srcs is None and autoresearch.is_no_source(ev)
+
+
+def test_simple_math_and_definitions_skip_web_and_never_refuse_grounding(monkeypatch, tmp_path):
+    from magic_core import guardrails_config
+    from magic_core.magic import reply
+
+    guardrails_config.reset_cache()
+    # Explicit search, attribution, and live queries still trigger web search as intended
+    assert autoresearch.should_search("look up 2+2 online") is True
+    assert autoresearch.should_search("who discovered gravity?") is True
+    assert autoresearch.should_search("research papers on photosynthesis") is True
+    assert autoresearch.should_search("what is big o") is True  # anime 'The Big O'
+
+    # Drafts with percentages/times/dollars on intrinsic math prompts do NOT trigger fact-check retry
+    assert autoresearch.needs_fact_check(
+        "what's 17 times 23?",
+        "17 times 23 equals 391, since 17 times 20 is 340 and 17 times 3 is 51.",
+    ) is False
+    assert autoresearch.needs_fact_check(
+        "what is 25% of $80?",
+        "25% of $80 is $20, because one quarter of 80 dollars is 20 dollars.",
+    ) is False
+    assert autoresearch.can_fallback_search("what is 2+2") is False
+    assert autoresearch._correction_followup(
+        "wait, what is 2+2?",
+        "User: who won the game\nMagic: ...\n(Looked it up just now: espn.com)\n",
+    ) is False
+
+    search_calls = []
+
+    def _forbid_search(q, limit=5, timeout=12):
+        search_calls.append(q)
+        raise AssertionError(f"Unexpected web search for {q!r}")
+
+    monkeypatch.setattr(autoresearch.web_search, "search", _forbid_search)
+    monkeypatch.setattr(reply, "_PLAN", False)
+    monkeypatch.setattr(reply, "_REVISE", False)
+    monkeypatch.setattr(reply.look, "wants", lambda *a, **k: [])
+    monkeypatch.setattr(reply.look, "workspace_probe", lambda *a, **k: ([], ""))
+
+    class _MathBackend:
+        async def generate(self, prompt, max_tokens=2048, temperature=0.4, history=None):
+            assert "Live web search results" not in prompt
+            return type("R", (), {
+                "ok": True,
+                "text": "Two plus two is 4.",
+                "model": "magic",
+                "meta": {},
+            })()
+
+        async def generate_stream(self, prompt, max_tokens=2048, temperature=0.4, history=None):
+            assert "Live web search results" not in prompt
+            yield "Two plus two is 4."
+
+    be = _MathBackend()
+    for prompt in ("what is 2+2", "In one sentence, what is 2+2?"):
+        out = asyncio.run(reply.answer(be, prompt, str(tmp_path)))
+        assert out["answer"] == "Two plus two is 4."
+        assert "cannot verify" not in out["answer"].lower()
+        assert "didn't get a usable source" not in out["answer"].lower()
+        assert "Looked it up just now" not in out["answer"]
+        assert "web" not in out
+
+    async def _collect_stream():
+        deltas = []
+        done = None
+        async for kind, payload in reply.answer_stream(be, "what is 2+2", str(tmp_path)):
+            if kind == "delta":
+                deltas.append(payload)
+            elif kind == "done":
+                done = payload
+        return "".join(deltas), done
+
+    streamed, done_obj = asyncio.run(_collect_stream())
+    assert streamed == "Two plus two is 4."
+    assert done_obj and done_obj["answer"] == "Two plus two is 4."
+    assert "web" not in done_obj
+    assert search_calls == []
+

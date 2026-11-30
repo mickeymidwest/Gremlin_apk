@@ -908,7 +908,7 @@ async def _maybe_search_retry(primary, message: str, root: str, history: str,
                               usage_sink: Optional[dict] = None):
     """Fallback web lookup when an unsearched draft admits ignorance, claims an
     unrun search, or states verifiable external facts (years, counts, breakdowns)."""
-    if not text or _CASUAL_RE.match((message or "").strip()):
+    if not text or _CASUAL_RE.match((message or "").strip()) or autoresearch.is_offline_knowledge(message):
         return None, "", ""
     try:
         from .. import action_honesty as _ah
@@ -1060,7 +1060,7 @@ async def _prepare_turn(primary, message: str, root: str, history: str, fallback
             _timing_set("prepare_ms", round((time.perf_counter() - _t_prep0) * 1000, 1))
             return {"looped": looped, "looked": looked, "evidence": evidence}
     web_sources, web_ev = None, ""
-    if not looked:
+    if not looked and not autoresearch.is_offline_knowledge(message):
         _t_web0 = time.perf_counter()
         _web_metrics: dict = {"rerank_ms": 0.0}
         _web_tok = autoresearch._METRICS_SINK.set(_web_metrics)
@@ -1209,7 +1209,9 @@ async def answer_stream(primary, message: str, root: str,
         web_sources, web_ev = prep["web_sources"], prep["web_ev"]
         prompt, hist, ctx = prep["prompt"], prep["hist"], prep["ctx"]
 
-        if autoresearch.is_no_source(web_ev):
+        if autoresearch.is_no_source(web_ev) and not (
+            _SCOPED_TURN.get() is None and autoresearch.is_offline_knowledge(message)
+        ):
             yield "delta", _NO_SOURCE_REPLY
             await _post_answer_bookkeeping(primary, message, root, _NO_SOURCE_REPLY, False, "magic", history=history)
             yield "done", _with_act(_reply(_NO_SOURCE_REPLY, source="magic", head=_backend_head_name(primary)))
@@ -1490,7 +1492,9 @@ async def answer(primary, message: str, root: str,
     looked, evidence = prep["looked"], prep["evidence"]
     web_sources, web_ev = prep["web_sources"], prep["web_ev"]
     prompt, hist, ctx = prep["prompt"], prep["hist"], prep["ctx"]
-    _no_source = autoresearch.is_no_source(web_ev)
+    _no_source = autoresearch.is_no_source(web_ev) and not (
+        _SCOPED_TURN.get() is None and autoresearch.is_offline_knowledge(message)
+    )
     if _no_source:
         await _post_answer_bookkeeping(primary, message, root, _NO_SOURCE_REPLY, False, "magic", history=history)
         return _reply(_NO_SOURCE_REPLY, source="magic", head=_backend_head_name(primary),
