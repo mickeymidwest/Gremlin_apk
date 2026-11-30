@@ -134,6 +134,33 @@ models:
     top_k: 64
     repeat_penalty: 1.0
 
+  # Private Mode's default model: the same Gemma 4 26B-A4B MoE, uncensored --
+  # HauhauCS "Balanced" built from the official QAT weights
+  # (HauhauCS/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-MTP, Q4_K_M,
+  # sha256 3c131334...; mmproj BF16 sha256 b5346e5b...). Same split and context
+  # as the primary; only ever loaded by Private Mode (one GPU model at a time,
+  # so entering Private Mode swaps it in for the primary).
+  - name: gemma4-26b-a4b-uncensored
+    type: local_gguf
+    display_name: "Gemma 4 26B-A4B Uncensored (HauhauCS QAT Balanced Q4_K_M)"
+    model_path: "/home/mickey/Downloads/gremlin/models/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-Q4_K_M.gguf"
+    footprint_mb: 6200
+    n_ctx: 16384
+    n_gpu_layers: -1
+    flash_attn: true
+    use_mmap: true
+    use_mlock: false
+    kv_cache_type: q8_0
+    chat_format: gemma4
+    mmproj_path: "/home/mickey/Downloads/gremlin/models/mmproj-Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-BF16.gguf"
+    mmproj_offload: false
+    cpu_tensor_patterns:
+      - 'blk\.([0-9]|1[0-9]|2[0-5])\.ffn_.*_exps\.weight'
+    temperature: 1.0
+    top_p: 0.95
+    top_k: 64
+    repeat_penalty: 1.0
+
   # Fallback when the local model errors outright. export GEMINI_API_KEY=...
   # CPU offload helper (Mickey's GPU-primary + CPU-helper design): runs on the
   # CPU in a CUDA-isolated subprocess (zero VRAM) so it is CONCURRENT with the

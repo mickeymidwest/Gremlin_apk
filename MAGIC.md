@@ -703,6 +703,19 @@ unchanged. Every 7.5 GB-era cap was re-audited. What moved:
   every cited probe must have run with output, every figure must trace to probe
   output — otherwise DONE is rejected and the model must re-probe.
 
+### Private Mode on the 26B
+- Private Mode (local-only plugin) now defaults to **`gemma4-26b-a4b-uncensored`**
+  — HauhauCS "Balanced", built from the official Gemma 4 QAT weights (Q4_K_M,
+  16.8 GB, sha256 `3c131334…`, with its own mmproj). Same CPU/GPU split and
+  16k context as the primary, ~6.2 GiB VRAM. "Uncensored" is now a property of
+  the model, not of a smaller roster: the 8–12B abliterated models stay as
+  fallbacks, and if the default isn't available Private Mode falls back down
+  that roster — never to the censored primary.
+- One GPU model at a time: entering Private Mode swaps the 26B in for the
+  primary. `unload()` now frees a model's VRAM deterministically
+  (`Llama.close()` + gc) — before, a dropped 26B could stay allocated until a gc
+  pass and the next load failed with "Failed to load model from file".
+
 ### Unchanged on purpose
-- The systemd zoid timer (4:00 AM / Thursday pause), Private Mode, and the
-  8 GB-VRAM caps (q4_0 KV on the 12B/14B entries, 16k Gemma context).
+- The systemd zoid timer (4:00 AM / Thursday pause) and the 8 GB-VRAM caps
+  (q4_0 KV on the 12B/14B entries, 16k Gemma context).
