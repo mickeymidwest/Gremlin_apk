@@ -83,3 +83,50 @@ def recall(project_root: str, message: str, *, max_chars: int = 1500,
     if not chosen:
         return ""
     return "What you already know about THIS project:\n" + "\n".join(f"- {c}" for c in chosen)
+
+
+def anchor_path(project_root: str, thread_key: str = "default") -> Path:
+    import hashlib
+    tid = hashlib.sha256((thread_key or "default").encode("utf-8")).hexdigest()[:16]
+    return Path(project_root) / ".magic" / "anchors" / f"{tid}.json"
+
+
+def load_anchor(project_root: str, thread_key: str = "default") -> dict:
+    from .history import ConversationHistory
+    return ConversationHistory(project_root).get_anchor(thread_key)
+
+
+def save_anchor(
+    project_root: str,
+    thread_key: str = "default",
+    *,
+    goal: str | None = None,
+    constraints: list[str] | None = None,
+    ruled_out: list[str] | None = None,
+    files_in_play: list[str] | None = None,
+    merge: bool = True,
+) -> dict:
+    from .history import ConversationHistory
+    return ConversationHistory(project_root).set_anchor(
+        thread_key,
+        goal=goal,
+        constraints=constraints,
+        ruled_out=ruled_out,
+        files_in_play=files_in_play,
+        merge=merge,
+    )
+
+
+def format_anchor(anchor: dict) -> str:
+    lines: list[str] = []
+    if anchor.get("goal"):
+        lines.append(f"- Goal: {anchor['goal']}")
+    if anchor.get("constraints"):
+        lines.append("- Constraints: " + "; ".join(anchor["constraints"]))
+    if anchor.get("ruled_out"):
+        lines.append("- Ruled out: " + "; ".join(anchor["ruled_out"]))
+    if anchor.get("files_in_play"):
+        lines.append("- Files in play: " + ", ".join(anchor["files_in_play"]))
+    if not lines:
+        return ""
+    return "Pinned thread anchor (survives compaction):\n" + "\n".join(lines)

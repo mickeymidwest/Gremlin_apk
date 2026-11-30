@@ -226,6 +226,19 @@ _ESC_SYSTEM = (
     "Change only what is needed to make the failing check pass. Never weaken, skip "
     "or delete tests. No prose outside the fence.")
 
+_PLAN_ESC_SYSTEM = (
+    "You are a senior engineer helping a local coding agent plan a fix. "
+    "Write a concise, concrete plan specifying: Root cause (1 line), "
+    "Symbols/files to touch (exact names/paths), Verification test (exact test), "
+    "and 3-6 numbered steps (Step 1 reads/inspects before editing). "
+    "No code blocks, no prose outside the plan.")
+
+_DIAG_ESC_SYSTEM = (
+    "You are a senior engineer diagnosing a first test/verification failure for a "
+    "local coding agent. In <= 6 concise lines, state the exact root cause, which "
+    "symbol/file needs changing, and what the local agent should edit next. "
+    "Do NOT write a full patch or touch tests.")
+
 _DIFF_FENCE_RE = re.compile(r"```(?:diff|patch)?\s*\n(.*?)```", re.S)
 
 
@@ -268,6 +281,8 @@ class Escalator:
         self.purpose = purpose
         self.loop = loop
         self.uses_left = int(uses)
+        self.plan_uses_left = 1
+        self.diagnose_uses_left = 1
         self.cfg = cfg or get_config(root)
         self.log: list[dict] = []
 
@@ -277,13 +292,62 @@ class Escalator:
             return None, None
         return heads[0], self.registry.get(heads[0])
 
-    def _call(self, backend, prompt: str):
-        coro = backend.generate(prompt, system=_ESC_SYSTEM, max_tokens=ESCALATION_MAX_TOKENS,
+    def _call(self, backend, prompt: str, *, system: str = _ESC_SYSTEM,
+              max_tokens: int = ESCALATION_MAX_TOKENS):
+        coro = backend.generate(prompt, system=system, max_tokens=max_tokens,
                                 temperature=0.2)
         if self.loop is not None and self.loop.is_running():
             fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
             return fut.result(timeout=ESCALATION_TIMEOUT_S + 10)
         return asyncio.run(asyncio.wait_for(coro, timeout=ESCALATION_TIMEOUT_S + 10))
+
+    def plan(self, context: str, system: str = _PLAN_ESC_SYSTEM) -> str:
+        """Optional Venice/cloud planning draft for multi-file or complex tasks.
+        Never raises; returns '' if unavailable or exhausted."""
+        if self.plan_uses_left <= 0:
+            return ""
+        head, backend = self._head()
+        if backend is None:
+            return ""
+        self.plan_uses_left -= 1
+        red = lambda t: provider_keys.redact_outbound_secrets(t, root=self.root)  # noqa: E731
+        try:
+            r = self._call(backend, red(context)[:6000], system=system or _PLAN_ESC_SYSTEM, max_tokens=700)
+        except Exception:
+            return ""
+        if not getattr(r, "ok", False):
+            return ""
+        text = (getattr(r, "text", "") or "").strip()
+        self.log.append({"kind": "plan", "head": head, "ok": bool(text)})
+        return text
+
+    def diagnose(self, task_prompt: str, signal: str, repo: str | Path) -> str:
+        """Optional Venice/cloud first-failure diagnosis so the local model
+        executes the fix sharper on the next turn. Never raises."""
+        if self.diagnose_uses_left <= 0:
+            return ""
+        head, backend = self._head()
+        if backend is None:
+            return ""
+        self.diagnose_uses_left -= 1
+        red = lambda t: provider_keys.redact_outbound_secrets(t, root=self.root)  # noqa: E731
+        compact = red(_compact_signal(signal))
+        slices = file_slices(repo, signal, root=self.root)
+        prompt = (
+            f"Task:\n{red(task_prompt)[:1600]}\n\n"
+            f"First verification failure:\n{compact}\n\n"
+            f"Relevant source:\n{slices or '(none found)'}\n\n"
+            "Diagnose the root cause and exact edit needed."
+        )
+        try:
+            r = self._call(backend, prompt, system=_DIAG_ESC_SYSTEM, max_tokens=600)
+        except Exception:
+            return ""
+        if not getattr(r, "ok", False):
+            return ""
+        text = (getattr(r, "text", "") or "").strip()
+        self.log.append({"kind": "diagnose", "head": head, "ok": bool(text)})
+        return text
 
     def __call__(self, task_prompt: str, signal: str, repo: str | Path,
                  check: Callable[[], tuple[bool, str]]) -> dict:

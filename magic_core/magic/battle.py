@@ -394,18 +394,21 @@ def _parse_turn(text: str) -> tuple[str, Optional[ToolCall], str]:
 
 _PLAN_SYSTEM = """\
 You are about to attempt a coding task. Before touching anything, write a
-short plan: 3-6 numbered steps, concrete, in order. Step 1 is always to
-list_dir / repo_map and read the files named in the task -- do not assume
-any path. Do NOT solve it here -- just the plan. No prose around it.
+short, concrete plan that specifies:
+- Root cause: <1-line hypothesis of the bug or gap>
+- Symbols/files to touch: <exact symbol names and file paths>
+- Verification test: <exact test file or pytest command>
+- Steps: 3-6 numbered steps, in order. Step 1 is always to list_dir / repo_map
+  and read the files named in the task -- do not assume any path.
+Do NOT solve it here or write code blocks -- just the plan.
 """
 
 
 def _score_plan(plan: str, task: Task) -> int:
     """A pure rubric for plan quality -- higher is better. Rewards the shape
-    that makes a small model execute well (a few concrete numbered steps that
-    look before touching and name something concrete from the task) and
-    penalises the shapes that waste the battle (an inline code solution, or a
-    wall of prose with no steps)."""
+    that makes a small model execute well (concrete numbered steps that look
+    before touching, name root cause, exact symbols/files to touch, and the
+    verification test) and penalises inline code or walls of prose."""
     if not plan or not plan.strip():
         return -3
     lines = [l for l in plan.splitlines() if l.strip()]
@@ -430,6 +433,13 @@ def _score_plan(plan: str, task: Task) -> int:
     if re.search(r"\b(edit|writ|replac|chang|add|implement|fix|renam|return|remov|updat)\w*\b",
                  plan, re.I):
         score += 1
+    # sharper first-shot reasoning fields: root cause, symbols/files to touch, verification test
+    if re.search(r"\b(root\s*cause|caused\s+by|because|bug\s+is|fails?\s+(?:when|because))\b", plan, re.I):
+        score += 1
+    if re.search(r"(?:symbols?(?:/files?)?\s*(?:to\s+touch)?|files?\s+to\s+touch|[\w./-]+\.(?:py|kt|js|ts|c|h)\b|\b[A-Za-z_]\w*\(\))", plan, re.I):
+        score += 1
+    if re.search(r"\b(verification\s*test|verify|pytest|gradlew|test_\w+)\b", plan, re.I):
+        score += 1
     # penalise an inline solution (plans should not contain the code) ...
     if "```" in plan or re.search(r"(?m)^\s*(def |class |function )\w", plan):
         score -= 2
@@ -446,13 +456,57 @@ def _score_plan(plan: str, task: Task) -> int:
 _CPU_PLAN_BUDGET = float(os.environ.get("MAGIC_CPU_PLAN_BUDGET", "10"))
 
 
-def _plan(task: Task, model: Model, skills: Sequence[Skill], samples: int = 2, helper=None) -> str:
+def should_escalate_plan(task: Task, impact_brief: str = "") -> bool:
+    """True when planning benefits from an escalation model (multi-file task,
+    callers spread across >=2 files, or explicit cross-module cue)."""
+    prompt = getattr(task, "prompt", "") or ""
+    files_in_prompt = set(re.findall(r"[\w./-]+\.(?:py|kt|js|ts|c|h|cc|cpp|go|rs)\b", prompt))
+    if len(files_in_prompt) >= 2:
+        return True
+    if re.search(r"\b(multi[- ]?file|cross[- ]?module|across\s+files|refactor|architecture)\b", prompt, re.I):
+        return True
+    if impact_brief:
+        caller_files = set(re.findall(r"([\w./-]+\.(?:py|kt|js|ts|c|h|go|rs)):\d+:", impact_brief))
+        if len(caller_files) >= 2:
+            return True
+    return False
+
+
+def _impact_plan_summary(impact_brief: str) -> str:
+    """Compact location-only summary of an impact brief for `_plan` (file/line
+    headers, caller references, and matching test paths, without raw `def` lines)."""
+    if not impact_brief or not impact_brief.strip():
+        return ""
+    kept: list[str] = []
+    in_defs = False
+    for ln in impact_brief.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if s.startswith("DEFINITIONS:"):
+            in_defs = True
+            continue
+        if s.startswith(("DEFINITION:", "CALLERS:", "REFERENCES:", "MATCHING TESTS:")):
+            in_defs = False
+            kept.append(s)
+        elif s.startswith(("===", "- ")):
+            kept.append(s)
+        elif not in_defs and re.match(r"^[\w./-]+:\d+:", s):
+            kept.append(s[:120])
+    return "\n".join(kept)[:1200]
+
+
+def _plan(task: Task, model: Model, skills: Sequence[Skill], samples: int = 2,
+          helper=None, impact_brief: str = "", plan_escalate=None) -> str:
     """Pre-battle planning pass (MAGIC.md section 8, #5 + #7): draws
     `samples` plan drafts and keeps the best by _score_plan (a pure
     structural rubric -- HARNESS-SURVEY #10), so the opening move list is
     the stronger of two and the small model spends the ReAct loop executing
     rather than figuring out where to start."""
     ctx = f"TASK: {task.prompt}"
+    brief_summary = _impact_plan_summary(impact_brief)
+    if brief_summary:
+        ctx += f"\n\nIMPACT BRIEF:\n{brief_summary}"
     # admit on _skill_rank (not _skill_matches) so a pure-semantic match
     # reaches the plan context too, consistent with _assemble_system.
     matched = sorted((s for s in skills if _skill_rank(s, task) >= 2),
@@ -460,6 +514,20 @@ def _plan(task: Task, model: Model, skills: Sequence[Skill], samples: int = 2, h
     if matched:
         ctx += "\n\nRelevant procedures from past runs:\n" + "\n".join(s.render() for s in matched)
     drafts: list = []
+    if plan_escalate is not None and should_escalate_plan(task, impact_brief):
+        try:
+            if hasattr(plan_escalate, "complete"):
+                esc_r = plan_escalate.complete(
+                    [{"role": "user", "content": ctx}], system=_PLAN_SYSTEM, max_tokens=600)
+                esc_txt = (getattr(esc_r, "text", "") or "").strip()
+            else:
+                esc_txt = (plan_escalate(ctx, _PLAN_SYSTEM) or "").strip()
+            if esc_txt:
+                drafts.append(esc_txt)
+        except QuotaExhausted:
+            raise
+        except Exception:
+            pass
     if helper is not None:
         # Two heads at once: the GPU model + the CPU helper, concurrently (no
         # VRAM contention). HARDENED (2026-11-13): the GPU draft is the
@@ -669,6 +737,84 @@ def _parse_pytest_pass_count(output: str) -> int:
     return -1
 
 
+_SYMBOL_STOP = frozenset({
+    "test", "tests", "file", "files", "line", "lines", "error", "errors",
+    "python", "pytest", "true", "false", "none", "return", "function",
+})
+
+
+def _extract_target_symbols(prompt: str) -> list[str]:
+    """Extract candidate symbol names from the task prompt."""
+    seen: list[str] = []
+    patterns = (
+        r"`([A-Za-z_]\w{2,})`",
+        r"\b([A-Za-z_]\w{2,})\(\)",
+        r"\b([a-z]+_[a-z0-9_]+)\b",
+        r"\b([A-Z][a-z]+[A-Z][A-Za-z0-9]*)\b",
+    )
+    for pat in patterns:
+        for m in re.finditer(pat, prompt or ""):
+            sym = m.group(1)
+            if sym and sym.lower() not in _SYMBOL_STOP and sym not in seen:
+                seen.append(sym)
+            if len(seen) >= 3:
+                return seen
+    return seen
+
+
+def _matching_test_files(task: Task, repo_path: str, prompt_files: list[str]) -> list[str]:
+    """Locate test files matching the prompt's target files or symbols."""
+    root = Path(repo_path)
+    if not root.is_dir():
+        return []
+    skip = {".git", "venv", ".venv", "__pycache__", "node_modules", ".pytest_cache"}
+    all_tests: list[str] = []
+    for fp in sorted(root.rglob("*.py")):
+        try:
+            rel = fp.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        if any(p in skip for p in fp.parts):
+            continue
+        name = fp.name
+        if name.startswith("test_") or name.endswith("_test.py"):
+            all_tests.append(rel)
+    if not all_tests:
+        return []
+    stems = {Path(f).stem.lower() for f in prompt_files}
+    stems.update(s.lower() for s in _extract_target_symbols(task.prompt or ""))
+    if getattr(task, "test_filter", None):
+        stems.add(str(task.test_filter).lower())
+    matched = [t for t in all_tests if any(st and st in t.lower() for st in stems)]
+    return (matched or all_tests)[:4]
+
+
+def _impact_brief(task: Task, repo_path: str, toolhost: ShellToolHost) -> str:
+    """Gather a compact deterministic impact brief before unlocking edits:
+    target symbol definition, callers, and matching test file(s)."""
+    if getattr(toolhost, "readonly", False):
+        return ""
+    try:
+        prompt = task.prompt or ""
+        syms = _extract_target_symbols(prompt)
+        prompt_files = re.findall(r"[\w./-]+\.(?:py|kt|js|ts|c|h|go|rs)\b", prompt)
+        sections: list[str] = []
+        if syms:
+            sym = syms[0]
+            fs_res = toolhost.run(ToolCall(name="find_symbol", args={"symbol": sym}))
+            if fs_res.ok and fs_res.output.strip() and "not found" not in fs_res.output[:40].lower():
+                sections.append("DEFINITION:\n" + fs_res.output.strip()[:700])
+            fc_res = toolhost.run(ToolCall(name="find_callers", args={"symbol": sym}))
+            if fc_res.ok and fc_res.output.strip() and "no references" not in fc_res.output[:40].lower():
+                sections.append("CALLERS:\n" + fc_res.output.strip()[:600])
+        tests = _matching_test_files(task, repo_path, prompt_files)
+        if tests:
+            sections.append("MATCHING TESTS:\n" + "\n".join(f"- {t}" for t in tests))
+        return "\n\n".join(sections)
+    except Exception:
+        return ""
+
+
 def _initial_scout(task: Task, repo_path: str, toolhost: ShellToolHost) -> str:
     """Gemini-style locate-before-reading scout: run cheap deterministic repo_map
     + targeted symbol grep from task anchors before Step 1 so the pilot doesn't
@@ -751,7 +897,9 @@ def run_battle(task: Task, repo_path: str, model: Model,
                think: bool = False,
                escalate=None,
                turn_lookahead: bool = False,
-               skill_statuses: Sequence[str] = ("active",)) -> Transcript:
+               skill_statuses: Sequence[str] = ("active",),
+               plan_escalate=None,
+               diagnose_escalate=None) -> Transcript:
     """on_done: optional `() -> (passed: bool, signal: str)` run when the
     agent says DONE -- False rejects the DONE and feeds the signal back.
     lessons: one-line takeaways from past lost battles on similar tasks
@@ -837,9 +985,29 @@ def run_battle(task: Task, repo_path: str, model: Model,
 
     # Opt-in cloud escalation: counts consecutive deterministic verification
     # failures (any passing check ends the battle, so failures are consecutive
-    # by construction); on the 2nd, ONE cloud turn may propose a diff that only
-    # counts if the same check passes. Never raises into the battle.
-    _verify_fails = {"n": 0, "escalated": False}
+    # by construction); on the 1st failure, optional diagnosis escalation gives
+    # the local pilot a sharp root-cause pointer; on the 2nd, ONE cloud turn may
+    # propose a diff that only counts if the same check passes.
+    if plan_escalate is None and escalate is not None and callable(getattr(escalate, "plan", None)):
+        plan_escalate = escalate.plan
+    if diagnose_escalate is None and escalate is not None and callable(getattr(escalate, "diagnose", None)):
+        diagnose_escalate = escalate.diagnose
+    _verify_fails = {"n": 0, "escalated": False, "diagnosed": False}
+
+    def _maybe_diagnose_first_failure(signal: str) -> str:
+        if (diagnose_escalate is None or _verify_fails["diagnosed"]
+                or _verify_fails["n"] != 1 or readonly):
+            return ""
+        _verify_fails["diagnosed"] = True
+        _emit("cloud_diagnosis", "1st verification failure -- requesting diagnosis", ok=True)
+        try:
+            diag = (diagnose_escalate(task.prompt, signal or "", repo_path) or "").strip()
+        except Exception:
+            diag = ""
+        if diag:
+            transcript.steps.append(StepRecord(
+                kind="note", content=f"harness: escalation diagnosis -- {diag}"[:600]))
+        return diag
 
     def _maybe_escalate(signal: str, check):
         _verify_fails["n"] += 1
@@ -878,6 +1046,11 @@ def run_battle(task: Task, repo_path: str, model: Model,
     if _scout:
         opening += f"\n\nINITIAL LOCATE SCOUT (read exact target lines before editing):\n{_scout}"
         _emit("scout", "initial repo_map + symbol hits ready")
+    _impact = _impact_brief(task, repo_path, toolhost)
+    if _impact:
+        opening += f"\n\nIMPACT BRIEF (definition, callers, matching tests):\n{_impact}"
+        transcript.steps.append(StepRecord(kind="note", content=f"IMPACT BRIEF\n{_impact[:1000]}"))
+        _emit("impact_brief", "symbol definition, callers, and tests mapped")
     if lessons:
         opening += ("\n\nLESSONS from past attempts at tasks like this "
                     "(avoid repeating these):\n" + "\n".join(f"- {x}" for x in lessons[:4]))
@@ -896,7 +1069,8 @@ def run_battle(task: Task, repo_path: str, model: Model,
     except Exception:
         pass
     if plan:
-        p = _plan(task, model, skills, helper=plan_helper)
+        p = _plan(task, model, skills, helper=plan_helper,
+                  impact_brief=_impact, plan_escalate=plan_escalate)
         if p:
             transcript.steps.append(StepRecord(kind="note", content=f"PLAN\n{p}"))
             opening += f"\n\nYour plan:\n{p}\n\nFollow it. Adjust only if a step turns out wrong."
@@ -1034,6 +1208,8 @@ def run_battle(task: Task, repo_path: str, model: Model,
                         transcript.final_message = (
                             f"(cloud assist) {_esc.get('detail', 'verified fix applied')}")
                         break
+                    _diag = _maybe_diagnose_first_failure(signal)
+                    _diag_block = f"\n\nDIAGNOSIS (apply locally):\n{_diag}" if _diag else ""
                     _fix = ("rewrite the whole file with write_file (a compile error high "
                             "up means the rest is guesswork)" if protect_glob or
                             re.search(r"won't compile|undefined reference|error:|isn't exercising",
@@ -1041,7 +1217,7 @@ def run_battle(task: Task, repo_path: str, model: Model,
                             else "fix exactly that -- edit_file for one line, write_file to "
                                  "redo the file")
                     messages.append({"role": "user", "content":
-                        "REJECTED -- you said DONE but the check still fails:\n\n" + signal +
+                        "REJECTED -- you said DONE but the check still fails:\n\n" + signal + _diag_block +
                         "\n\nYou are NOT done until the check passes. Read the FIRST problem "
                         f"in that output and {_fix}. Then re-run the check."})
                     unclear_strikes = 0
@@ -1064,9 +1240,11 @@ def run_battle(task: Task, repo_path: str, model: Model,
                         transcript.final_message = (
                             f"(cloud assist) {_esc.get('detail', 'verified fix applied')}")
                         break
+                    _diag = _maybe_diagnose_first_failure(vc.output)
+                    _diag_block = f"\n\nDIAGNOSIS (apply locally):\n{_diag}" if _diag else ""
                     messages.append({"role": "user", "content":
                         "REJECTED -- you edited files after your last check, and verification fails:\n\n"
-                        + vc.output + "\n\nFix this failure and verify before saying DONE."})
+                        + vc.output + _diag_block + "\n\nFix this failure and verify before saying DONE."})
                     _emit("done_rejected", vc.output[:200], ok=False)
                     unclear_strikes = 0
                     continue

@@ -42,6 +42,12 @@ class Conversation:
     def has_history(self, key: str = DEFAULT_KEY) -> bool:
         return self._h.has_history(key)
 
+    def get_anchor(self, key: str = DEFAULT_KEY) -> dict:
+        return self._h.get_anchor(key)
+
+    def set_anchor(self, key: str = DEFAULT_KEY, **kwargs) -> dict:
+        return self._h.set_anchor(key, **kwargs)
+
 
 def wants_clear(message: str) -> bool:
     """True for 'clear', 'forget', 'start over', 'new conversation', etc."""
@@ -146,3 +152,9 @@ class Threads:
         idx = self._load()
         if idx.pop(thread_id, None) is not None:
             self._save(idx)
+
+    def get_anchor(self, thread_id: str) -> dict:
+        return self._convo.get_anchor(self._key(thread_id))
+
+    def set_anchor(self, thread_id: str, **kwargs) -> dict:
+        return self._convo.set_anchor(self._key(thread_id), **kwargs)

@@ -507,6 +507,20 @@ def create_app(
     netsec_sched = _netsec_sched_mod.NetSecScheduler(project_root)
     app._netsec_scheduler = netsec_sched
 
+    from . import pulse as _pulse_mod
+    pulse_monitor = _pulse_mod.get_pulse_monitor()
+    app._pulse_monitor = pulse_monitor
+
+    def _prepend_pulse_prefix(payload: Optional[dict]) -> Optional[dict]:
+        if isinstance(payload, dict) and payload.get("answer"):
+            try:
+                prefix = pulse_monitor.consume_chat_prefix()
+            except Exception:
+                prefix = ""
+            if prefix:
+                payload["answer"] = prefix + str(payload["answer"])
+        return payload
+
     # Explicit, observable state for one /chat turn's progress -- see
     # agent_state.py's module docstring. Wrapping actions.execute() in
     # this also fixes a real gap: those two call sites below previously
@@ -682,6 +696,23 @@ def create_app(
         from . import resource as _res
         ok, summary, checks = _res.doctor_report(str(project_root))
         return jsonify({"ok": ok, "summary": summary, "checks": checks})
+
+    @app.route("/pulse", methods=["GET"])
+    def pulse_status():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        return jsonify(pulse_monitor.status())
+
+    @app.route("/pulse/ack", methods=["POST"])
+    def pulse_ack():
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        body = request.get_json(silent=True) or {}
+        alert_id = body.get("id")
+        acked = pulse_monitor.acknowledge(str(alert_id) if alert_id else None)
+        return jsonify({"ok": True, "acked": acked, **pulse_monitor.status()})
 
     # ---- On-demand Zoids battles (Settings -> Start / Stop Battle) -------
     # magic.service stays up (unlike the 4 AM run, which heavy.sh stops it
@@ -1550,6 +1581,29 @@ def create_app(
             state_store.delete_thread(thread_id)
         return jsonify({"ok": True})
 
+    @app.route("/conversations/<thread_id>/anchor", methods=["GET", "PUT"])
+    def conversation_anchor(thread_id):
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        conv_key_auth = request.headers.get("Authorization", "") or "default"
+        try:
+            conv_key, _ = _resolve_thread_key(conv_key_auth, thread_id)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        if request.method == "PUT":
+            body = request.get_json(silent=True) or {}
+            anchor = conversation_history.set_anchor(
+                conv_key,
+                goal=body.get("goal"),
+                constraints=body.get("constraints"),
+                ruled_out=body.get("ruled_out"),
+                files_in_play=body.get("files_in_play"),
+                merge=bool(body.get("merge", True)),
+            )
+            return jsonify({"ok": True, "anchor": anchor})
+        return jsonify({"ok": True, "anchor": conversation_history.get_anchor(conv_key)})
+
     @app.route("/command", methods=["POST"])
     def command():
         """The Magic command surface for the app: {cmd, args} -> the same
@@ -1982,6 +2036,7 @@ def create_app(
                     source=action_result.get("source", ""),
                 )
                 action_result["conversation_usage"] = conversation_history.usage_totals(conv_key)
+                _prepend_pulse_prefix(action_result)
                 _emit_turn_timing("/chat", action_result, _timing, _t_req0)
                 _fire_post_turn("/chat", message, action_result)
                 return jsonify(action_result)
@@ -2044,6 +2099,7 @@ def create_app(
             result["synced_count"] = synced_count
             # Cumulative usage for the WHOLE conversation, not just this turn.
             result["conversation_usage"] = conversation_history.usage_totals(conv_key)
+            _prepend_pulse_prefix(result)
             _emit_turn_timing("/chat", result, _timing, _t_req0)
         finally:
             _fg_exit()
@@ -2673,10 +2729,21 @@ def create_app(
                     async with state_machine.phase(agent_state.AgentState.REASONING):
                         stream_be = await _resolve_chat_backend(message, magic_backend, timing=_timing)
                         stream_head = _backend_head_name(stream_be)
+                        try:
+                            _pulse_prefix = pulse_monitor.consume_chat_prefix()
+                        except Exception:
+                            _pulse_prefix = ""
+                        _pulse_sent = False
                         async for kind, payload in magic_reply.answer_stream(
                             stream_be, message, str(project_root),
                             history=history_txt, fallback=fallback,
                         ):
+                            if kind == "delta" and _pulse_prefix and not _pulse_sent:
+                                _pulse_sent = True
+                                try:
+                                    bridge.put_nowait(("delta", _pulse_prefix))
+                                except _queue.Full:
+                                    return
                             if kind == "done":
                                 final = payload
                                 if stream_head and not final.get("head"):
@@ -2717,6 +2784,8 @@ def create_app(
                                     _fg_released = True
                                     _fg_exit()
                                 _spawn_watchdog(message, ans_text)
+                                if _pulse_prefix and final.get("answer"):
+                                    final["answer"] = _pulse_prefix + str(final["answer"])
                             try:
                                 bridge.put_nowait((kind, payload))
                             except _queue.Full:
@@ -3407,21 +3476,29 @@ def create_app(
 
     @app.route("/admin/stop", methods=["POST"])
     def admin_stop():
-        """Roadmap #106. The nightly zoid_loop.py practice loop already
-        checks data/zoid_stop between rounds and halts cleanly (see
-        deploy/zoid-nightly.sh) -- this makes that reachable over HTTP.
-        It doesn't touch work already running; /admin/abort does that."""
+        """Roadmap #106. The nightly zoid_loop.py / Zoids v2 practice loop
+        checks data/zoid_stop safely between rounds/steps and halts after the
+        current round/step completes (see deploy/zoid-nightly.sh) -- it does
+        NOT perform an instant mid-generation stop. Use /admin/abort to cancel
+        active server jobs now."""
         auth_error = _check_admin_auth()
         if auth_error:
             return auth_error
         stop_path = project_root / "data" / "zoid_stop"
         stop_path.parent.mkdir(parents=True, exist_ok=True)
         stop_path.touch()
-        mutation_log.append_mutation(str(project_root), {"kind": "admin_stop_requested"})
+        mutation_log.append_mutation(str(project_root), {
+            "kind": "admin_stop_requested",
+            "halts_at": "after_current_round_or_step",
+        })
         return jsonify({
             "ok": True,
-            "note": "zoid_stop set -- the nightly practice loop will halt at its next check. "
-                    "To stop a running job use /admin/abort; see agent_state below "
+            "zoid_stop_set": True,
+            "halts_at": "after_current_round_or_step",
+            "immediate": False,
+            "note": "zoid_stop set -- halts after the current round/step completes "
+                    "(checked safely between rounds/bouts, not an instant mid-generation stop). "
+                    "To cancel a running job now use /admin/abort; see agent_state below "
                     "for whether one is actually running.",
             "agent_state": state_machine.state.value,
             "busy": state_machine.state.value != "idle",
@@ -3431,15 +3508,27 @@ def create_app(
     def admin_abort():
         """Stops work that's running now, unlike /admin/stop, which only
         tells the practice loop not to start another round. A self-edit that
-        hasn't committed yet undoes its own patch on the way out. An
-        in-progress model generation can't be interrupted, so its slot frees
-        once it finishes. Streaming chats aren't tracked here."""
+        hasn't committed yet undoes its own patch on the way out. Protected
+        system processes (pacman, sudo, systemctl, snapper) are left alone
+        and reported in still_running / note. An in-progress model generation
+        can't be interrupted mid-call, so its slot frees once it finishes.
+        Streaming chats aren't tracked here."""
         auth_error = _check_admin_auth()
         if auth_error:
             return auth_error
         result = job_control.abort()
+        still = result.get("still_running") or []
+        note = result.get("note") or (
+            f"still running: {', '.join(still)}" if still else "no residual child processes running"
+        )
         mutation_log.append_mutation(str(project_root), {"kind": "admin_abort", **result})
-        return jsonify({"ok": True, **result})
+        return jsonify({
+            "ok": True,
+            **result,
+            "note": note,
+            "agent_state": state_machine.state.value,
+            "busy": state_machine.state.value != "idle",
+        })
 
     @app.errorhandler(job_control.JobAborted)
     def job_aborted(e):
@@ -4793,6 +4882,8 @@ def serve(registry: ModelRegistry, router: Router, project_root: str, port: int 
     asyncio.run_coroutine_threadsafe(_warm(), loop)
     if getattr(app, "_netsec_scheduler", None) is not None:
         app._netsec_scheduler.start()
+    if getattr(app, "_pulse_monitor", None) is not None:
+        app._pulse_monitor.start()
 
 
     import logging

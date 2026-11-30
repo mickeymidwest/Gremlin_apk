@@ -361,6 +361,22 @@ async def apply_patch(
         if check.returncode != 0:
             return {"applied": False, "reason": f"patch does not apply cleanly:\n{check.stderr}"}
 
+        target_files = sorted({
+            m.group(1).strip()
+            for m in re.finditer(r"^(?:\+\+\+|---)\s+(?:[ab]/)?([^\t\r\n]+)", patch_text, re.M)
+            if m.group(1).strip() and m.group(1).strip() != "/dev/null"
+        })
+        try:
+            mutation_log.append_mutation(root, {
+                "kind": "self_improve_inflight",
+                "status": "in_flight",
+                "goal": goal,
+                "applied_by": applied_by,
+                "files_changed": target_files,
+            })
+        except Exception:
+            pass
+
         apply_result = _run(["git", "apply", "--index", patch_path], root)
         if apply_result.returncode != 0:
             return {"applied": False, "reason": f"git apply failed:\n{apply_result.stderr}"}
@@ -468,6 +484,15 @@ async def apply_patch(
     except asyncio.CancelledError:
         if revert_on_cancel:
             revert_on_cancel()
+        try:
+            mutation_log.append_mutation(root, {
+                "kind": "self_improve_aborted",
+                "status": "aborted",
+                "goal": goal,
+                "applied_by": applied_by,
+            })
+        except Exception:
+            pass
         raise
     finally:
         os.unlink(patch_path)

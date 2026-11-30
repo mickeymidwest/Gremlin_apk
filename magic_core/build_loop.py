@@ -2057,14 +2057,16 @@ async def run_do_loop(args: str, ctx) -> dict:
         res = await cmd_mod._do_single(step_query, ctx)
         ans = (res.get("answer") or "").strip()
         ran_cmds = [l.strip() for l in ans.splitlines() if l.strip().startswith("$ ")]
-        if res.get("ok") and ans and ans != "(no answer)":
+        oracle_ok = res.get("verified") is not False and "[unverified" not in ans
+        if res.get("ok") and oracle_ok and ans and ans != "(no answer)":
             cmd_summary = ", ".join(ran_cmds) if ran_cmds else "live read-only check"
             verified.append(f"Step {st.index} ({st.title}): verified via {cmd_summary}")
             step_outputs.append(f"[Step {st.index}/{len(steps)}: {st.title}]\n{ans}")
         else:
             all_ok = False
-            unverified.append(f"Step {st.index} ({st.title}): no live output returned")
-            step_outputs.append(f"[Step {st.index}/{len(steps)}: {st.title}] FAILED — no live output")
+            reason = "probe oracle check failed" if (ans and not oracle_ok) else "no live output returned"
+            unverified.append(f"Step {st.index} ({st.title}): {reason}")
+            step_outputs.append(f"[Step {st.index}/{len(steps)}: {st.title}] FAILED — {reason}\n{ans}".strip())
             break
 
     verdict_line = (

@@ -37,6 +37,52 @@ def untrack(future: Future) -> None:
         _running.pop(future, None)
 
 
+def _proc_label(proc) -> str:
+    try:
+        name = proc.name()
+    except _GONE:
+        name = "unknown"
+    pid = getattr(proc, "pid", None)
+    return f"{name} (pid {pid})" if pid is not None else str(name)
+
+
+def _residual_children(attempted: list) -> list[str]:
+    """Return labels for child processes still running after abort() —
+    both PROTECTED processes that were intentionally spared and any
+    stoppable children that survived SIGTERM/SIGKILL."""
+    residual: list[str] = []
+    seen_pids: set[int] = set()
+    try:
+        current = psutil.Process().children(recursive=True)
+    except _GONE:
+        current = []
+    for proc in current:
+        try:
+            name = proc.name()
+            pid = getattr(proc, "pid", None)
+            running = proc.is_running() if callable(getattr(proc, "is_running", None)) else True
+            if not running:
+                continue
+            if name in PROTECTED:
+                residual.append(_proc_label(proc))
+                if pid is not None:
+                    seen_pids.add(pid)
+        except _GONE:
+            pass
+    for proc in attempted:
+        try:
+            pid = getattr(proc, "pid", None)
+            if pid is not None and pid in seen_pids:
+                continue
+            if callable(getattr(proc, "is_running", None)) and proc.is_running():
+                residual.append(_proc_label(proc))
+                if pid is not None:
+                    seen_pids.add(pid)
+        except _GONE:
+            pass
+    return residual
+
+
 def abort() -> dict:
     """Cancels every tracked job, then stops this process's child processes
     except PROTECTED ones. The order matters: a job blocked on a subprocess
@@ -57,7 +103,18 @@ def abort() -> dict:
             proc.kill()
         except _GONE:
             pass
-    return {"cancelled": cancelled, "processes_stopped": len(children)}
+    still_running = _residual_children(children)
+    note = (
+        f"still running: {', '.join(still_running)}"
+        if still_running
+        else "all tracked jobs and stoppable child processes stopped"
+    )
+    return {
+        "cancelled": cancelled,
+        "processes_stopped": len(children),
+        "still_running": still_running,
+        "note": note,
+    }
 
 
 def _stoppable_children() -> list:
