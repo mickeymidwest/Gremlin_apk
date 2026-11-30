@@ -19,9 +19,11 @@ sections below are the current state, not a plan.
 > and Gemini fallback. REA Mode is a full software **and hardware**
 > reverse-engineering cockpit running on Zoid's main engine; `/do` runs in a
 > read-only bubblewrap jail with a deterministic `on_done` oracle; `PulseMonitor`
-> watches hardware & ports; debugging threads pin a compaction-surviving
-> `anchor`. The build log below includes early history (from the old 7.5 GB
-> box); **§1** and **§13** reflect the current 32 GB hardware and architecture.
+> + `hardware_pulse` watch hardware & ports; debugging threads pin a
+> compaction-surviving `anchor`; battle explore tools include lazy on-demand LSP
+> (`lsp_definition`, `lsp_references`, `lsp_diagnostics`). Android app **v4.85**.
+> The build log below includes early history (from the old 7.5 GB box); **§1**
+> and **§13** reflect the current 32 GB hardware and architecture.
 
 ### Build log
 
@@ -690,7 +692,14 @@ unchanged. Every 7.5 GB-era cap was re-audited. What moved:
   protected processes and logs `in_flight` self-edit/script-fix records before
   apply; `/admin/stop` (`data/zoid_stop`) explicitly documents between-rounds/steps
   halting; `autoresearch` keeps simple math, definitions, and textbook concepts
-  offline without false `"cannot verify"` refusals.
+  offline without false `"cannot verify"` refusals and improves conversational
+  coreference via rolling thread summaries (`state_db.thread_summaries` +
+  `compact_rolling`), while `action_honesty` / `grounding` exempt quoted and
+  hypothetical prose without stacking duplicate caveats.
+- **On-demand JSON-RPC LSP** (`magic_core/lsp_client.py`): lazy, idle-evicting
+  (120s TTL) stdio LSP manager (`pyright-langserver`, etc.) exposing
+  `lsp_definition`, `lsp_references`, and `lsp_diagnostics` in `EXPLORE_TOOLS`
+  plus post-edit `.py` diagnostics, strictly workspace-jailed.
 
 ### Zoids v2 battles
 - Bout budget 420 s split from a 180 s per-attempt deadline (attempt 1 can't
