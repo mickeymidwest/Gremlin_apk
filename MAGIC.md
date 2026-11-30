@@ -399,16 +399,26 @@ isn't a thing; skills come from the loop and from here.
 
 1. **Parse/lint before an edit lands** (SWE-agent ACI) — DONE. `write_file` and
    `edit_file` run `_precheck` (`compile()` for `.py`, `json.loads` for `.json`);
-   a broken edit never lands, the model gets the SyntaxError back.
+   a broken edit never lands, the model gets the SyntaxError back. On `.py` edits
+   when an LSP server is available, `ShellToolHost` also appends fresh on-demand
+   LSP diagnostics (`errors` / `warnings`) right alongside `_precheck` output.
 2. **Phase-gated tool space** (SWE-agent; "statewright") — DONE. A battle starts
-   with only `repo_map / read_file / list_dir / run_shell`; `write_file` /
-   `edit_file` unlock after the agent's first `repo_map` or `read_file`. The
+   with only `repo_map / read_file / lsp_definition / lsp_references /
+   lsp_diagnostics / list_dir / run_shell`; `write_file` / `edit_file` unlock
+   after the agent's first explore (`repo_map`, `read_file`, `lsp_*`, etc.). The
    toolhost refuses a locked tool with "look at the code first". `phase_gate=True`
    default.
-3. **Repo map** (Aider) — DONE. `repo_map(query)` tool: `ast`-based symbol index
-   over the repo's `.py` files (module docstring line + top-level defs/classes +
-   class methods), ranked by keyword overlap with the query, top 40. Survives
-   unparseable files. No tree-sitter dep.
+3. **Repo map & on-demand LSP** (Aider + JSON-RPC LSP) — DONE. `repo_map(query)`
+   tool: `ast`-based symbol index over the repo's `.py` files (module docstring
+   line + top-level defs/classes + class methods), ranked by keyword overlap with
+   the query, top 40 (no tree-sitter dep). Paired with lazy, idle-evicting
+   on-demand LSP code intelligence (`magic_core/lsp_client.py` `LspManager`):
+   never starts servers at `magic.service` boot, spawns lazily on first call,
+   terminates idle servers after 120s (`atexit`-safe), enforces the workspace
+   jail, auto-discovers `pyright-langserver` / `basedpyright-langserver` /
+   `pylsp` / `jedi-language-server` (and optional `kotlin-language-server`), and
+   exposes `lsp_definition`, `lsp_references`, and `lsp_diagnostics` in
+   `EXPLORE_TOOLS` (degrades gracefully if none is installed).
 4. **Search/replace edits** (Aider) — DONE. `edit_file(path, search, replace)`:
    exact match then whitespace-flexible fallback, precheck before write. The
    battle protocol now steers the model to it over whole-file `write_file`.

@@ -228,6 +228,9 @@ class ShellToolHost:
                       "`start`, with line numbers (for navigating a big file)",
         "find_symbol": "find_symbol(symbol, path)      -- locate exact line range & body of a function/class",
         "find_callers": "find_callers(symbol, path)    -- find definition + call/import references of `symbol` across files",
+        "lsp_definition": "lsp_definition(path, line, character) -- jump to symbol definition (1-indexed line & character) via on-demand LSP",
+        "lsp_references": "lsp_references(path, line, character, limit) -- find workspace callers/references via on-demand LSP (default limit 20)",
+        "lsp_diagnostics": "lsp_diagnostics(path)              -- sync file and collect real LSP errors & warnings",
         "git_diff":   "git_diff(path)                  -- inspect your working tree diff before DONE",
         "mcp_read":   "mcp_read(tool, args)            -- run an allowed read-only MCP tool if configured",
         "web_docs":   "web_docs(query)                 -- search live online docs/APIs when stuck on an unfamiliar library, flag, or compile error",
@@ -247,7 +250,7 @@ class ShellToolHost:
 
     # Phase-gated tool space (MAGIC.md section 8, #2): a small model does
     # much better when it can't edit before it has looked.
-    EXPLORE_TOOLS = ("repo_map", "grep", "read_file", "read_files", "view_file", "find_symbol", "find_callers", "git_diff", "list_dir", "run_shell", "read_ref", "mcp_read", "web_docs", "skill_view", "delegate_task", "run_script_tools")
+    EXPLORE_TOOLS = ("repo_map", "grep", "read_file", "read_files", "view_file", "find_symbol", "find_callers", "lsp_definition", "lsp_references", "lsp_diagnostics", "git_diff", "list_dir", "run_shell", "read_ref", "mcp_read", "web_docs", "skill_view", "delegate_task", "run_script_tools")
 
     # Tools that mutate state or chain/create tools -- always stripped in readonly mode.
     _READONLY_BLOCKED_TOOLS = frozenset({
@@ -716,6 +719,15 @@ class ShellToolHost:
         )
         if dec.feedback:
             msg = f"{msg}\n{dec.feedback}"
+        if (tool_name in ("write_file", "edit_file") and not self.readonly
+                and p.suffix.lower() == ".py" and os.environ.get("MAGIC_LSP") != "0"):
+            try:
+                from .. import lsp_client
+                lsp_msg = lsp_client.get_lsp_manager().post_edit_diagnostics(self.root, rel)
+                if lsp_msg:
+                    msg = f"{msg}\n\n{lsp_msg}"
+            except Exception:
+                pass
         return ToolResult(True, msg)
 
     def _t_multi_edit(self, args: dict) -> ToolResult:
@@ -1246,6 +1258,53 @@ class ShellToolHost:
             except (OSError, subprocess.TimeoutExpired):
                 pass
         return ToolResult(True, self._clip("\n".join(out)))
+
+    def _t_lsp_definition(self, args: dict) -> ToolResult:
+        """Jump to symbol definition via on-demand LSP (1-indexed line & character)."""
+        rel = self._val(args, "path", "file", "filename")
+        p = self._resolve(rel)
+        if p is None:
+            return ToolResult(False, "path escapes the repo root")
+        if not p.is_file():
+            return ToolResult(False, f"no such file: {rel or '(empty path)'}")
+        try:
+            line = int(args.get("line", 1) or 1)
+            char = int(args.get("character", args.get("col", args.get("column", 1))) or 1)
+        except (TypeError, ValueError):
+            return ToolResult(False, "lsp_definition requires integer 'line' and 'character'")
+        from .. import lsp_client
+        res = lsp_client.get_lsp_manager().definition(self.root, rel, line, char)
+        return ToolResult(bool(res.get("ok")), self._clip(str(res.get("text") or "")))
+
+    def _t_lsp_references(self, args: dict) -> ToolResult:
+        """Find workspace references via on-demand LSP (1-indexed line & character)."""
+        rel = self._val(args, "path", "file", "filename")
+        p = self._resolve(rel)
+        if p is None:
+            return ToolResult(False, "path escapes the repo root")
+        if not p.is_file():
+            return ToolResult(False, f"no such file: {rel or '(empty path)'}")
+        try:
+            line = int(args.get("line", 1) or 1)
+            char = int(args.get("character", args.get("col", args.get("column", 1))) or 1)
+            limit = int(args.get("limit", 20) or 20)
+        except (TypeError, ValueError):
+            return ToolResult(False, "lsp_references requires integer 'line', 'character', and 'limit'")
+        from .. import lsp_client
+        res = lsp_client.get_lsp_manager().references(self.root, rel, line, char, limit=limit)
+        return ToolResult(bool(res.get("ok")), self._clip(str(res.get("text") or "")))
+
+    def _t_lsp_diagnostics(self, args: dict) -> ToolResult:
+        """Sync file content and collect LSP errors & warnings."""
+        rel = self._val(args, "path", "file", "filename")
+        p = self._resolve(rel)
+        if p is None:
+            return ToolResult(False, "path escapes the repo root")
+        if not p.is_file():
+            return ToolResult(False, f"no such file: {rel or '(empty path)'}")
+        from .. import lsp_client
+        res = lsp_client.get_lsp_manager().diagnostics(self.root, rel)
+        return ToolResult(bool(res.get("ok")), self._clip(str(res.get("text") or "")))
 
     def _t_list_dir(self, args: dict) -> ToolResult:
         rel = self._val(args, "path", "dir", "directory", "arg") or "."

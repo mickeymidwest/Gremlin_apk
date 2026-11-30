@@ -1391,7 +1391,7 @@ def run_battle(task: Task, repo_path: str, model: Model,
         # Phase gate (#2): the editing tools open once the agent has
         # actually looked at the code.
         if (phase_gate and result.ok and "write_file" not in toolhost.allowed
-                and call.name in ("repo_map", "read_file", "read_files", "view_file", "find_symbol", "grep", "find_callers", "git_diff")):
+                and call.name in ("repo_map", "read_file", "read_files", "view_file", "find_symbol", "find_callers", "lsp_definition", "lsp_references", "lsp_diagnostics", "grep", "git_diff")):
             toolhost.unlock_all()
             if not static_system:
                 system, _ = _assemble_system(task, facts, skills, toolhost)
