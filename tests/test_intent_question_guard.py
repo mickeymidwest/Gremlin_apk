@@ -51,3 +51,21 @@ def test_real_projects_still_build():
     for msg in ["build me a tip calculator app", "make me a website for my band"]:
         assert not intent._CODE_TEXT_HINT.search(msg), msg
         assert not intent._QUESTION_HINT.search(msg), msg
+
+
+def test_slash_commands_bypass_intent_classifier():
+    import asyncio
+
+    class _ExplodingRouter:
+        def get_backend(self, *a, **kw):
+            raise AssertionError("router must not be called for registered slash commands")
+
+    for msg in [
+        "/do check available disk space on / using df -h /",
+        "/build a todo app",
+        "/fix crash in server.py",
+        "/defense surface",
+        "/help",
+    ]:
+        res = asyncio.run(intent.classify(_ExplodingRouter(), "magic", msg, act_mode=True))
+        assert res.action == "chat", msg

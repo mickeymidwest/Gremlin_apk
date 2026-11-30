@@ -433,6 +433,17 @@ async def classify(router: Router, model_name: str, message: str, min_confidence
     if not text:
         return Intent(action="chat", confidence=1.0)
 
+    # Explicit slash commands (/do, /build, /fix, /inspect, /defense, ...) belong
+    # to magic.commands.dispatch and must never be hijacked by intent classification.
+    if text.startswith("/"):
+        head = text[1:].partition(" ")[0].lower()
+        try:
+            from .magic import commands as _cmds
+            if head in _cmds.COMMANDS or head in _cmds._HIDDEN_COMMANDS or head == "help":
+                return Intent(action="chat", confidence=1.0)
+        except Exception:
+            pass
+
     quick = fast_path(text)
     if quick:
         return _finalize(Intent(action=quick, args={}, confidence=1.0), text)
