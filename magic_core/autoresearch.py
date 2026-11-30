@@ -48,6 +48,21 @@ _CREATIVE = re.compile(_VETO_PATS["creative"], re.I)
 _OPINION = re.compile(_VETO_PATS["opinion"], re.I)
 _SMALLTALK = re.compile(_VETO_PATS["smalltalk"], re.I)
 
+_SELF_META_RE = re.compile(
+    r"\b(?:looking at yourself|what do you think you(?:'re| are) lacking"
+    r"|make you run smoother|besides upgrading hardware|your own (?:code|architecture|guardrails|loop|prompts?)"
+    r"|what(?:'s| is) holding you back|if you could upgrade yourself)\b",
+    re.I,
+)
+_CONVERSATIONAL_REACTION_RE = re.compile(
+    r"\b(?:you can (?:really )?see (?:his|her|their|its|the)\b"
+    r"|(?:his|her|their) (?:growth|development|arc|progression|evolution)\b"
+    r"|from the (?:show|series|anime|book|manga) to the (?:movie|film|sequel)\b"
+    r"|(?:character|story) (?:arc|growth|development) (?:was|is)\b"
+    r"|(?:really|totally) (?:shows?|showed) how much (?:he|she|they)\b)",
+    re.I,
+)
+
 # --- what makes something worth a lookup (need at least one) ----------------
 
 _TIME_SENSITIVE = re.compile(_TRIG_PATS["time_sensitive"], re.I)
@@ -399,13 +414,13 @@ def should_search(message: str) -> bool:
         # too short to be a real request, or a big pasted blob (not a query)
         return False
     tech = _tech_lookup(text)
-    if _SELF_LOCAL.search(text) or (_CREATIVE.search(text) and not tech):
+    if _SELF_LOCAL.search(text) or _SELF_META_RE.search(text) or (_CREATIVE.search(text) and not tech):
         # never web-search a question about this box / Magic himself, or a
         # creative/writing ask (hard veto -- even with a factual phrase in it).
         # A CLI/tooling how-to ("a bash script for apt upgrade") is NOT creative
         # writing, so a real tech-lookup overrides the "script for" veto.
         return False
-    if is_offline_knowledge(text):
+    if is_offline_knowledge(text) or _is_conversational_reaction(text):
         return False
     fl = bool(_FACTUAL_LOOKUP.search(text))
     decl = bool(_DECLARATIVE_LOOKUP.search(text))
@@ -508,9 +523,9 @@ def search_query(message: str) -> str:
 # rails (the "who are the playing" -> movie theatres screenshot).
 # A pronoun anywhere means the message leans on the prior turn.
 _ANAPHORIC = re.compile(
-    r"\b(it|its|they|them|their|that(?!'?s\b)|those|these|he|she|him|her|one|ones)\b"
-    r"|\bthe\s+(movie|film|game|show|team|player|book|song|album|episode|"
-    r"season|match|fight|company|stock)\b",
+    r"\b(it|its|itself|they|them|their|theirs|themselves|that(?!'?s\b)|those|these|he|his|him|himself|she|her|hers|herself|one|ones)\b"
+    r"|\b(?:the|that|this)\s+(movie|film|game|show|series|anime|cartoon|team|player|book|manga|song|album|episode|"
+    r"season|match|fight|company|stock|character|actor|director|creator|author|artist|band|error|bug)\b",
     re.I,
 )
 # Question words, stopwords, common verbs, and GENERIC context-dependent
@@ -525,6 +540,8 @@ _SUBJECTLESS = {
     "at", "by", "so", "you", "your", "i", "me", "my", "we", "us", "there", "here",
     "get", "got", "make", "made", "making", "go", "going", "play", "playing",
     "played", "win", "won", "winning", "cost", "costs", "much", "many", "yet",
+    "can", "could", "would", "should", "really", "see", "seen", "saw", "from",
+    "into", "over", "through", "between", "growth", "development", "arc",
     # generic context-dependent nouns & lookup meta-verbs
     "score", "scores", "price", "prices", "rating", "ratings", "result", "results",
     "time", "winner", "game", "games", "matchup", "lineup", "odds", "deal", "deals",
@@ -532,7 +549,36 @@ _SUBJECTLESS = {
     "look", "looked", "search", "searched", "google", "fact", "check", "try",
     "tried", "didnt", "also", "asked", "missed", "forgot", "meant", "talking",
     "lmao", "lol", "haha", "wrong", "nah", "bruh", "shown", "real", "actually",
+    "show", "movie", "film", "series", "character", "episode", "season",
 } | {str(w).lower() for w in _SCFG["reaction_stopwords"]}
+
+
+def _is_conversational_reaction(text: str) -> bool:
+    """True when `text` is a conversational reaction, subjective observation on
+    an ongoing topic, or anaphoric commentary without a factual question or
+    named external entity."""
+    t = _clean_prompt_text(text)
+    if not t:
+        return False
+    if _CONVERSATIONAL_REACTION_RE.search(t) and not _looks_like_question(t):
+        return True
+    # A non-question statement that relies on pronouns/anaphora ("his", "her",
+    # "the show", "the movie") and carries zero content tokens / proper entities
+    # of its own is conversational follow-up commentary unless it's an explicit
+    # lookup or correction.
+    if (
+        not _looks_like_question(t)
+        and not _FACTUAL_LOOKUP.search(t)
+        and not _DECLARATIVE_LOOKUP.search(t)
+        and not _TIME_SENSITIVE.search(t)
+        and not _tech_lookup(t)
+        and not _CORRECTION_CUES.search(t)
+        and bool(_ANAPHORIC.search(t))
+        and not _content_tokens(t)
+        and not _proper_entities(t)
+    ):
+        return True
+    return False
 
 
 def _content_tokens(text: str) -> list[str]:
@@ -549,24 +595,59 @@ def _needs_context(message: str) -> bool:
     return bool(_ANAPHORIC.search(message)) and len(_subject_terms(message)) <= 1
 
 
-def _last_user_topic(history: str) -> str:
-    """The subject words from the most recent prior USER turn."""
+def _extract_summary_or_assistant_topic(history: str, summary: str = "") -> str:
+    """Extract named entities / topic keywords from a rolling thread summary or
+    recent assistant turns when user turns alone don't resolve an anaphoric pronoun."""
+    sources: list[str] = []
+    if summary:
+        sources.append(summary)
+    for ln in reversed((history or "").splitlines()):
+        s = ln.strip()
+        if s.startswith("Magic:"):
+            sources.append(s[len("Magic:"):].strip())
+        elif s.startswith("Conversation summary"):
+            sources.append(s.split(":", 1)[-1].strip())
+        elif s and not s.startswith(("User:", "Earlier in THIS ongoing")):
+            sources.append(s)
+    for src in sources:
+        # Prefer capitalized proper entities first (e.g. "Inuyasha", "SpongeBob", "FastAPI")
+        props = _proper_entities(src)
+        if props:
+            return " ".join(props[:_MAX_QUERY_TOKENS])
+        toks = _content_tokens(src)
+        if toks:
+            return " ".join(toks[:_MAX_QUERY_TOKENS])
+    return ""
+
+
+def _last_user_topic(history: str, summary: str = "") -> str:
+    """The subject words from the most recent prior USER turn (falling back to
+    assistant turns or rolling thread summary when user turns were anaphoric)."""
     users = [l[len("User:"):].strip() for l in (history or "").splitlines()
              if l.startswith("User:")]
     for line in reversed(users):
         toks = _content_tokens(line)
         if toks:
             return " ".join(toks[:_MAX_QUERY_TOKENS])
-    return ""
+    return _extract_summary_or_assistant_topic(history, summary=summary)
 
 
-def contextual_query(message: str, history: str = "") -> str:
+def resolve_context_subject(message: str, history: str = "", summary: str = "") -> str:
+    """Resolve the active subject for an anaphoric/pronoun message from recent
+    turns and/or the rolling thread summary. Returns '' if nothing can be resolved."""
+    topic = _last_user_topic(history, summary=summary)
+    if topic:
+        return topic
+    return _extract_summary_or_assistant_topic(history, summary=summary)
+
+
+def contextual_query(message: str, history: str = "", summary: str = "") -> str:
     """search_query(), but a follow-up that dropped its subject gets the prior
     turn's topic prepended first -- so 'who are they playing' after 'the maple
     leafs game tonight' searches the leafs, not whatever the bare words match."""
     m = (message or "").strip()
-    if history and _needs_context(m):
-        topic = _last_user_topic(history)
+    if (history or summary) and _needs_context(m):
+        topic = resolve_context_subject(m, history, summary=summary)
         if topic and topic.lower() not in m.lower():
             m = f"{topic} {m}"
     return search_query(m)
@@ -831,13 +912,15 @@ def _rank_results(results: list[dict], keep: int = 3, query: str = "", *,
         # bands from Stage 1 while letting the CPU cross-encoder rank within each band.
         band_by_id = {id(r): _key((idx, r, tier))[:4] for idx, r, tier in band}
         stage1 = [r for _, r, _ in band]
-        reranked, ms = rr.rerank(
+        reranked, top_score, ms = rr.rerank_with_scores(
             query,
             stage1,
             lambda item: f"{item.get('title') or ''} — {item.get('snippet') or ''}".strip(),
             len(stage1),
         )
         _add_rerank_ms(metrics_out, ms)
+        if metrics_out is not None and top_score is not None:
+            metrics_out["rerank_top_score"] = round(float(top_score), 4)
         reranked_pos = {id(r): pos for pos, r in enumerate(reranked)}
         ordered = sorted(
             stage1,
@@ -977,9 +1060,11 @@ def _correction_followup(message: str, history: str = "") -> bool:
         not history
         or len(m) < 8
         or _SELF_LOCAL.search(m)
+        or _SELF_META_RE.search(m)
         or _CREATIVE.search(m)
         or _SMALLTALK.search(m)
         or is_offline_knowledge(m)
+        or _is_conversational_reaction(m)
     ):
         return False
     if not _CORRECTION_CUES.search(m) or not _content_tokens(m):
@@ -1001,7 +1086,7 @@ def _tech_followup(message: str, history: str = "") -> bool:
     follow-up isn't answered from stale memory."""
     if not history or not _TECH_ASK.search(message or ""):
         return False
-    if _SELF_LOCAL.search(message or "") or is_offline_knowledge(message or ""):
+    if _SELF_LOCAL.search(message or "") or _SELF_META_RE.search(message or "") or is_offline_knowledge(message or ""):
         return False
     users = [l[len("User:"):] for l in history.splitlines() if l.startswith("User:")]
     return bool(_CLI_TOOL.search(" ".join(users[-3:])))
@@ -1022,20 +1107,24 @@ def needs_fact_check(message: str, draft: str) -> bool:
         if not any(
             not (
                 _SELF_LOCAL.search(it)
+                or _SELF_META_RE.search(it)
                 or _CREATIVE.search(it)
                 or _SMALLTALK.search(it)
                 or _CODING_VETO_SAFE(it)
                 or is_offline_knowledge(it)
+                or _is_conversational_reaction(it)
             )
             for it in multi
         ):
             return False
     elif (
         _SELF_LOCAL.search(m)
+        or _SELF_META_RE.search(m)
         or _CREATIVE.search(m)
         or _SMALLTALK.search(m)
         or _CODING_VETO_SAFE(m)
         or is_offline_knowledge(m)
+        or _is_conversational_reaction(m)
     ):
         return False
     return bool(_DRAFT_FACT_CLAIMS.search(d))
@@ -1048,30 +1137,43 @@ def can_fallback_search(message: str) -> bool:
     if (
         len(t) < _MIN_FALLBACK_SEARCH_CHARS
         or _SELF_LOCAL.search(t)
+        or _SELF_META_RE.search(t)
         or _CREATIVE.search(t)
         or _SMALLTALK.search(t)
         or is_offline_knowledge(t)
+        or _is_conversational_reaction(t)
     ):
         return False
     return bool(_looks_like_question(t) or _FACTUAL_LOOKUP.search(t) or _DECLARATIVE_LOOKUP.search(t))
 
 
 async def _gather_single(message: str, *, limit: int | None = None, history: str = "", force: bool = False,
-                         metrics_out: Optional[dict] = None):
+                         metrics_out: Optional[dict] = None, summary: str = ""):
     """Single-topic search + rank + page-fetch + fail-closed validation."""
     if metrics_out is not None:
         metrics_out.setdefault("rerank_ms", 0.0)
     if limit is None:
         limit = _GATHER_LIMIT
     message = _clean_prompt_text(message)
+    if _is_conversational_reaction(message) or _SELF_META_RE.search(message):
+        return None, ""
     if not force and not should_search(message) and not _tech_followup(message, history) and not _correction_followup(message, history):
         return None, ""
-    cq = contextual_query(message, history)
+    # If a follow-up relies on pronouns/anaphora ("he", "his", "the show", "the movie")
+    # and names no concrete subject of its own, resolve the subject from history/summary
+    # first; if still unresolvable, skip web search rather than searching generic noise.
+    if _needs_context(message) and not _proper_entities(message):
+        resolved_subj = resolve_context_subject(message, history, summary=summary)
+        if not resolved_subj and not _content_tokens(message):
+            return None, ""
+        if not resolved_subj and _ANAPHORIC.search(message):
+            return None, ""
+    cq = contextual_query(message, history, summary=summary)
     # Attach prior topic for short/clued corrections (e.g. 'choked in season 2'),
     # but NOT when the user explicitly redirects to a full standalone subject
     # ('but i asked about the ghost tv on permount plus').
     if _correction_followup(message, history) and not _needs_context(message) and len(_content_tokens(message)) <= 2:
-        topic = _last_user_topic(history)
+        topic = _last_user_topic(history, summary=summary)
         if topic and topic.lower() not in cq.lower():
             cq = f"{topic} {cq}"
     try:
@@ -1140,9 +1242,19 @@ async def _gather_single(message: str, *, limit: int | None = None, history: str
     ]
     if not results:
         return None, NO_USABLE_SOURCE
-    results = _rank_results(results, keep=min(_GATHER_KEEP, max(1, limit)), query=message, metrics_out=metrics_out)
+    rank_q = cq if _needs_context(message) else message
+    local_metrics: dict = {} if metrics_out is None else metrics_out
+    results = _rank_results(results, keep=min(_GATHER_KEEP, max(1, limit)), query=rank_q, metrics_out=local_metrics)
+    top_rr_score = local_metrics.get("rerank_top_score")
+    if (
+        not force
+        and top_rr_score is not None
+        and float(top_rr_score) < 0.005
+        and _missing_subject_terms(rank_q, results)
+    ):
+        return None, ""
     sources = [{"title": r.get("title", ""), "url": r.get("url", "")} for r in results]
-    evidence = _evidence_block(message, results)
+    evidence = _evidence_block(rank_q, results)
     fetched_txt = ""
     if _should_fetch(message, results) or _is_multi_source_query(message) or _usable_snippet_chars(results) < _MIN_TOTAL_EVIDENCE_CHARS:
         pages = min(_MAX_FETCH_PAGES, len(results)) if len(results) >= 2 else 1
@@ -1213,7 +1325,7 @@ async def _gather_single(message: str, *, limit: int | None = None, history: str
 
 
 async def gather(message: str, *, limit: int | None = None, history: str = "", force: bool = False,
-                 metrics_out: Optional[dict] = None):
+                 metrics_out: Optional[dict] = None, summary: str = ""):
     """If `message` warrants it, run a live web search and return
     (sources, evidence_text); otherwise (None, ''). Never raises --
     if a search runs and returns empty, tiny, or blocked evidence, fails
@@ -1230,12 +1342,17 @@ async def gather(message: str, *, limit: int | None = None, history: str = "", f
         if not targets and force:
             targets = [
                 it for it in multi
-                if not _SELF_LOCAL.search(it) and not _CREATIVE.search(it) and not _SMALLTALK.search(it) and not is_offline_knowledge(it)
+                if not _SELF_LOCAL.search(it)
+                and not _SELF_META_RE.search(it)
+                and not _CREATIVE.search(it)
+                and not _SMALLTALK.search(it)
+                and not is_offline_knowledge(it)
+                and not _is_conversational_reaction(it)
             ]
         if not targets:
             return None, ""
         per_item = await asyncio.gather(
-            *(_gather_single(it, limit=limit, history="", force=True, metrics_out=metrics_out) for it in targets[:4])
+            *(_gather_single(it, limit=limit, history="", force=True, metrics_out=metrics_out, summary=summary) for it in targets[:4])
         )
         all_sources: list[dict] = []
         seen_urls: set[str] = set()
@@ -1257,7 +1374,7 @@ async def gather(message: str, *, limit: int | None = None, history: str = "", f
         if any_no_source:
             return None, NO_USABLE_SOURCE
         return None, ""
-    return await _gather_single(message, limit=limit, history=history, force=force, metrics_out=metrics_out)
+    return await _gather_single(message, limit=limit, history=history, force=force, metrics_out=metrics_out, summary=summary)
 
 
 def footer(sources: list[dict]) -> str:

@@ -212,6 +212,15 @@ class ConversationHistory:
         # doesn't re-read its file every turn.
         self._cache: dict[str, deque[Turn]] = {}
         self._lock = threading.RLock()
+        self._compact_locks: dict[str, threading.Lock] = {}
+
+    def _get_compact_lock(self, key: str) -> threading.Lock:
+        with self._lock:
+            lk = self._compact_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._compact_locks[key] = lk
+            return lk
 
     def _connect_db(self) -> Optional[sqlite3.Connection]:
         try:
@@ -577,14 +586,21 @@ class ConversationHistory:
         from the OLD end to the char cap -- the most recent turns matter
         most and must survive."""
         with self._lock:
-            summary, _ = self._load_summary(key)
+            summary, done = self._load_summary(key)
             dq = list(self._fresh(self._load(key)))
+            if summary and done > 0:
+                all_turns = self._all_turns(key)
+                if len(all_turns) > done:
+                    dq = list(self._fresh(all_turns[done:]))
 
         blocks: list[str] = []
         total = 0
+        # When a rolling summary is active, cap the verbatim recent window to ~3,500
+        # tokens (~14,000 chars) so long threads stay fast and compact.
+        verbatim_cap = min(self._max_render_chars, 14000) if summary else self._max_render_chars
         for turn in reversed(dq):  # newest first, so trimming drops oldest
             block = f"User: {turn.user}\nMagic: {turn.assistant}"
-            if total + len(block) > self._max_render_chars and blocks:
+            if total + len(block) > verbatim_cap and blocks:
                 break
             blocks.append(block)
             total += len(block)
@@ -595,8 +611,7 @@ class ConversationHistory:
         if anchor_block:
             parts.append(anchor_block)
         if summary:
-            parts.append("Condensed summary of EARLIER in this same conversation "
-                         "(older messages, so you don't lose the thread): " + summary)
+            parts.append("Conversation summary (earlier turns): " + summary)
         if blocks:
             parts.append("Earlier in THIS ongoing conversation (most recent last -- "
                          "you are continuing it, not starting over):\n" + "\n\n".join(blocks))
@@ -766,6 +781,22 @@ class ConversationHistory:
     def _load_summary(self, key: str) -> tuple[str, int]:
         """(summary text, how many turns from the start are already summarised)."""
         with self._lock:
+            try:
+                from . import state_db as _state_db
+                if _state_db.is_private_identifier(key):
+                    return "", 0
+                p = self._summary_path(key)
+                if p.exists():
+                    d = json.loads(p.read_text(encoding="utf-8"))
+                    s_txt = str(d.get("summary", ""))
+                    s_cnt = int(d.get("summarized_turns", 0))
+                    if s_txt:
+                        return s_txt, s_cnt
+                row = _state_db.get_state_db(self._root).get_thread_summary(key)
+                if row and row.get("summary"):
+                    return str(row["summary"]), int(row.get("summarized_up_to_idx") or 0)
+            except Exception:
+                pass
             p = self._summary_path(key)
             if not p.exists():
                 return "", 0
@@ -775,14 +806,36 @@ class ConversationHistory:
             except (OSError, ValueError):
                 return "", 0
 
-    def _save_summary(self, key: str, summary: str, count: int) -> None:
+    def _save_summary(self, key: str, summary: str, count: int, summarized_tokens: int = 0) -> None:
         with self._lock:
+            try:
+                from . import state_db as _state_db
+                if _state_db.is_private_identifier(key):
+                    return
+            except Exception:
+                pass
+            capped = (summary or "")[:1600]
             try:
                 _atomic_write_text(
                     self._summary_path(key),
-                    json.dumps({"summary": summary, "summarized_turns": count}),
+                    json.dumps({"summary": capped, "summarized_turns": count, "summarized_tokens": summarized_tokens}),
                 )
             except OSError:
+                pass
+            try:
+                from . import state_db as _state_db
+                if not _state_db.is_private_identifier(key):
+                    toks = summarized_tokens
+                    if toks <= 0:
+                        turns = self._all_turns(key)[: max(0, int(count))]
+                        toks = sum((len(t.user) + len(t.assistant)) // 4 for t in turns)
+                    _state_db.get_state_db(self._root).upsert_thread_summary(
+                        key,
+                        capped,
+                        summarized_up_to_idx=int(count),
+                        summarized_tokens=int(toks),
+                    )
+            except Exception:
                 pass
 
     def _all_turns(self, key: str) -> list[Turn]:
@@ -888,6 +941,92 @@ class ConversationHistory:
                 pass
         return updated
 
+    async def compact_rolling(
+        self,
+        key: str,
+        summarize=None,
+        *,
+        keep_recent: int = 4,
+        threshold_tokens: Optional[int] = None,
+        force: bool = False,
+    ) -> Optional[dict]:
+        """Automatic rolling thread compaction into SQLite `thread_summaries`.
+
+        Keeps the most recent `keep_recent` exchanges (4 turns = 8 messages) verbatim.
+        When older turns roll out and total thread tokens exceed `threshold_tokens`
+        (default `MAGIC_COMPACT_THRESHOLD_TOKENS` = 6000) or `force=True`, folds
+        newly aged-out turns into a <= 1600-char structured summary using `summarize`
+        (with deterministic extractive fallback so it never loses entities/constraints).
+        """
+        try:
+            from . import state_db as _state_db
+            if _state_db.is_private_identifier(key):
+                return None
+        except Exception:
+            pass
+
+        lk = self._get_compact_lock(key)
+        if not lk.acquire(blocking=False):
+            return None
+        try:
+            with self._lock:
+                turns = self._all_turns(key)
+                prior_summary, done = self._load_summary(key)
+            if len(turns) <= keep_recent:
+                return None
+            total_tokens = sum((len(t.user) + len(t.assistant)) // 4 for t in turns)
+            thresh = (
+                int(threshold_tokens)
+                if threshold_tokens is not None
+                else int(os.environ.get("MAGIC_COMPACT_THRESHOLD_TOKENS", "6000"))
+            )
+            if not force and not prior_summary and total_tokens < thresh and len(turns) < (keep_recent + 6):
+                return None
+            target = len(turns) - keep_recent
+            if target <= done:
+                return None
+            batch = turns[done:target]
+            convo = "\n".join(f"User: {t.user}\nMagic: {t.assistant}" for t in batch[-12:])
+            prompt = (
+                (f"Prior conversation summary:\n{prior_summary}\n\n" if prior_summary else "")
+                + f"Newly aged-out turns:\n{convo}\n\n"
+                + "Write a compact running summary of these earlier messages (<= 1400 chars) preserving:\n"
+                  "1. Active topics & named entities (projects, characters, shows/movies, files, tools)\n"
+                  "2. Key user decisions, preferences, or architectural constraints\n"
+                  "3. Open questions or next steps.\n"
+                  "Output ONLY the summary text."
+            )
+            text = ""
+            if summarize is not None:
+                try:
+                    res = summarize(prompt)
+                    if hasattr(res, "__await__"):
+                        res = await res
+                    text = (res or "").strip()
+                except Exception:
+                    text = ""
+            if not text:
+                text = extractive_compact_summary(prior_summary, batch, max_chars=1600)
+            text = _scrub_summary(text)[:1600]
+            compacted_tokens = sum((len(t.user) + len(t.assistant)) // 4 for t in turns[:target])
+            with self._lock:
+                if len(self._all_turns(key)) < target:
+                    return None
+                self._save_summary(key, text, target, summarized_tokens=compacted_tokens)
+                self._db_mark_archived(key, target)
+            try:
+                from . import state_db as _state_db
+                return _state_db.get_state_db(self._root).get_thread_summary(key)
+            except Exception:
+                return {
+                    "thread_id": key,
+                    "summary": text,
+                    "summarized_up_to_idx": target,
+                    "summarized_tokens": compacted_tokens,
+                }
+        finally:
+            lk.release()
+
     def search(self, key: Optional[str], query: str, limit: int = 5) -> list[dict]:
         """Full-text FTS5 search across active + soft-archived turns."""
         tokens = re.findall(r"[A-Za-z0-9_]+", query or "")
@@ -933,6 +1072,60 @@ def _scrub_summary(text: str) -> str:
         return mutation_log._scrub_str(text or "")
     except Exception:
         return text or ""
+
+
+def extractive_compact_summary(prior_summary: str, turns: list[Turn], max_chars: int = 1600) -> str:
+    """Deterministic zero-LLM rolling summary extractor that preserves named
+    entities, file paths, architectural constraints/decisions, and recent topics."""
+    entities: list[str] = []
+    seen_ent: set[str] = set()
+    constraints: list[str] = []
+    exchanges: list[str] = []
+
+    blob = (prior_summary or "") + "\n" + "\n".join(f"{t.user}\n{t.assistant}" for t in turns)
+    # Extract capitalized entities, titles, and file paths
+    for m in re.finditer(
+        r"\b(?:[A-Z][a-zA-Z0-9_-]{2,}(?:\s+[A-Z][a-zA-Z0-9_-]{1,}){0,3}|[a-zA-Z0-9_./-]+\.(?:py|kt|kts|sh|yaml|yml|json|md|sql|db))\b",
+        blob,
+    ):
+        tok = m.group(0).strip()
+        low = tok.lower()
+        if low in {
+            "user", "magic", "earlier", "conversation", "summary", "topics",
+            "entities", "constraints", "decisions", "the", "this", "that",
+            "what", "when", "where", "how", "why", "who", "yes", "yeah", "sure",
+        }:
+            continue
+        if low not in seen_ent:
+            seen_ent.add(low)
+            entities.append(tok)
+            if len(entities) >= 18:
+                break
+
+    constraint_re = re.compile(
+        r"\b(?:must|never|always|do not|don't|constraint|decide[ds]?|use|keep|avoid|prefer|port|version)\b",
+        re.I,
+    )
+    for t in turns:
+        u = " ".join((t.user or "").split())
+        a = " ".join((t.assistant or "").split())
+        if constraint_re.search(u) and len(constraints) < 6:
+            constraints.append(u[:160])
+        exchanges.append(f"U: {u[:140]} -> A: {a[:160]}")
+
+    parts: list[str] = []
+    if entities:
+        parts.append("Entities/Topics: " + ", ".join(entities[:15]))
+    if constraints:
+        parts.append("Decisions/Constraints: " + "; ".join(constraints[-4:]))
+    if prior_summary:
+        clean_prior = re.sub(r"^(?:Entities/Topics:.*?\n|Decisions/Constraints:.*?\n)+", "", prior_summary.strip()).strip()
+        if clean_prior:
+            parts.append("Prior context: " + clean_prior[:450])
+    if exchanges:
+        parts.append("Earlier turns: " + " | ".join(exchanges[-5:]))
+    out = "\n".join(parts).strip()
+    return out[:max_chars]
 
 
 def search_sessions(root: str, query: str, limit: int = 5, key: Optional[str] = None) -> list[dict]:

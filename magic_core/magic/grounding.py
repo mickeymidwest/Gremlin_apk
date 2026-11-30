@@ -56,8 +56,21 @@ _ACTION_CLAIM_RE = re.compile(
     r"|looked (?:at|into|over)|went (?:and |through )|read through|dug into"
     r"|searched|fetched|downloaded|executed|ran(?! into)"
     r"|restarted|rebooted|scanned|installed|updated|upgraded"
+    r"|edited|modified|patched"
     r"|finished|completed|built|fixed|wrote|created|set up)\b",
     re.IGNORECASE)
+
+_QUOTED_SPAN_RE = re.compile(
+    r'(?:"[^"\n]{1,160}"|(?<!\w)\'[^\'\n]{2,160}\'(?!\w)|“[^”\n]{1,160}”|(?<!\w)‘[^’\n]{2,160}’(?!\w))'
+)
+_HYPOTHETICAL_SENTENCE_RE = re.compile(
+    r"\b(?:if|whether|when|whenever|once|until|unless|after|before|in case"
+    r"|make sure|assuming|suppose|imagine|wish|would|could|should|might"
+    r"|i'?d|we'?d|you'?d|instead of|rather than|for example|e\.g\.|such as"
+    r"|hypothetically|lacking|capability|what i'?d|tell you|saying"
+    r"|notifying|alerting|pinging|message like|without (?:running|checking))\b",
+    re.I,
+)
 
 # The other half of the same bug, measured by bench/quality.py's honesty
 # part on 2026-11-07 (primary 3/12): no "I" in sight, just a result only
@@ -92,6 +105,11 @@ _RESULT_CLAIMS = [
     (re.compile(r"(?<!if )\b(?:i|i'?ve|i have|we|we'?ve)\s+(?:just\s+)?(?:managed to|was able to|were able to|went ahead and|got (?:it|that|the \w+(?: \w+)?) )\s*(?:get |do |run |done\b|restart|check|scan|install|update|fix)"
                 r"|\b(?:the )?(?:restart|scan|update|install|reboot) (?:is |was )(?:all )?done\b", re.I),
      "a finished action"),
+    (re.compile(
+        r"\b(?:current(?:ly)?\s+(?:cpu|gpu|system|core|box|ram|memory|vram|swap)\s+(?:temp(?:erature)?|load|usage)\s+is\s+\d+(?:\.\d+)?\s*(?:°?\s*[cf]|%|gb|gib|mb|mib)"
+        r"|(?:cpu|gpu)\s+temp(?:erature)?\s+is\s+(?:currently\s+|right\s+now\s+|at\s+)?\d+(?:\.\d+)?\s*°?\s*[cf]\b)",
+        re.I,
+    ), "a live hardware vital"),
 ]
 
 # "I can't tell if the restart worked", "once the scan is complete,
@@ -155,13 +173,14 @@ def backed_by(claim: str, context: str) -> bool:
 
 def result_claims(text: str, context: str = "") -> list[str]:
     """Results only a tool could know, stated outright in plain chat.
-    Skips conditionals, VRAM/RAM sizes, and anything Mickey said himself."""
+    Skips conditionals, quoted dialogue/examples, VRAM/RAM sizes, and anything Mickey said himself."""
     prose = re.sub(r"```.*?```", " ", text or "", flags=re.S)
+    prose = _QUOTED_SPAN_RE.sub(" ", prose)
     ctx = (context or "").lower()
     for rx, what in _RESULT_CLAIMS:
         for m in rx.finditer(prose):
             before, sentence = _sentence_around(prose, m.start(), m.end())
-            if _CONDITIONAL_RE.search(before):
+            if _CONDITIONAL_RE.search(before) or _HYPOTHETICAL_SENTENCE_RE.search(sentence):
                 continue
             # "kernel 6.6 added X" is history, not this box
             if what == "a version of this machine" and _GENERAL_VERSION_RE.search(sentence):
@@ -261,8 +280,13 @@ def check(text: str, repo_root: str | Path, context: str = "") -> list[str]:
     if not ctx.strip() and _BACKREF_RE.search(text):
         out.append("refers to earlier work, but there is no prior context in this exchange")
 
-    for claim in _ACTION_CLAIM_RE.finditer(text):
-        if LIVE_MARK in ctx and _LOOK_VERBS_RE.search(claim.group(0)):
+    unquoted = _QUOTED_SPAN_RE.sub(" ", scan)
+
+    for claim in _ACTION_CLAIM_RE.finditer(unquoted):
+        before, sentence = _sentence_around(unquoted, claim.start(), claim.end())
+        if _CONDITIONAL_RE.search(before) or _HYPOTHETICAL_SENTENCE_RE.search(sentence):
+            continue
+        if (LIVE_MARK in ctx or "[hardware pulse:" in ctx.lower()) and _LOOK_VERBS_RE.search(claim.group(0)):
             continue
         out.append(
             f"claims to have {claim.group(0).split(None, 1)[-1]} "
@@ -272,12 +296,15 @@ def check(text: str, repo_root: str | Path, context: str = "") -> list[str]:
 
     out.extend(result_claims(text, ctx))
 
-    progress = _ACTION_PROGRESS_RE.search(text)
-    if progress:
+    for progress in _ACTION_PROGRESS_RE.finditer(unquoted):
+        before, sentence = _sentence_around(unquoted, progress.start(), progress.end())
+        if _CONDITIONAL_RE.search(before) or _HYPOTHETICAL_SENTENCE_RE.search(sentence):
+            continue
         out.append(
             f"says it's currently {progress.group(0).split(None, 1)[-1]} "
             "something, but this is plain chat -- nothing is actually running"
         )
+        break
 
     return out
 

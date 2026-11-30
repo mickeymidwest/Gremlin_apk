@@ -258,6 +258,17 @@ class StateDB:
                 )
                 conn.execute(
                     """
+                    CREATE TABLE IF NOT EXISTS thread_summaries (
+                        thread_id TEXT PRIMARY KEY,
+                        summary TEXT NOT NULL,
+                        summarized_up_to_idx INTEGER NOT NULL DEFAULT 0,
+                        summarized_tokens INTEGER NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    """
                     CREATE TABLE IF NOT EXISTS battle_runs (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         run_id TEXT UNIQUE NOT NULL,
@@ -548,6 +559,96 @@ class StateDB:
             )
             conn.execute(
                 f"DELETE FROM thread_meta WHERE thread_id IN ({placeholders})",
+                tuple(candidates),
+            )
+            conn.execute(
+                f"DELETE FROM thread_summaries WHERE thread_id IN ({placeholders})",
+                tuple(candidates),
+            )
+            return max(0, int(cur.rowcount or 0))
+
+    def get_thread_summary(self, thread_id: str) -> Optional[dict[str, Any]]:
+        """Return rolling summary row for `thread_id`, or None if absent/private."""
+        raw = str(thread_id or "").strip()
+        if not raw or is_private_identifier(raw):
+            return None
+        tid = normalize_thread_id(raw)
+        if not tid or is_private_identifier(tid):
+            return None
+        with self._read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT thread_id, summary, summarized_up_to_idx, summarized_tokens, updated_at
+                FROM thread_summaries
+                WHERE thread_id = ?
+                """,
+                (tid,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "thread_id": str(row[0]),
+            "summary": str(row[1] or ""),
+            "summarized_up_to_idx": int(row[2] or 0),
+            "summarized_tokens": int(row[3] or 0),
+            "updated_at": float(row[4] or 0.0),
+        }
+
+    def upsert_thread_summary(
+        self,
+        thread_id: str,
+        summary: str,
+        *,
+        summarized_up_to_idx: int = 0,
+        summarized_tokens: int = 0,
+        updated_at: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Insert or update the rolling thread summary for a non-private thread."""
+        raw = str(thread_id or "").strip()
+        if not raw or is_private_identifier(raw):
+            return None
+        tid = normalize_thread_id(raw)
+        if not tid or is_private_identifier(tid):
+            return None
+        text = str(summary or "").strip()[:1600]
+        if not text:
+            return None
+        now = float(updated_at if updated_at is not None else time.time())
+        idx = max(0, int(summarized_up_to_idx or 0))
+        toks = max(0, int(summarized_tokens or 0))
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO thread_summaries(thread_id, summary, summarized_up_to_idx, summarized_tokens, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(thread_id) DO UPDATE SET
+                    summary = excluded.summary,
+                    summarized_up_to_idx = excluded.summarized_up_to_idx,
+                    summarized_tokens = excluded.summarized_tokens,
+                    updated_at = excluded.updated_at;
+                """,
+                (tid, text, idx, toks, now),
+            )
+        return {
+            "thread_id": tid,
+            "summary": text,
+            "summarized_up_to_idx": idx,
+            "summarized_tokens": toks,
+            "updated_at": now,
+        }
+
+    def delete_thread_summary(self, thread_id: str) -> int:
+        """Delete rolling summary for `thread_id` (used on /chat clear or thread deletion)."""
+        raw = str(thread_id or "").strip()
+        if not raw:
+            return 0
+        tid = normalize_thread_id(raw)
+        stem = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+        candidates = {raw, tid, f"conv:{stem[:12]}", f"default:{stem[:12]}"}
+        placeholders = ",".join("?" for _ in candidates)
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                f"DELETE FROM thread_summaries WHERE thread_id IN ({placeholders})",
                 tuple(candidates),
             )
             return max(0, int(cur.rowcount or 0))

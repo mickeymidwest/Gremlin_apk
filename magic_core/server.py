@@ -521,6 +521,15 @@ def create_app(
                 payload["answer"] = prefix + str(payload["answer"])
         return payload
 
+    from . import hardware_pulse as _hw_pulse_mod
+    pulse_watcher = _hw_pulse_mod.get_pulse_watcher(project_root)
+    if os.environ.get("MAGIC_PULSE_DISABLE") != "1":
+        try:
+            pulse_watcher.start()
+        except Exception:
+            pass
+    app._hardware_pulse = pulse_watcher
+
     # Explicit, observable state for one /chat turn's progress -- see
     # agent_state.py's module docstring. Wrapping actions.execute() in
     # this also fixes a real gap: those two call sites below previously
@@ -651,6 +660,10 @@ def create_app(
         try:
             from .magic import zoids_v2 as _zv2
             data["battles"] = _zv2.battle_status_summary(project_root, state_store=state_store)
+        except Exception:
+            pass
+        try:
+            data["hardware_pulse"] = pulse_watcher.status_summary()
         except Exception:
             pass
         try:
@@ -2139,6 +2152,12 @@ def create_app(
                 pass
         if state_machine.state != agent_state.AgentState.IDLE:
             return ""
+        try:
+            from . import desktop_heavy as _dh
+            if _dh.fg_is_busy():
+                return ""
+        except Exception:
+            pass
         magic_be = registry.get("magic")
         if magic_be is None:
             return ""
@@ -2154,39 +2173,33 @@ def create_app(
             except Exception:
                 pass
         try:
-            r = await magic_be.generate(_prompt, max_tokens=400, temperature=0.2)
+            try:
+                r = await magic_be.generate(_prompt, max_tokens=320, temperature=0.2, think=False)
+            except TypeError:
+                r = await magic_be.generate(_prompt, max_tokens=320, temperature=0.2)
             return getattr(r, "text", "") if getattr(r, "ok", True) else ""
         except Exception:
             return ""
 
     def _maybe_compact(ck: str) -> None:
-        # Fold older turns into a running summary in the background. On roomy
-        # RAM (or MAGIC_SUMMARIZE_ON_CPU=1), run incremental micro-compaction;
-        # on small boxes (<12GB free, e.g. the old 7.5GB build), compact once
-        # the window reaches _max_turns.
+        # Fold older turns into a rolling SQLite thread summary in the background
+        # once turns exceed the batched window or MAGIC_COMPACT_THRESHOLD_TOKENS.
         try:
-            n_turns = len(conversation_history._load(ck))
-            use_micro = os.environ.get("MAGIC_SUMMARIZE_ON_CPU") == "1"
-            if not use_micro:
-                try:
-                    from .magic.hydra import _free_ram_mb
-                    use_micro = _free_ram_mb() >= 12000
-                except Exception:
-                    use_micro = False
-            # Fold in batches (default 4 turns) instead of one turn per reply:
-            # the rolling summary sits at the top of the history block, so
-            # rewriting it every turn invalidated the live KV prefix for the
-            # whole history and cost a CPU summarizer pass after every reply.
+            if _state_db_mod.is_private_identifier(ck):
+                return
+            turns = list(conversation_history._load(ck))
+            n_turns = len(turns)
+            total_tokens = sum((len(t.user) + len(t.assistant)) // 4 for t in turns)
+            thresh = int(os.environ.get("MAGIC_COMPACT_THRESHOLD_TOKENS", "6000"))
             try:
                 _batch = max(1, int(os.environ.get("MAGIC_COMPACT_BATCH", "4")))
             except ValueError:
                 _batch = 4
-            if use_micro and n_turns >= 10 + _batch:
+            if n_turns >= 10 + _batch or (n_turns > 4 and total_tokens >= thresh):
                 asyncio.run_coroutine_threadsafe(
-                    conversation_history.micro_compact(ck, _summarize, keep_recent=10), loop)
-            elif n_turns >= conversation_history._max_turns:
-                asyncio.run_coroutine_threadsafe(
-                    conversation_history.compact(ck, _summarize), loop)
+                    conversation_history.compact_rolling(ck, _summarize, keep_recent=4, threshold_tokens=thresh),
+                    loop,
+                )
         except Exception:
             pass
 

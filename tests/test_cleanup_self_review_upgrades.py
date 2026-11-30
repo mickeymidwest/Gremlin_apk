@@ -325,7 +325,7 @@ def test_thread_anchor_survives_compaction_and_injects_at_top(tmp_path):
     assert "Keep pulse zero-LLM" in rendered
     assert "Not a SQLite lock issue" in rendered
     assert "magic_core/pulse.py" in rendered
-    assert rendered.index("Pinned thread anchor") < rendered.index("Condensed summary")
+    assert rendered.index("Pinned thread anchor") < rendered.index("Discussed pulse cache debugging steps.")
 
     # project_brain helpers read/write the same anchor cleanly
     loaded = project_brain.load_anchor(str(tmp_path), key)
