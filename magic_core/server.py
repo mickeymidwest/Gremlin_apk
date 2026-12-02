@@ -71,6 +71,20 @@ _SSE_HEADERS = {
     "X-Accel-Buffering": "no",
     "Connection": "keep-alive",
 }
+_SSE_KEEPALIVE_INTERVAL_S = 10.0
+
+
+def _is_stream_slash_command(message: str) -> bool:
+    """True when `message` is a registered slash command (other than chat/clear/good)
+    that should be dispatched in the SSE worker thread with keepalive pings."""
+    msg = (message or "").strip()
+    if not msg.startswith("/"):
+        return False
+    from .magic import commands as _cmds
+    head, _ = _cmds.parse(msg)
+    if not head or head in ("chat", "clear", "reset", "good"):
+        return False
+    return head in _cmds.COMMANDS or head in _cmds._HIDDEN_COMMANDS
 
 
 def get_or_create_token(data_dir: Path) -> str:
@@ -2637,6 +2651,7 @@ def create_app(
         _action_ms = 0.0
         _bg_at_start = bool(_wd_busy["on"])
         _handed_to_worker = False
+        _is_slash_cmd = False
         bridge: _queue.Queue = _queue.Queue(maxsize=512)
         _STOP = object()
         from . import approvals as _approvals_mod
@@ -2679,6 +2694,7 @@ def create_app(
                     done["synced_count"] = synced_count
                     _unsub_approval()
                     return _sse_done("/chat/stream", message, done)
+                _is_slash_cmd = _is_stream_slash_command(message)
 
             fallback = next(iter(getattr(magic_backend, "fallbacks", []) or []), None) \
                 or registry.get("gemini")
@@ -2844,6 +2860,81 @@ def create_app(
                 _ap_tok = _approvals_mod.set_thread_context(stream_tid)
                 _handed_sub = False
                 try:
+                    if _is_slash_cmd:
+                        from .magic import commands as _cmds_mod
+                        _cmd_head, _ = _cmds_mod.parse(message)
+                        _t_cmd0 = time.perf_counter()
+                        _emit_stream_activity({
+                            "stage": "tool",
+                            "label": f"Running /{_cmd_head}",
+                            "detail": "",
+                            "duration_ms": 0.0,
+                        })
+                        c_ctx = _cmds_mod.CommandContext(
+                            registry=registry,
+                            project_root=str(project_root),
+                            config_path=str(config_path),
+                            router=router,
+                            conversation_key=conv_key,
+                            thread_id=body.get("thread"),
+                            loop=loop,
+                        )
+                        cmd_res = run_coro(
+                            loop,
+                            _in_phase(
+                                agent_state.AgentState.TOOL_EXECUTION,
+                                _cmds_mod.dispatch(message, c_ctx),
+                            ),
+                            timeout=900.0,
+                        )
+                        if _cmd_head in ("fix", "build", "raw") or cmd_res.get("action") in ("fix", "build", "raw"):
+                            async def _rewarm_stream():
+                                be = getattr(registry.get("magic"), "primary", registry.get("magic"))
+                                try:
+                                    from .magic import vram as _vram_mod
+                                    await _vram_mod.ensure_only(registry, keep=registry.primary_model_name())
+                                    if hasattr(be, "warmup"):
+                                        await be.warmup()
+                                except Exception:
+                                    pass
+                            asyncio.run_coroutine_threadsafe(_rewarm_stream(), loop)
+                        ans_text = str(cmd_res.get("answer") or "").strip()
+                        cmd_ok = bool(cmd_res.get("ok", True))
+                        done_cmd = _chat_reply(ans_text, cmd_res.get("action") or _cmd_head, cmd_ok)
+                        if "verified" in cmd_res:
+                            done_cmd["verified"] = cmd_res["verified"]
+                        if cmd_res.get("web"):
+                            done_cmd["web"] = cmd_res["web"]
+                        cmd_ms = round((time.perf_counter() - _t_cmd0) * 1000, 1)
+                        done_ev = {
+                            "stage": "tool",
+                            "label": f"Ran /{_cmd_head}",
+                            "detail": "",
+                            "duration_ms": cmd_ms,
+                        }
+                        _emit_stream_activity(done_ev)
+                        done_cmd["activity_summary"] = [done_ev]
+                        if is_reroll and cmd_ok:
+                            conversation_history.drop_last(conv_key)
+                        conversation_history.record(
+                            conv_key, message, ans_text,
+                            head=done_cmd.get("head", ""),
+                            source=done_cmd.get("action", _cmd_head),
+                        )
+                        done_cmd["synced_count"] = synced_count
+                        done_cmd["conversation_usage"] = conversation_history.usage_totals(conv_key)
+                        _emit_turn_timing(
+                            "/chat/stream", done_cmd,
+                            {"action_ms": cmd_ms, "bg_active": _bg_at_start}, _t_req0,
+                        )
+                        try:
+                            if ans_text:
+                                bridge.put_nowait(("delta", ans_text))
+                            bridge.put_nowait(("done", done_cmd))
+                        except _queue.Full:
+                            pass
+                        return
+
                     from . import attachments as _att_mod
                     att_prep = _att_mod.prepare_turn_attachments(
                         attachment_ids, project_root=project_root, message=message
@@ -2929,16 +3020,18 @@ def create_app(
 
         def _emit():
             idle_windows = 0
+            interval = max(0.01, float(_SSE_KEEPALIVE_INTERVAL_S))
+            max_idle_windows = 90 if _is_slash_cmd else 30
             try:
                 while True:
                     try:
-                        item = bridge.get(timeout=12)
+                        item = bridge.get(timeout=interval)
                         idle_windows = 0
                     except _queue.Empty:
                         idle_windows += 1
-                        if idle_windows >= 15:
-                            break  # 180s max idle backstop
-                        yield ": ping\n\n"
+                        if idle_windows >= max_idle_windows:
+                            break
+                        yield ": keepalive\n\n"
                         continue
                     if item is _STOP:
                         break

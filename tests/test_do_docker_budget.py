@@ -218,7 +218,7 @@ def test_do_preserves_fenced_yaml_and_rejects_trailing_colon_blank_reply(tmp_pat
 
     # 3) Even if a mocked battle returned a trailing-colon reply, /do appends bounded probe output
     hollow_tr = run_battle(
-        Task(id="do", prompt=f"cat {compose}"),
+        Task(id="do", prompt=f"show contents of {compose}"),
         str(tmp_path),
         ScriptedModel([
             f'ACTION: run_shell\n```json\n{{"cmd": "cat {compose}"}}\n```',
@@ -252,7 +252,7 @@ def test_do_preserves_fenced_yaml_and_rejects_trailing_colon_blank_reply(tmp_pat
         loop=asyncio.new_event_loop(),
     )
     try:
-        res = asyncio.run(dispatch(f"/do cat {compose}", ctx))
+        res = asyncio.run(dispatch(f"/do show contents of {compose}", ctx))
     finally:
         ctx.loop.close()
     assert res["ok"] is True
@@ -290,3 +290,130 @@ def test_do_docker_logs_bounded_without_step_budget_exhaustion(tmp_path, monkeyp
     assert "step budget exhausted" not in tr.final_message
     assert "bridge line 24" in tr.final_message
     assert oracle.check(tr.final_message, oracle.probes_from_transcript(tr), "check docker logs bridge").passed
+
+
+def test_chat_stream_slash_command_emits_sse_keepalives_and_delivers_answer(tmp_path, monkeypatch):
+    import json
+    from magic_core import server
+    from magic_core.backends.base import ModelBackend, ModelInfo
+    from magic_core.registry import ModelRegistry
+    from magic_core.router import Router
+
+    class _StubBackend(ModelBackend):
+        async def generate(self, *a, **k):
+            raise AssertionError("plain LLM generate should not run for /do stream dispatch")
+
+        async def generate_stream(self, *a, **k):
+            raise AssertionError("plain LLM stream should not run for /do stream dispatch")
+            yield ""
+
+    reg = ModelRegistry()
+    reg.backends["magic"] = _StubBackend(ModelInfo(name="magic", kind="local"))
+
+    calls = []
+
+    async def _slow_dispatch(msg, ctx):
+        calls.append(msg)
+        await asyncio.sleep(0.22)
+        return {
+            "ok": True,
+            "cmd": "do",
+            "answer": "services:\n  bridge:\n    image: robofuse-bridge:latest",
+            "verified": True,
+            "web": False,
+        }
+
+    monkeypatch.setattr(server, "_SSE_KEEPALIVE_INTERVAL_S", 0.05)
+    monkeypatch.setattr(commands, "dispatch", _slow_dispatch)
+
+    loop = server.start_background_loop()
+    try:
+        app = server.create_app(reg, Router(reg), tmp_path, loop, token="tok", admin_token="adm")
+        client = app.test_client()
+        resp = client.post(
+            "/chat/stream",
+            json={"message": "/do inspect /home/mickey/robofuse-stack/docker-compose.yml"},
+            headers={"Authorization": "Bearer tok"},
+        )
+        assert resp.status_code == 200
+        raw = resp.get_data(as_text=True)
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+
+    assert calls == ["/do inspect /home/mickey/robofuse-stack/docker-compose.yml"]
+    assert raw.count(": keepalive") >= 2
+    frames = [
+        json.loads(line[6:])
+        for line in raw.splitlines()
+        if line.startswith("data: ")
+    ]
+    deltas = "".join(f.get("text", "") for f in frames if f.get("type") == "delta")
+    done = next(f for f in frames if f.get("type") == "done")
+    assert "robofuse-bridge:latest" in deltas
+    assert "robofuse-bridge:latest" in done["answer"]
+    assert done.get("verified") is True
+
+
+def test_do_direct_read_bypasses_llm_and_do_battle_isolates_thinking(tmp_path, monkeypatch):
+    from magic_core.magic import battle as battle_mod
+    from magic_core.magic.commands import CommandContext, dispatch
+
+    monkeypatch.setattr(bws, "HAVE_BWRAP", False)
+    compose = tmp_path / "docker-compose.yml"
+    compose.write_text("services:\n  bridge:\n    image: robofuse-bridge:latest\n", encoding="utf-8")
+
+    class _NoCallReg:
+        def primary_model_name(self):
+            return "magic"
+
+        def get(self, name):
+            class _BE:
+                info = SimpleNamespace(name="gemma4-26b-a4b")
+
+                async def generate(self, *a, **k):
+                    raise AssertionError("direct /do cat should not call LLM generate")
+
+            return _BE()
+
+    ctx = CommandContext(
+        project_root=str(tmp_path),
+        config_path=str(tmp_path / "models.yaml"),
+        router=None,
+        registry=_NoCallReg(),
+        loop=asyncio.new_event_loop(),
+    )
+    try:
+        direct_res = asyncio.run(dispatch(f"/do cat {compose}", ctx))
+    finally:
+        ctx.loop.close()
+
+    assert direct_res["ok"] is True
+    assert direct_res["verified"] is True
+    assert "robofuse-bridge:latest" in direct_res["answer"]
+
+    captured = {}
+
+    def _fake_battle(*args, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(steps=[], final_message="Checked compose config.", status="done")
+
+    monkeypatch.setattr(battle_mod, "run_battle", _fake_battle)
+    ctx2 = CommandContext(
+        project_root=str(tmp_path),
+        config_path=str(tmp_path / "models.yaml"),
+        router=None,
+        registry=_NoCallReg(),
+        loop=asyncio.new_event_loop(),
+    )
+    try:
+        inspect_res = asyncio.run(dispatch("/do inspect compose and check logs", ctx2))
+    finally:
+        ctx2.loop.close()
+
+    assert inspect_res["ok"] is True
+    assert captured["static_system"] is True
+    assert captured["think"] is False
+    assert captured["skills"] == []
+    assert captured["facts"] == []
+    assert captured["step_budget"] == 8
+    assert captured["max_tokens"] == 1536

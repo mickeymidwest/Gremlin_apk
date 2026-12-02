@@ -1088,6 +1088,45 @@ async def _profile(args: str, ctx: CommandContext) -> dict:
                       f"/profile add <{sections}> <text>"}
 
 
+_DIRECT_DO_CMD_RE = re.compile(
+    r"^\s*(?:cat|head|tail|ls|df|free|uptime|uname|ps)\b"
+    r"|^\s*docker\s+(?:ps|logs|inspect|images|version|info)\b"
+    r"|^\s*docker\s+compose\s+(?:ps|logs|config)\b"
+    r"|^\s*systemctl\s+(?:status|is-active|is-enabled|list-units|list-timers)\b"
+    r"|^\s*journalctl\b"
+)
+_DIRECT_DO_META_RE = re.compile(r"[|;&<>`\r\n]|\$\(")
+
+
+def _try_direct_do_probe(args: str, do_root: str) -> "tuple[bool, str] | None":
+    """Fast-path literal read-only shell probes (`/do cat /path`, `/do ls /dir`,
+    `/do docker ps`) directly through ShellToolHost's bwrap jail without paying
+    multiple LLM turns to pick and re-type the raw output."""
+    cmd = (args or "").strip()
+    if not cmd or _DIRECT_DO_META_RE.search(cmd) or not _DIRECT_DO_CMD_RE.match(cmd):
+        return None
+    from .toolhost import ShellToolHost, ToolCall
+    from . import do_oracle
+
+    host = ShellToolHost(do_root, readonly=True)
+    res = host.run(ToolCall(name="run_shell", args={"cmd": cmd}))
+    if not res.ok:
+        return None
+    raw = re.sub(r"^\[exit -?\d+\]\n?", "", (res.output or "")).strip()
+    if not raw or "stored as ref " in raw:
+        return None
+    lines = raw.splitlines()
+    clipped = "\n".join(lines[:80])
+    if len(lines) > 80:
+        clipped += f"\n... ({len(lines) - 80} more lines)"
+    if len(clipped) > 3500:
+        clipped = clipped[:3500].rstrip() + "\n... (truncated)"
+    body = f"Output from `{cmd}`:\n\n```\n{clipped}\n```"
+    verdict = do_oracle.check(body, [do_oracle.Probe(cmd=cmd, ok=True, output=clipped)], cmd)
+    note = "\n\n[verified against probe output]" if verdict.passed else ""
+    return bool(verdict.passed), f"{body}{note}\n\n$ {cmd}"
+
+
 async def _do_single(args: str, ctx: CommandContext) -> dict:
     """A bounded read-only ReAct loop: Magic actually runs df / ps /
     systemctl status / jadx / grep to answer a question about live state
@@ -1131,12 +1170,20 @@ async def _do_single(args: str, ctx: CommandContext) -> dict:
     from . import do_oracle
 
     def run():
+        if not learn:
+            direct = _try_direct_do_probe(args, do_root)
+            if direct is not None:
+                return direct
         # on_done: the deterministic oracle (no LLM) rejects a DONE whose answer
         # cites a probe that never ran / printed nothing, or states a figure no
         # probe output contains; the shell itself runs in the read-only bwrap jail
         tr = run_battle(task, do_root, model,
-                        skills=lifecycle.loadable(skills), facts=facts,
-                        step_budget=10 if learn else 8, plan=False, readonly=True,
+                        skills=lifecycle.loadable(skills) if learn else [],
+                        facts=facts if learn else [],
+                        step_budget=10 if learn else 8,
+                        max_tokens=3072 if learn else 1536,
+                        plan=False, readonly=True,
+                        static_system=(not learn), think=False,
                         forged_root=ctx.project_root, on_done=do_oracle.on_done_for(args))
         cmds = [f"$ {s.tool_args.get('cmd', '')}" for s in tr.steps
                 if s.kind == "tool" and s.tool_name == "run_shell"]

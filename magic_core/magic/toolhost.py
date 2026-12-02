@@ -356,7 +356,7 @@ class ShellToolHost:
         # NOOA pass-by-reference: large outputs are stored here and shown as a
         # short preview + ref handle instead of dumped into context.
         self._refs: list = []
-        self._ref_threshold = 1500
+        self._ref_threshold = 4000 if readonly else 1500
 
     def tool_help(self) -> str:
         return "\n".join(f"  {self.TOOLS[n]}" for n in self.TOOLS if n in self.allowed)
