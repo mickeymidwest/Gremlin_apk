@@ -29,6 +29,7 @@ DEFAULT_INTERVAL_S = 15.0
 RING_BUFFER_SIZE = 20
 DEFAULT_COOLDOWN_S = 300.0
 DEFAULT_NVIDIA_TTL_S = 15.0
+DEFAULT_BASELINE_PORTS = frozenset({8765})
 
 _PHYS_DISK_RE = re.compile(r"^(?:sd[a-z]+|hd[a-z]+|vd[a-z]+|nvme\d+n\d+)$")
 
@@ -434,7 +435,7 @@ class PulseMonitor:
         port_set = set(sample.listening_ports)
         if self._baseline_ports is None:
             if port_set:
-                self._baseline_ports = port_set
+                self._baseline_ports = port_set | DEFAULT_BASELINE_PORTS
         else:
             new_ports = sorted(port_set - self._baseline_ports)
             if new_ports:

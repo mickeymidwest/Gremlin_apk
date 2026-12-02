@@ -58,6 +58,7 @@ class PersonaBackend(ModelBackend):
         # hedging or an explicit consult_sample_rate draw.
         self.deep_uncertainty_check = deep_uncertainty_check
         self._last_stream_backend: Optional[str] = None
+        self._last_stream_stripped_tool_calls: list[str] = []
 
     def _combined_system(self, extra: Optional[str]) -> str:
         if self.system_prompt and extra:
@@ -125,6 +126,7 @@ class PersonaBackend(ModelBackend):
         combined_system = self._combined_system(system)
         self._last_stream_degeneration = None
         self._last_stream_backend = None
+        self._last_stream_stripped_tool_calls = []
         last_err: Optional[BaseException] = None
         for backend in [self.primary] + self.fallbacks:
             produced = False
@@ -140,10 +142,12 @@ class PersonaBackend(ModelBackend):
                 async for delta in agen:
                     produced = True
                     yield delta
-                if produced:
+                _tc = list(getattr(backend, "_last_stream_stripped_tool_calls", None) or [])
+                if produced or _tc:
                     self._last_stream_backend = backend.info.name
                     self._last_stream_degeneration = getattr(
                         backend, "_last_stream_degeneration", None)
+                    self._last_stream_stripped_tool_calls = _tc
                     return
             except BaseException as e:  # noqa
                 last_err = e

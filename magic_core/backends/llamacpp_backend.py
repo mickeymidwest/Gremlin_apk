@@ -105,6 +105,20 @@ _OPEN_CHANNEL_RE = re.compile(r"<\|channel>(?:thought\b)?", re.IGNORECASE)
 _CLOSE_CHANNEL_RE = re.compile(r"<channel\|>", re.IGNORECASE)
 _CLOSE_ANY_RE = re.compile(r"(?:</(?:think|thinking)\s*>|<channel\|>)", re.IGNORECASE)
 _CONTROL_MARKER_RE = re.compile(r"<\|?turn\|?>|<turn\|>|<\|turn>|<\|channel>|<channel\|>|<eos>", re.IGNORECASE)
+_TOOL_CALL_PAIR_RE = re.compile(
+    r"<\|tool_call\|?>(.*?)(?:<tool_call\|>|</tool_call\s*>)",
+    re.DOTALL | re.IGNORECASE,
+)
+_OPEN_TOOL_CALL_RE = re.compile(r"<\|tool_call\|?>", re.IGNORECASE)
+_TOOL_RESPONSE_PAIR_RE = re.compile(
+    r"<\|tool_response\|?>(.*?)(?:<tool_response\|>|</tool_response\s*>)",
+    re.DOTALL | re.IGNORECASE,
+)
+_OPEN_TOOL_RESPONSE_RE = re.compile(r"<\|tool_response\|?>", re.IGNORECASE)
+_TOOL_CONTROL_RE = re.compile(
+    r"<\|?tool_call\|?>|<tool_call\|>|</tool_call\s*>|<\|?tool_response\|?>|<tool_response\|>|</tool_response\s*>|<\|\"\|>",
+    re.IGNORECASE,
+)
 _HAS_THOUGHT_TAG_RE = re.compile(
     r"<(?:think|thinking)\b|</(?:think|thinking)|<\|channel>|<channel\|>",
     re.IGNORECASE,
@@ -119,6 +133,15 @@ _STREAM_HOLD_TAGS = (
     "<turn|>",
     "<|turn>",
     "<eos>",
+    "<|tool_call|>",
+    "<|tool_call>",
+    "<tool_call|>",
+    "</tool_call>",
+    "<|tool_response|>",
+    "<|tool_response>",
+    "<tool_response|>",
+    "</tool_response>",
+    "<|\"|>",
 )
 
 # How long to wait on the instance lock when nothing is loaded yet -- a
@@ -138,12 +161,49 @@ def _strip_partial_tag_tail(visible: str) -> str:
     return visible
 
 
+def split_tool_calls(text: str, *, streaming: bool = False) -> tuple[str, list[str]]:
+    """-> (visible_text, stripped_tool_calls).
+    Strips Gemma 4 raw `<|tool_call|>...<tool_call|>` / `<|tool_call>...<tool_call|>`
+    (and hallucinated `<|tool_response|>...<tool_response|>`) blocks so raw
+    tool-call markup never leaks outside a tool-enabled loop."""
+    if not text:
+        return text, []
+
+    calls: list[str] = []
+    for m in _TOOL_CALL_PAIR_RE.finditer(text):
+        body = (m.group(1) or "").strip()
+        calls.append(body or "tool_call")
+
+    visible = _TOOL_CALL_PAIR_RE.sub("", text)
+    visible = _TOOL_RESPONSE_PAIR_RE.sub("", visible)
+
+    open_tc = _OPEN_TOOL_CALL_RE.search(visible)
+    open_tr = _OPEN_TOOL_RESPONSE_RE.search(visible)
+    open_hits = [m for m in (open_tc, open_tr) if m is not None]
+    if open_hits:
+        first_open = min(open_hits, key=lambda hit: hit.start())
+        if open_tc is not None and first_open.start() == open_tc.start():
+            tail_body = visible[open_tc.end():].strip()
+            calls.append(tail_body or "tool_call")
+        visible = visible[:first_open.start()].strip()
+
+    visible = _TOOL_CONTROL_RE.sub("", visible)
+    if streaming:
+        visible = _strip_partial_tag_tail(visible)
+    return visible.strip(), calls
+
+
 def split_reasoning(text: str, *, streaming: bool = False) -> tuple[str, str]:
     """-> (visible_answer, reasoning). Handles matched `<think>...</think>` and
     Gemma 4 `<|channel>thought...<channel|>`, unmatched closing tags, and
-    unclosed thought blocks. Never leaks thought tails or Gemma 4 control tags."""
+    unclosed thought blocks. Never leaks thought tails, raw tool-call blocks,
+    or Gemma 4 control tags."""
     if not text:
         return text, ""
+
+    text, _ = split_tool_calls(text, streaming=streaming)
+    if not text:
+        return "", ""
 
     reasoning_parts: list[str] = []
     for m in _THINK_RE.finditer(text):
@@ -288,6 +348,7 @@ class LlamaCppBackend(ModelBackend):
         self._last_stream_degeneration: Optional[str] = None
         self._last_stream_usage: dict = {}  # see generate_stream's usage note
         self._last_prefix_stats: dict = {}
+        self._last_stream_stripped_tool_calls: list[str] = []
         self._override_keepalive: list = []
         self._cvec_path: Optional[str] = None
         self._cvec_alpha: float = 0.0
@@ -967,6 +1028,9 @@ class LlamaCppBackend(ModelBackend):
             meta = {"usage": usage} if usage else {}
             if pstats:
                 meta["prefix_cache"] = dict(pstats)
+            text, stripped_tool_calls = split_tool_calls(text)
+            if stripped_tool_calls:
+                meta["stripped_tool_calls"] = stripped_tool_calls
             if self.strip_reasoning:
                 if self.chat_format == "chatml-nothink" and think_allowed:
                     if text and not text.lstrip().lower().startswith("<think"):
@@ -1063,6 +1127,7 @@ class LlamaCppBackend(ModelBackend):
         self._last_stream_usage = {}
         self._last_prefix_stats = {}
         self._last_stream_reasoning_chars = 0
+        self._last_stream_stripped_tool_calls = []
         try:
             await self._ensure_loaded()
             sample_kw.update(self._nothink_logit_bias(think_allowed))
@@ -1099,10 +1164,12 @@ class LlamaCppBackend(ModelBackend):
                         emitted = 0
                     visible, _ = split_reasoning(eff, streaming=True)
                 else:
-                    visible = full
+                    visible, _ = split_tool_calls(full, streaming=True)
                 if len(visible) > emitted:
                     yield visible[emitted:]
                     emitted = len(visible)
+            if full:
+                _, self._last_stream_stripped_tool_calls = split_tool_calls(full, streaming=False)
             if self.strip_reasoning and full and not self._last_stream_degeneration:
                 eff = (
                     "<think>\n" + full
@@ -1111,6 +1178,10 @@ class LlamaCppBackend(ModelBackend):
                 )
                 final_visible, _final_reasoning = split_reasoning(eff, streaming=False)
                 self._last_stream_reasoning_chars = len(_final_reasoning or "")
+                if len(final_visible) > emitted:
+                    yield final_visible[emitted:]
+            elif not self.strip_reasoning and full and not self._last_stream_degeneration:
+                final_visible, _ = split_tool_calls(full, streaming=False)
                 if len(final_visible) > emitted:
                     yield final_visible[emitted:]
             # The health check can break out while the worker is still generating.

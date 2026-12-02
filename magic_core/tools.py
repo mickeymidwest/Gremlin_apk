@@ -876,8 +876,9 @@ REGISTRY.register(Tool(
 REGISTRY.register(Tool(
     name="script_fix",
     description=(
-        'fix a file that is NOT Magic\'s own code (a user script, config, etc). args: '
-        '{"file_hint": "<name or description of the file>", "problem": "<what\'s wrong>"}'
+        'edit, update, modify, add to, or fix a file, config, script, or compose file (e.g. '
+        'docker-compose.yml, .py, .sh, .yaml) that is NOT Magic\'s own code. args: '
+        '{"file_hint": "<name, path, or description of the file>", "problem": "<what to change or fix>"}'
     ),
     parameters={
         "type": "object",
@@ -1067,7 +1068,8 @@ REGISTRY.register(Tool(
     description=(
         "read the contents of a text file on this box and show them "
         "(\"read config/models.yaml\", \"what's in that script\", \"show me the service file\"). "
-        "Read-only. Jailed to the project by default; Override (sudo) widens it to your home. "
+        "Read-only. Jailed to the project and configured workspace roots (data/workspace_roots.json) "
+        "by default; Override (sudo) widens it to your home. "
         "Secret files (.ssh, *.key, .env, anything credential-shaped) are refused. "
         'args: {"path": "<file path>"}'
     ),
@@ -1083,7 +1085,7 @@ REGISTRY.register(Tool(
     name="list_dir",
     description=(
         "list the files and subfolders in a directory on this box "
-        "(\"what's in ~/Downloads\", \"list the scripts folder\"). Read-only, jailed like read_file. "
+        "(\"what's in ~/robofuse-stack\", \"list the scripts folder\"). Read-only, jailed like read_file. "
         'args: {"path": "<directory, or empty for the project root>"}'
     ),
     parameters={"type": "object",
@@ -1100,11 +1102,11 @@ REGISTRY.register(Tool(
         "search the files on this box for a regex/text pattern and show the matching lines "
         "(\"where is X defined\", \"grep the code for TODO\", \"find where we set the port\"). "
         "Read-only, jailed like read_file; skips .git/venv/node_modules and secret files. "
-        'args: {"pattern": "<regex or text>", "path": "<optional subdir to search in>"}'
+        'args: {"pattern": "<regex or text>", "path": "<optional subdir or workspace root to search in>"}'
     ),
     parameters={"type": "object",
                 "properties": {"pattern": {"type": "string", "description": "regex or text to find"},
-                               "path": {"type": "string", "description": "optional subdir"}},
+                               "path": {"type": "string", "description": "optional subdir or workspace root"}},
                 "required": ["pattern"]},
     handler=_tool_search_files,
     destructive=False,
@@ -1160,7 +1162,7 @@ REGISTRY.register(Tool(
         "statically check a code file for errors WITHOUT running it -- syntax /"
         " parse errors, and lint problems when a linter is installed "
         "(\"does auth.py have errors\", \"check this script compiles\", \"lint config.json\"). "
-        "Read-only, jailed like read_file. Python/JS/shell/JSON/YAML. "
+        "Read-only, jailed like read_file. Python/JS/shell/JSON/YAML/XML/csproj. "
         'args: {"path": "<file path>"}'
     ),
     parameters={"type": "object",

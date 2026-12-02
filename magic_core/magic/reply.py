@@ -178,8 +178,18 @@ def _memory_block(root: str, message: str = "") -> str:
         # a corrupt / unreadable memory file must never take down chat
         return ""
     # read_facts is oldest-first; memory_select keeps that convention
-    return memory_select.block([f.text for f in facts], message, max_chars=_MEMORY_MAX_CHARS,
-                               created=[f.created for f in facts])
+    mem = memory_select.block([f.text for f in facts], message, max_chars=_MEMORY_MAX_CHARS,
+                              created=[f.created for f in facts])
+    try:
+        from .. import project_brain
+        budget = max(0, _MEMORY_MAX_CHARS - len(mem) - 2)
+        if budget >= 120:
+            brain = project_brain.recall(root, message, max_chars=min(900, budget), recent=2, matched=4)
+            if brain:
+                mem = f"{mem}\n\n{brain}" if mem else brain
+    except Exception:
+        pass
+    return mem
 
 
 def _merge_usage(dst: dict, src: Optional[dict]) -> dict:
@@ -836,15 +846,289 @@ def set_registry(registry) -> None:
 
 _THINK_PAIR_RE = re.compile(_RCFG["think_pair_regex"], re.DOTALL | re.IGNORECASE)
 _THINK_CLOSE_RE = re.compile(_RCFG["think_close_regex"], re.IGNORECASE)
+_TOOL_CALL_NAME_RE = re.compile(r"^(?:call:)?([a-zA-Z0-9_.-]+)")
+_EDIT_TOOL_NAMES = frozenset({
+    "edit_file", "write_file", "patch_file", "create_file",
+    "delete_file", "modify_file", "replace_in_file",
+})
+_WEB_TOOL_NAMES = frozenset({
+    "web_search", "search_web", "fetch_url", "browse", "inspect_url",
+})
 
 
 def _strip_think(text: str) -> str:
     """Belt-and-suspenders guard stripping <think>...</think> and Gemma 4
-    <|channel>thought...<channel|> / <turn|> markers across all backends."""
+    <|channel>thought...<channel|> / <|tool_call|>...<tool_call|> / <turn|>
+    markers across all backends."""
     from ..backends.llamacpp_backend import split_reasoning
 
     visible, _ = split_reasoning(text or "", streaming=False)
     return visible
+
+
+def _strip_output_and_tool_calls(text: str) -> tuple[str, list[str]]:
+    from ..backends.llamacpp_backend import split_reasoning, split_tool_calls
+
+    no_tools, calls = split_tool_calls(text or "", streaming=False)
+    visible, _ = split_reasoning(no_tools, streaming=False)
+    return visible, calls
+
+
+_TOOL_PAIR_ARG_RE = re.compile(
+    r'([a-zA-Z0-9_.-]+)\s*:\s*(?:<\|\s*"\s*\|>(.*?)<\|\s*"\s*\|>|"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'|([^,}]+))',
+    re.DOTALL,
+)
+_SHELL_META_RE = re.compile(r"[|;&<>`\r\n]|\$\(")
+_READONLY_CLI_PROGS = frozenset({"df", "free", "uptime", "uname", "whoami", "id", "pwd", "date", "ps"})
+_DOCKER_READONLY_SUBS = frozenset({"ps", "logs", "inspect", "images", "version", "info"})
+_COMPOSE_READONLY_SUBS = frozenset({"ps", "logs", "config"})
+_SYSTEMCTL_READONLY_SUBS = frozenset({"status", "is-active", "is-enabled", "list-units", "list-timers"})
+
+
+def _parse_gemma4_tool_call(raw_call: str) -> tuple[str, dict[str, str]]:
+    """Parse `<|tool_call|>call:name{k: v}<tool_call|>` inner text into (tool_name, args)."""
+    import json as _json
+
+    s = (raw_call or "").strip()
+    if not s:
+        return "", {}
+    if s.startswith("{"):
+        try:
+            obj = _json.loads(s)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            name = str(obj.get("name") or obj.get("tool") or "").strip().lower()
+            raw_args = obj.get("arguments") or obj.get("args") or {}
+            args = (
+                {str(k): str(v) for k, v in raw_args.items() if isinstance(v, (str, int, float, bool))}
+                if isinstance(raw_args, dict) else {}
+            )
+            return name, args
+    m = re.match(r"^(?:call:)?([a-zA-Z0-9_.-]+)\s*(?:\{(.*)\})?\s*$", s, re.DOTALL)
+    if not m:
+        return "", {}
+    name = m.group(1).strip().lower()
+    body = m.group(2) or ""
+    args: dict[str, str] = {}
+    for km in _TOOL_PAIR_ARG_RE.finditer(body):
+        k = km.group(1).strip()
+        if km.group(2) is not None:
+            v = km.group(2)
+        elif km.group(3) is not None:
+            v = km.group(3).replace('\\"', '"').replace("\\n", "\n")
+        elif km.group(4) is not None:
+            v = km.group(4).replace("\\'", "'").replace("\\n", "\n")
+        else:
+            v = (km.group(5) or "").strip()
+        args[k] = v
+    return name, args
+
+
+def _slice_head_tail(text: str, *, is_tail: bool, n_lines: int) -> str:
+    lines = (text or "").splitlines()
+    if len(lines) <= n_lines:
+        return text
+    picked = lines[-n_lines:] if is_tail else lines[:n_lines]
+    return "\n".join(picked)
+
+
+async def _try_readonly_tool_call(raw_calls: list[str], root: str) -> Optional[tuple[str, bool, str]]:
+    """If the intercepted Gemma 4 tool call is a safe read-only inspection, execute it
+    via Magic's jailed read-only tools/sandbox and return (label, ok, output).
+    Returns None for mutating, edit, or unrecognized calls."""
+    import shlex as _shlex
+    from .. import fs_tools as _fs, override_session as _ov
+    from ..mutation_log import _scrub_str
+    from ..sandbox import SecureExecutionSandbox
+
+    if not raw_calls:
+        return None
+    tool_name, args = _parse_gemma4_tool_call(raw_calls[0])
+    if not tool_name:
+        return None
+    allow_home = _ov.is_active()
+
+    if tool_name in ("read_file", "view_file"):
+        path = (args.get("path") or args.get("file") or args.get("file_path") or "").strip()
+        if not path:
+            return None
+        res = _fs.read_file(path, root, allow_home=allow_home)
+        return f"read_file {path}", bool(res.get("ok")), str(res.get("answer") or "")
+
+    if tool_name == "list_dir":
+        path = (args.get("path") or args.get("dir") or "").strip()
+        res = _fs.list_dir(path, root, allow_home=allow_home)
+        return f"list_dir {path or '.'}", bool(res.get("ok")), str(res.get("answer") or "")
+
+    if tool_name in ("search_files", "grep"):
+        pat = (args.get("pattern") or args.get("query") or "").strip()
+        sub = (args.get("path") or args.get("dir") or "").strip()
+        if not pat:
+            return None
+        res = _fs.search_files(pat, root, subdir=sub, allow_home=allow_home)
+        return f"search_files {pat}", bool(res.get("ok")), str(res.get("answer") or "")
+
+    if tool_name in ("find_files", "find_file", "glob"):
+        nm = (args.get("name") or args.get("pattern") or args.get("query") or "").strip()
+        sub = (args.get("path") or args.get("dir") or "").strip()
+        if not nm:
+            return None
+        res = _fs.find_files(nm, root, subdir=sub, allow_home=allow_home)
+        return f"find_files {nm}", bool(res.get("ok")), str(res.get("answer") or "")
+
+    if tool_name not in ("shell_command", "run_shell", "bash", "sh", "exec", "command", "terminal"):
+        return None
+    cmd = (args.get("command") or args.get("cmd") or "").strip()
+    if not cmd or _SHELL_META_RE.search(cmd):
+        return None
+    try:
+        argv = _shlex.split(cmd)
+    except ValueError:
+        return None
+    if not argv:
+        return None
+    prog = os.path.basename(argv[0]).lower()
+    non_flags = [a for a in argv[1:] if not a.startswith("-")]
+
+    if prog == "cat" and len(non_flags) == 1:
+        res = _fs.read_file(non_flags[0], root, allow_home=allow_home)
+        return cmd, bool(res.get("ok")), str(res.get("answer") or "")
+
+    if prog in ("head", "tail") and non_flags:
+        n_lines = 40
+        target = non_flags[-1]
+        for idx, tok in enumerate(argv[1:]):
+            if tok == "-n" and idx + 2 < len(argv) and argv[idx + 2].isdigit():
+                n_lines = max(1, min(400, int(argv[idx + 2])))
+            elif re.fullmatch(r"-\d+", tok):
+                n_lines = max(1, min(400, int(tok[1:])))
+        res = _fs.read_file(target, root, allow_home=allow_home)
+        ans = str(res.get("answer") or "")
+        if res.get("ok") and ":\n" in ans:
+            hdr, body = ans.split(":\n", 1)
+            ans = f"{hdr}:\n{_slice_head_tail(body, is_tail=(prog == 'tail'), n_lines=n_lines)}"
+        return cmd, bool(res.get("ok")), ans
+
+    if prog == "ls" and len(non_flags) <= 1:
+        target = non_flags[0] if non_flags else ""
+        res = _fs.list_dir(target, root, allow_home=allow_home)
+        return cmd, bool(res.get("ok")), str(res.get("answer") or "")
+
+    allowed = False
+    if prog in _READONLY_CLI_PROGS:
+        allowed = True
+    elif prog == "docker" and non_flags:
+        sub = non_flags[0].lower()
+        if sub in _DOCKER_READONLY_SUBS:
+            allowed = True
+        elif sub == "compose" and len(non_flags) >= 2 and non_flags[1].lower() in _COMPOSE_READONLY_SUBS:
+            allowed = True
+    elif prog == "systemctl" and non_flags and non_flags[0].lower() in _SYSTEMCTL_READONLY_SUBS:
+        allowed = True
+    elif prog == "journalctl" and not any(
+        t.startswith(("--rotate", "--vacuum", "--flush", "--sync", "--update-catalog"))
+        for t in argv[1:]
+    ):
+        allowed = True
+
+    if not allowed:
+        return None
+
+    sr = await SecureExecutionSandbox(root, timeout_seconds=10).run_safe_command(_shlex.join(argv))
+    parts = [p for p in (sr.stdout, sr.stderr) if p]
+    out = _scrub_str("\n".join(parts).strip())
+    if len(out) > 4000:
+        out = out[:4000].rstrip() + "\n... (truncated)"
+    if not out:
+        out = f"(exit {sr.exit_code}, no output)"
+    return cmd, sr.ok, out
+
+
+def _tool_call_guidance(calls: list[str], message: str = "", *, has_prose: bool = False) -> str:
+    """Clean user-facing guidance when Gemma 4 emits raw tool-call markup in plain /chat."""
+    tool_name, args = _parse_gemma4_tool_call((calls or [""])[0])
+    target_hint = (args.get("path") or args.get("file") or args.get("file_path") or "").strip()
+    cmd_hint = (args.get("command") or args.get("cmd") or "").strip()
+    if tool_name in _EDIT_TOOL_NAMES:
+        if has_prose:
+            return (
+                "\n\n_(Plain chat can't edit files or run tools directly — "
+                "use `/override`, `/fix`, or `/build` if you want me to make changes.)_"
+            )
+        what = f" `{target_hint}`" if target_hint else " files"
+        return (
+            f"Editing{what} requires confirmation and can't run unconfirmed from plain `/chat`. "
+            "Ask me directly to edit/fix that file (so I can ask for confirmation), or use "
+            "`/override <path> <change>`, `/fix <task>`, or `/build <task>`."
+        )
+    if tool_name in _WEB_TOOL_NAMES:
+        if has_prose:
+            return (
+                "\n\n_(Plain chat didn't run a live tool call here — "
+                "ask directly for web lookup, or use `/inspect <target>` to analyze a URL or target.)_"
+            )
+        return (
+            "Plain `/chat` didn't run a live tool call here. "
+            "Ask as a direct question for web lookup, or use `/inspect <target>` to analyze a URL, app, or binary."
+        )
+    if has_prose:
+        return (
+            "\n\n_(Plain chat can't run live commands or tools directly — "
+            "use `/do <your request>` for a live read-only check, or `/build`, `/fix`, or `/override` to make changes.)_"
+        )
+    if cmd_hint:
+        return (
+            "Running commands directly needs confirmation and isn't executed from plain `/chat`. "
+            "Use `/do <your request>` for a live read-only check, or ask me directly to run/change it "
+            "with confirmation (or use `/override`, `/fix`, `/build`)."
+        )
+    return (
+        "Plain `/chat` can't run live commands or tools directly. "
+        "Use `/do <your request>` for a live read-only check, or `/build`, `/fix`, or `/override` if you want me to make changes."
+    )
+
+
+async def _resolve_intercepted_tool_calls(
+    calls: list[str],
+    primary,
+    message: str,
+    root: str,
+    history: str,
+    *,
+    think: bool = False,
+    usage_sink: Optional[dict] = None,
+) -> tuple[str, str]:
+    """Handle intercepted Gemma 4 tool calls when no plain-text answer was produced.
+    Safe read-only inspections run through Magic's jailed read-only path; mutating
+    or unconfirmed requests return clear confirmation/action-command guidance."""
+    ro = await _try_readonly_tool_call(calls, root)
+    if ro is None:
+        return _tool_call_guidance(calls, message, has_prose=False), ""
+
+    label, ok, ev_text = ro
+    if not ok:
+        return ev_text or _tool_call_guidance(calls, message, has_prose=False), label
+
+    raw_block = f"Checked `{label}`:\n\n{ev_text}"
+    if hasattr(primary, "generate"):
+        try:
+            fprompt, fhist, _ = _build_prompt(message, root, history, f"$ {label}\n{ev_text}")
+            fprompt = (
+                fprompt
+                + "\n\n[Respond in plain text from the inspected output above. "
+                  "Do NOT emit any <|tool_call|> markup. If the user asked for a file/system "
+                  "change, state clearly what needs confirmation or `/override` rather than claiming you edited it.]"
+            )
+            r2 = await _gen(primary, fprompt, fhist, think=think)
+            _merge_usage(usage_sink, (getattr(r2, "meta", None) or {}).get("usage"))
+            t2, more_calls = _strip_output_and_tool_calls(getattr(r2, "text", "") or "")
+            more_meta = list((getattr(r2, "meta", None) or {}).get("stripped_tool_calls") or [])
+            if t2 and not (more_calls or more_meta):
+                return f"{t2}\n\n(Checked just now: {label})", label
+        except Exception:
+            pass
+    return raw_block, label
 
 
 _NO_SOURCE_REPLY = _SOFT["no_source_reply"]
@@ -1287,10 +1571,17 @@ async def answer_stream(primary, message: str, root: str,
             _emit_activity("thinking", "Thinking", detail="reasoning pass")
         from ..backends.llamacpp_backend import (
             split_reasoning as _split_reasoning,
+            split_tool_calls as _split_tool_calls,
             _CHANNEL_PAIR_RE as _CH_PAIR_RE,
             _CLOSE_ANY_RE as _CL_ANY_RE,
             _THINK_RE as _TH_RE,
         )
+        for _obj in (primary, getattr(primary, "primary", None)):
+            if _obj is not None and hasattr(_obj, "_last_stream_stripped_tool_calls"):
+                try:
+                    _obj._last_stream_stripped_tool_calls = []
+                except Exception:
+                    pass
         acc = ""
         raw_acc = ""
         emitted = 0
@@ -1340,8 +1631,51 @@ async def answer_stream(primary, message: str, root: str,
         _timing_set("primary_gen_ms", round((time.perf_counter() - _t_gen0) * 1000, 1))
         _timing_set_prefix(primary)
         _degen = getattr(primary, "_last_stream_degeneration", None)
+        _, _raw_tool_calls = _split_tool_calls(raw_acc, streaming=False)
+        _be_tool_calls = list(
+            getattr(primary, "_last_stream_stripped_tool_calls", None)
+            or getattr(getattr(primary, "primary", primary), "_last_stream_stripped_tool_calls", None)
+            or []
+        )
+        _intercepted_calls = _raw_tool_calls or ([] if stream_broke else _be_tool_calls)
+        _has_visible = bool(raw_acc.strip() and (acc.strip() or _strip_think(raw_acc)))
 
-        if raw_acc.strip() and (acc.strip() or _strip_think(raw_acc)):
+        if _intercepted_calls and not _has_visible and not stream_broke:
+            total_usage = _merge_usage(dict(plan_usage), _stream_usage(primary))
+            text, _ro_label = await _resolve_intercepted_tool_calls(
+                _intercepted_calls, primary, message, root, history,
+                think=_think, usage_sink=total_usage,
+            )
+            yield "delta", text
+            if looked:
+                note = look.footer(looked)
+                text += note
+                yield "delta", note
+            if web_sources:
+                wnote = autoresearch.footer(web_sources)
+                if wnote:
+                    text += wnote
+                    yield "delta", wnote
+            _t_bk0 = time.perf_counter()
+            await _post_answer_bookkeeping(primary, message, root, text, False, "magic", history=history)
+            _timing_set("bookkeeping_ms", round((time.perf_counter() - _t_bk0) * 1000, 1))
+            done = _reply(
+                text,
+                source="magic",
+                head=_backend_head_name(primary),
+                ok=True,
+                usage=total_usage or None,
+            )
+            if _ro_label:
+                done["looked"] = [_ro_label]
+            if looked:
+                done["looked"], done["evidence"] = looked, evidence
+            if web_sources:
+                done["web"] = web_sources
+            yield "done", _with_act(done)
+            return
+
+        if _has_visible:
             text = _strip_think(raw_acc)
             if not text:
                 text = acc.strip()
@@ -1412,6 +1746,11 @@ async def answer_stream(primary, message: str, root: str,
                 _cn = _cc.caveat(_ci)
                 text += _cn
                 yield "delta", _cn
+            if _intercepted_calls and not stream_broke:
+                _tc_note = _tool_call_guidance(_intercepted_calls, message, has_prose=True)
+                if _tc_note and _tc_note.strip() not in text:
+                    text += _tc_note
+                    yield "delta", _tc_note
             if looked:
                 note = look.footer(looked)
                 text += note
@@ -1441,17 +1780,27 @@ async def answer_stream(primary, message: str, root: str,
 
         if fallback is not None:
             r = await _gen(fallback, prompt, hist)
-            raw_fb = _strip_think(r.text or "") if getattr(r, "ok", True) else ""
-            text = raw_fb or "I couldn't get an answer just now — try again."
+            _fb_meta = getattr(r, "meta", None) or {}
+            _fb_meta_calls = list(_fb_meta.get("stripped_tool_calls") or [])
+            if getattr(r, "ok", True):
+                raw_fb, _fb_text_calls = _strip_output_and_tool_calls(r.text or "")
+            else:
+                raw_fb, _fb_text_calls = "", []
+            _fb_calls = _fb_meta_calls or _fb_text_calls
+            if _fb_calls and not raw_fb:
+                text = _tool_call_guidance(_fb_calls, message, has_prose=False)
+                raw_fb = text
+            else:
+                text = raw_fb or "I couldn't get an answer just now — try again."
             used = getattr(r, "model", "fallback")
-            if _GROUNDING_CHECK and raw_fb and not web_sources:
+            if _GROUNDING_CHECK and raw_fb and not _fb_calls and not web_sources:
                 try:
                     bad = grounding.check(text, root, ctx)
                 except Exception:
                     bad = []
                 if bad:
                     text = text + grounding.caveat(bad)
-            if raw_fb:
+            if raw_fb and not (_fb_calls and text == _tool_call_guidance(_fb_calls, message, has_prose=False)):
                 try:
                     from .. import action_honesty as _ah
                     _hh = (
@@ -1469,6 +1818,10 @@ async def answer_stream(primary, message: str, root: str,
                     _ci = []
                 if _ci:
                     text += _cc.caveat(_ci)
+                if _fb_calls:
+                    _tc_note = _tool_call_guidance(_fb_calls, message, has_prose=True)
+                    if _tc_note and _tc_note.strip() not in text:
+                        text += _tc_note
             if web_sources and web_ev and raw_fb:
                 _unsup = await _web_fact_check(text, web_ev, message)
                 if _unsup:
@@ -1551,17 +1904,51 @@ async def answer(primary, message: str, root: str,
     _t_gen0 = time.perf_counter()
     r = await _gen(primary, prompt, hist, think=_think)
     used, used_fallback = getattr(r, "model", "magic"), False
-    if (not getattr(r, "ok", True) or not (r.text or "").strip()) and fallback is not None:
+    _r_meta = getattr(r, "meta", None) or {}
+    _meta_calls = list(_r_meta.get("stripped_tool_calls") or [])
+    if (not getattr(r, "ok", True) or (not (r.text or "").strip() and not _meta_calls)) and fallback is not None:
         r = await _gen(fallback, prompt, hist, think=_think)
         used, used_fallback = getattr(r, "model", "fallback"), True
+        _r_meta = getattr(r, "meta", None) or {}
+        _meta_calls = list(_r_meta.get("stripped_tool_calls") or [])
     _timing_set("primary_gen_ms", round((time.perf_counter() - _t_gen0) * 1000, 1))
     _timing_set_prefix(primary, r)
 
-    text = _strip_think(r.text or "") or "I couldn't get an answer just now — try again."
+    _clean_text, _text_calls = _strip_output_and_tool_calls(r.text or "")
+    _intercepted_calls = _meta_calls or _text_calls
     # Real token usage from the backend's own response (LlamaCppBackend
     # puts it in .meta; a fallback API backend that doesn't set this
     # just contributes nothing, not a wrong number).
-    usage = _merge_usage(dict(plan_usage), (getattr(r, "meta", None) or {}).get("usage"))
+    usage = _merge_usage(dict(plan_usage), _r_meta.get("usage"))
+
+    if _intercepted_calls and not _clean_text:
+        text, _ro_label = await _resolve_intercepted_tool_calls(
+            _intercepted_calls,
+            fallback if used_fallback else primary,
+            message,
+            root,
+            history,
+            think=_think,
+            usage_sink=usage,
+        )
+        if looked:
+            text += look.footer(looked)
+        if web_sources:
+            text += autoresearch.footer(web_sources)
+        _t_bk0 = time.perf_counter()
+        await _post_answer_bookkeeping(primary, message, root, text, used_fallback, used, history=history)
+        _timing_set("bookkeeping_ms", round((time.perf_counter() - _t_bk0) * 1000, 1))
+        head_name = _backend_head_name(fallback if used_fallback else primary, r) or used
+        out = _reply(text, source=used, head=head_name, from_memory=False, usage=usage or None)
+        if _ro_label:
+            out["looked"] = [_ro_label]
+        if looked:
+            out["looked"], out["evidence"] = looked, evidence
+        if web_sources:
+            out["web"] = web_sources
+        return out
+
+    text = _clean_text or "I couldn't get an answer just now — try again."
 
     if not web_sources and not _no_source and not used_fallback and text and _SCOPED_TURN.get() is None:
         _t_sr0 = time.perf_counter()
@@ -1799,6 +2186,10 @@ async def answer(primary, message: str, root: str,
         _figs = autoresearch.unverified_figures(text, web_ev)
         if _figs:
             text += autoresearch.figures_caveat(_figs)
+    if _intercepted_calls and _clean_text:
+        _tc_note = _tool_call_guidance(_intercepted_calls, message, has_prose=True)
+        if _tc_note and _tc_note.strip() not in text:
+            text += _tc_note
     if looked:
         text += look.footer(looked)
     if web_sources:

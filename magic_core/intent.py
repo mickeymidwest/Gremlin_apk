@@ -106,6 +106,7 @@ _ACTION_HINT = re.compile(
         rollback|roll\s*back|revert|undo|restore|snapshot|snapshots|
         delete|remove|wipe|clean\s*up|
         edit|modify|change|rename|refactor|rewrite|tweak|configure|set\s*up|
+        add\s+(?:a|an|the|new)?\s*\S+(?:\s+\S+){0,3}\s+(?:to|into|in)|
         clone|pull|push|commit|checkout|
         broken|crashing|crashed|failing|erroring|not\s+working|doesn.?t\s+work|
         stuck|hung|hanging|
@@ -119,7 +120,7 @@ _ACTION_HINT = re.compile(
     | [~/][\w./-]*\.(sh|py|ya?ml|json|conf|cfg|toml|txt|md|service|timer|ts|js|mjs|cjs|go|rs|c|cpp|h|apk|wasm|asar|pyc|so|elf|bin|exe|dll|jar|html?)\b
     | https?://\S+
     | \b(pacman|systemd|systemctl|docker|compose|cron|udev|grub)\b
-    | \bgrep\b | \bread\s+(the\s+)?(file|contents)\b | \blint\b | \bdiagnose\b | \bcheck\s+\S+\.\w+\b | \bdoes\s+\S+\.\w+\s+(compile|parse)\b | \blocate\b | \bfind\s+(the\s+)?(file|files)\b | \bwhere\s+is\s+\S+\.\w{1,6}\b | \bwhat.?s\s+in\s+[~/\w.-]*\.\w{1,6}\b
+    | \bgrep\b | \bread\s+(?:the\s+)?(?:file|contents)\b | \bread\s+[~/] | \blint\b | \bdiagnose\b | \bcheck\s+\S+\.\w+\b | \bdoes\s+\S+\.\w+\s+(compile|parse)\b | \blocate\b | \bfind\s+(the\s+)?(file|files)\b | \bwhere\s+is\s+\S+\.\w{1,6}\b | \bwhat.?s\s+in\s+[~/\w.-]*\.\w{1,6}\b
     | \blist\b(?:\s+\w+){0,4}?\s+(dir|directory|folder|files|contents)\b | \bcat\s+[~/]
     | \bpackages?\b | \bservices?\b | \bcontainers?\b
     | \bapks?\b | \b(sketchy|malware|malicious|spyware|safe\s+to\s+(install|run))\b
@@ -682,7 +683,7 @@ _SEARCH_ROOTS = ["~/bin", "~/scripts", "~/Downloads", "~/Documents", "~/.config"
 
 _SKIP_DIRS = {
     ".git", "node_modules", "__pycache__", ".venv", "venv", ".cache",
-    ".gradle", "build", "dist", ".mozilla", ".steam", "snap",
+    ".gradle", "build", "dist", "obj", ".mozilla", ".steam", "snap",
 }
 
 _MAX_SCAN_ENTRIES = 20000
@@ -747,16 +748,26 @@ def find_file(hint: str, project_root: str = ".", extra_roots: Optional[list[str
         return [str(direct.resolve())]
 
     roots: list[Path] = [Path(project_root).expanduser().resolve()]
+    try:
+        from . import fs_tools as _fs_tools
+        ws_roots = _fs_tools.load_workspace_roots(project_root)
+    except Exception:
+        ws_roots = []
+    for p in ws_roots:
+        if p not in roots:
+            roots.append(p)
     for r in (extra_roots or []) + _SEARCH_ROOTS:
         p = Path(r).expanduser()
         if p.exists() and p.is_dir():
-            roots.append(p.resolve())
+            rp = p.resolve()
+            if rp not in roots:
+                roots.append(rp)
 
     seen: set[str] = set()
-    scored: list[tuple[float, str]] = []
+    scored: list[tuple[float, int, str]] = []
     scanned = 0
 
-    for root in roots:
+    for root_idx, root in enumerate(roots):
         if scanned >= _MAX_SCAN_ENTRIES:
             break
         for dirpath, dirnames, filenames in os.walk(root):
@@ -772,12 +783,12 @@ def find_file(hint: str, project_root: str = ".", extra_roots: Optional[list[str
                 if full in seen:
                     continue
                 seen.add(full)
-                scored.append((score, full))
+                scored.append((score, root_idx, full))
             if scanned >= _MAX_SCAN_ENTRIES:
                 break
 
-    scored.sort(key=lambda x: (-x[0], len(x[1])))
-    return [path for _score, path in scored[:10]]
+    scored.sort(key=lambda x: (-x[0], x[1], len(x[2])))
+    return [path for _score, _ridx, path in scored[:10]]
 
 
 def resolve_file_argument(intent: Intent, project_root: str = ".") -> tuple[Optional[str], list[str]]:
