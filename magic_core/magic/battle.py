@@ -315,10 +315,27 @@ def _is_channel_thought_model(model: object) -> bool:
     return False
 
 
+def _cut_hallucinated_outside_fences(tail: str) -> str:
+    """Stop before hallucinated turn markers (`user:`, `RESULT (`, `Observation:`)
+    outside fenced code/YAML blocks so keys like `user: "1000:1000"` in YAML
+    or multi-paragraph DONE outputs are never truncated."""
+    in_fence = False
+    kept: list[str] = []
+    for ln in (tail or "").splitlines(keepends=True):
+        if ln.lstrip().startswith("```"):
+            in_fence = not in_fence
+            kept.append(ln)
+            continue
+        if not in_fence and kept and _HALLUCINATED_RESULT_RE.match("\n" + ln):
+            break
+        kept.append(ln)
+    return "".join(kept).strip()
+
+
 def _trim_to_first_action(text: str) -> str:
     """Keep only up to (and including) the first ACTION's json fence, or the
-    first DONE line -- drop any thought blocks and hallucinated tool output /
-    extra turns the model tacked on after it."""
+    DONE answer -- drop thought blocks and hallucinated tool output / extra
+    turns outside code fences."""
     text = _strip_thought_blocks(text)
     m = _ACTION_RE.search(text)
     if m:
@@ -332,10 +349,7 @@ def _trim_to_first_action(text: str) -> str:
     d = re.search(r"^\s*DONE\b[:.]?[ \t]*", text, re.IGNORECASE | re.MULTILINE)
     if d:
         tail = text[d.end():]
-        stop = _HALLUCINATED_RESULT_RE.search(tail)
-        summary = (tail[: stop.start()] if stop else tail).strip()
-        # keep just the first paragraph of the summary
-        summary = summary.split("\n\n")[0].strip()
+        summary = _cut_hallucinated_outside_fences(tail)
         return text[: d.start()] + "DONE\n" + summary
     return text
 
@@ -879,6 +893,39 @@ def _on_done_wants_answer(fn) -> bool:
     return len(params) >= 2
 
 
+def _partial_readonly_summary(transcript: Transcript, reason: str) -> Optional[str]:
+    """Build a grounded partial summary when a readonly (/do) run exhausts its
+    step/time budget after gathering at least one real probe output."""
+    ok_blocks: list[str] = []
+    failed_cmds: list[str] = []
+    for st in transcript.steps:
+        if st.kind != "tool":
+            continue
+        args = st.tool_args or {}
+        if st.tool_name == "run_shell":
+            label = str(args.get("cmd") or args.get("command") or "run_shell").strip()
+        else:
+            arg_str = " ".join(str(v) for v in args.values() if isinstance(v, (str, int, float))).strip()
+            label = f"{st.tool_name} {arg_str}".strip()
+        raw_out = re.sub(r"^\[exit -?\d+\]\n?", "", (st.tool_result or "")).strip()
+        if st.content == "ok" and raw_out:
+            lines = raw_out.splitlines()
+            clipped = "\n".join(lines[:16]) + (f"\n... ({len(lines) - 16} more lines)" if len(lines) > 16 else "")
+            if len(clipped) > 700:
+                clipped = clipped[:700].rstrip() + "\n... (truncated)"
+            ok_blocks.append(f"$ {label}\n{clipped}")
+        elif st.content == "error":
+            first_ln = (raw_out.splitlines()[0] if raw_out else "failed")[:140]
+            failed_cmds.append(f'"{label}" ({first_ln})')
+
+    if not ok_blocks:
+        return None
+    parts = [f"Partial verified findings ({reason}):", "", "\n\n".join(ok_blocks[-4:])]
+    if failed_cmds:
+        parts.append("Failed probes: " + "; ".join(failed_cmds[-3:]))
+    return "\n\n".join(parts)
+
+
 def run_battle(task: Task, repo_path: str, model: Model,
                skills: Sequence[Skill], facts: Sequence[Fact],
                step_budget: int = 12, max_tokens: int = 4096,
@@ -1113,6 +1160,7 @@ def run_battle(task: Task, repo_path: str, model: Model,
     _prefix_hits = 0
     _prefix_cached_tokens = 0
     _unclear_turns = 0
+    _done_rejections = 0
     _is_gemma4 = _is_channel_thought_model(model)
     # turn_lookahead (opt-in, Zoids v2): also stop BEFORE a turn that the
     # previous turn's duration says would overrun the budget. The plain check
@@ -1128,7 +1176,11 @@ def run_battle(task: Task, repo_path: str, model: Model,
         _elapsed = _now - _start
         if _elapsed > time_budget_s or (
                 turn_lookahead and _last_turn_s > 0 and _elapsed + _last_turn_s > time_budget_s):
-            transcript.final_message = "(gave up: time budget exhausted)"
+            transcript.final_message = (
+                (_partial_readonly_summary(transcript, "time limit reached")
+                 if (readonly and on_done is not None) else None)
+                or "(gave up: time budget exhausted)"
+            )
             _time_budget_hit = True
             break
         _turn_t0 = _now
@@ -1191,12 +1243,28 @@ def run_battle(task: Task, repo_path: str, model: Model,
                 except Exception as e:  # noqa
                     passed, signal = False, f"(verify raised: {type(e).__name__}: {e})"
                 if not passed and readonly:
+                    _done_rejections += 1
                     transcript.steps.append(StepRecord(
                         kind="note", content=f"DONE rejected -- answer not backed by the probes:\n{signal}"))
+                    ran_ok = [
+                        (s.tool_args or {}).get("cmd") or f"{s.tool_name} {' '.join(str(v) for v in (s.tool_args or {}).values() if isinstance(v, (str, int, float)))}".strip()
+                        for s in transcript.steps
+                        if s.kind == "tool" and s.content == "ok" and (s.tool_result or "").strip()
+                    ]
+                    ran_note = (
+                        "\nProbes that already returned output: " + ", ".join(f"`{c}`" for c in ran_ok[-4:])
+                        if ran_ok else "\nNo probe has returned output yet -- run a read-only probe first."
+                    )
+                    strict_note = (
+                        "FINAL HINT: Do NOT invent or convert numbers, and do NOT cite commands you did not run. "
+                        "Answer using ONLY exact figures/lines from the probe outputs above, or state plainly what failed."
+                        if _done_rejections >= 2
+                        else "Run the missing probe(s), or rewrite the answer so every command you cite was "
+                             "run and every number matches a probe's exact output. Then say DONE again."
+                    )
                     messages.append({"role": "user", "content":
                         "REJECTED -- your answer isn't backed by the commands you actually ran:\n\n" + signal +
-                        "\n\nRun the missing probe(s), or rewrite the answer so every command you cite was "
-                        "run and every number appears in a probe's output. Then say DONE again."})
+                        ran_note + f"\n\n{strict_note}"})
                     unclear_strikes = 0
                     continue
                 if not passed:
@@ -1272,7 +1340,11 @@ def run_battle(task: Task, repo_path: str, model: Model,
         reps = _recent.count(fp)
         fail_reps = _failed_fps.get(fp, 0)
         if reps >= 5 or fail_reps >= 4:
-            transcript.final_message = "(gave up: stuck repeating one action)"
+            transcript.final_message = (
+                (_partial_readonly_summary(transcript, "stopped repeating failed action")
+                 if (readonly and on_done is not None) else None)
+                or "(gave up: stuck repeating one action)"
+            )
             break
         if reps >= 3 or fail_reps >= 2:
             if fail_reps >= 2:
@@ -1325,6 +1397,18 @@ def run_battle(task: Task, repo_path: str, model: Model,
             if _c and len(_c) < len(result.output):
                 _fed = _c + "\n(trimmed to the core error; full output is in the record)"
         result_msg = f"RESULT ({label}):\n{_fed}"
+        if readonly and not result.ok and (
+            _failed_fps.get(fp, 0) >= 2
+            or re.search(
+                r"Cannot connect to the Docker daemon|permission denied|Read-only file system|not accessible|command not found",
+                result.output, re.I,
+            )
+        ):
+            result_msg += (
+                "\n\n[hint] This probe failed or hit an environment limit -- do NOT keep retrying the "
+                "same command. Try another tool/path (`list_dir`, `read_file`) or finish with DONE "
+                "stating plainly what succeeded and what could not be checked."
+            )
         if (not result.ok and allow_web and "web_docs" in toolhost.allowed
                 and call.name == "run_shell"
                 and _failed_fps.get(fp, 0) >= 2
@@ -1456,7 +1540,11 @@ def run_battle(task: Task, repo_path: str, model: Model,
         # _condense_messages -- HARNESS-SURVEY #7 -- which folds the middle
         # into a trajectory digest instead of raw-dropping it.)
     else:
-        transcript.final_message = "(gave up: step budget exhausted)"
+        transcript.final_message = (
+            (_partial_readonly_summary(transcript, "step budget reached")
+             if (readonly and on_done is not None) else None)
+            or "(gave up: step budget exhausted)"
+        )
     if checkpoint:
         clear_checkpoint(repo_path, task.id)
 

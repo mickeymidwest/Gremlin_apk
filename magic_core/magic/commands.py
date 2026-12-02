@@ -1114,7 +1114,9 @@ async def _do_single(args: str, ctx: CommandContext) -> dict:
         return {"ok": False, "answer": "no model available"}
     model = BackendModel(backend, loop=ctx.loop)
     task = Task(id="do", prompt=(
-        f"Answer this by checking the live system, then say DONE with the answer: {args}"))
+        "Answer this by checking the live system, then say DONE with the grounded answer "
+        "(when asked to cat, read, show, or inspect a file, directory, or logs, include the "
+        f"actual relevant output in your DONE reply rather than only a header): {args}"))
 
     store = Store(ctx.project_root)
     skills = store.read_skills()
@@ -1138,9 +1140,27 @@ async def _do_single(args: str, ctx: CommandContext) -> dict:
                         forged_root=ctx.project_root, on_done=do_oracle.on_done_for(args))
         cmds = [f"$ {s.tool_args.get('cmd', '')}" for s in tr.steps
                 if s.kind == "tool" and s.tool_name == "run_shell"]
+        probes = do_oracle.probes_from_transcript(tr)
         final_msg = (tr.final_message or "").strip()
         gave_up = (not final_msg) or final_msg.startswith("(gave up:")
-        verdict = do_oracle.check(final_msg, do_oracle.probes_from_transcript(tr), args)
+        real_probes = [p for p in probes if p.ok and p.output.strip()]
+        if do_oracle.is_direct_read_request(args) and real_probes and (
+            gave_up or do_oracle.reply_omits_probe_output(final_msg, real_probes, args)
+        ):
+            best = real_probes[-1]
+            out_lines = best.output.splitlines()
+            clipped = "\n".join(out_lines[:80])
+            if len(out_lines) > 80:
+                clipped += f"\n... ({len(out_lines) - 80} more lines)"
+            if len(clipped) > 3500:
+                clipped = clipped[:3500].rstrip() + "\n... (truncated)"
+            block = f"```\n{clipped}\n```"
+            if gave_up:
+                final_msg = f"Output from `{best.cmd}`:\n\n{block}"
+                gave_up = False
+            else:
+                final_msg = f"{final_msg}\n\n{block}"
+        verdict = do_oracle.check(final_msg, probes, args)
         oracle_ok = (not gave_up) and verdict.passed
         if gave_up:
             note = ("\n\n[unverified -- did not complete with a grounded answer]"

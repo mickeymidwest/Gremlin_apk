@@ -55,6 +55,13 @@ class OracleResult:
     probes_with_output: int = 0
 
 
+_READONLY_INSPECT_TOOLS = frozenset({
+    "read_file", "read_files", "view_file", "list_dir", "grep",
+    "repo_map", "find_symbol", "find_callers", "lsp_definition",
+    "lsp_references", "lsp_diagnostics", "git_diff", "read_ref", "mcp_read",
+})
+
+
 def _strip_exit(out: str) -> str:
     return re.sub(r"^\[exit -?\d+\]\n?", "", out or "").strip()
 
@@ -62,13 +69,23 @@ def _strip_exit(out: str) -> str:
 def probes_from_transcript(transcript: Any) -> list[Probe]:
     out = []
     for st in getattr(transcript, "steps", None) or []:
-        if getattr(st, "kind", "") != "tool" or getattr(st, "tool_name", "") != "run_shell":
+        if getattr(st, "kind", "") != "tool":
             continue
-        cmd = str((getattr(st, "tool_args", None) or {}).get("cmd", "")).strip()
+        tname = str(getattr(st, "tool_name", "") or "")
+        args = getattr(st, "tool_args", None) or {}
         res = str(getattr(st, "tool_result", "") or "")
-        m = re.match(r"^\[exit (-?\d+)\]", res)
-        ok = (m is None or m.group(1) == "0") and getattr(st, "content", "ok") != "error"
-        out.append(Probe(cmd=cmd, ok=ok, output=_strip_exit(res)))
+        if tname == "run_shell":
+            cmd = str(args.get("cmd") or args.get("command") or "").strip()
+            m = re.match(r"^\[exit (-?\d+)\]", res)
+            ok = (m is None or m.group(1) == "0") and getattr(st, "content", "ok") != "error"
+            out.append(Probe(cmd=cmd, ok=ok, output=_strip_exit(res)))
+        elif tname in _READONLY_INSPECT_TOOLS:
+            arg_str = " ".join(
+                str(v) for v in args.values() if isinstance(v, (str, int, float))
+            ).strip()[:160]
+            cmd = f"{tname} {arg_str}".strip()
+            ok = getattr(st, "content", "ok") != "error"
+            out.append(Probe(cmd=cmd, ok=ok, output=res.strip()))
     return out
 
 
@@ -109,6 +126,15 @@ def _matching_probe(cite: str, probes: list[Probe]) -> "Probe | None":
         pn = re.sub(r"\s+", " ", p.cmd)
         if cite_n in pn or pn in cite_n:
             return p
+        # toolhost aliases `cat`/`head`/`tail` -> `read_file` and `ls` -> `list_dir`
+        if fw in ("cat", "head", "tail") and (pn.startswith("read_file ") or pn.startswith("view_file ")):
+            target = pn.split(" ", 1)[1].strip()
+            if target and target in cite_n:
+                return p
+        if fw == "ls" and pn.startswith("list_dir"):
+            target = pn.split(" ", 1)[1].strip() if " " in pn else "."
+            if target in cite_n or target == ".":
+                return p
         # same tool, every flag the reply cites was used
         if fw and fw in [_first_word(seg) for seg in re.split(r"\|\||&&|[|;]", p.cmd)]:
             flags = re.findall(r"\s(-{1,2}[\w-]+)", " " + cite_n)
@@ -162,6 +188,49 @@ def _traces(val: float, dec: int, out_vals: list[float]) -> bool:
     return False
 
 
+_READ_SHOW_Q_RE = re.compile(
+    r"(?:^\s*(?:cat|head|tail|ls|show|print|dump|read)\b"
+    r"|\b(?:contents?\s+of|what(?:'s| is)\s+in|docker\s+(?:logs|ps|inspect))\b)",
+    re.I,
+)
+_GENERIC_OUTPUT_WORDS = frozenset({
+    "file", "files", "line", "lines", "content", "contents", "output", "here",
+    "there", "this", "that", "from", "with", "have", "your", "what", "which",
+    "about", "into", "some", "more", "home", "mickey", "user", "stack",
+    "docker", "compose", "container", "containers", "logs", "status", "check",
+    "show", "read", "list",
+})
+
+
+def is_direct_read_request(question: str) -> bool:
+    return bool(_READ_SHOW_Q_RE.search((question or "").strip()))
+
+
+def reply_omits_probe_output(reply: str, probes: Iterable[Probe], question: str = "") -> bool:
+    """True when `reply` ends with a trailing ':' or omits actual probe output on
+    a read/cat/show/logs question."""
+    r = (reply or "").strip()
+    if not r or r.endswith(":"):
+        return True
+    if not is_direct_read_request(question):
+        return False
+    if "```" in r:
+        return False
+    q_words = set(re.findall(r"[a-z0-9_.-]{3,}", (question or "").lower()))
+    r_low = r.lower()
+    probe_tokens: set[str] = set()
+    for p in probes:
+        if not (p.output or "").strip():
+            continue
+        for tok in re.findall(r"[a-z0-9_./:-]{3,}", p.output.lower()):
+            if tok in _GENERIC_OUTPUT_WORDS or tok in q_words:
+                continue
+            probe_tokens.add(tok)
+    if not probe_tokens:
+        return False
+    return not any(tok in r_low for tok in probe_tokens)
+
+
 def check(reply: str, probes: list[Probe], question: str = "") -> OracleResult:
     reply = reply or ""
     cites = cited_commands(reply)
@@ -177,6 +246,10 @@ def check(reply: str, probes: list[Probe], question: str = "") -> OracleResult:
     unverified = [raw for raw, val, dec in _claim_numbers(reply, question, cites)
                   if not _traces(val, dec, out_vals)]
     problems = []
+    if with_output and reply.strip().endswith(":"):
+        problems.append("reply ends with ':' and omits the actual content -- include the real probe output")
+    elif with_output and reply_omits_probe_output(reply, with_output, question):
+        problems.append("reply omits the requested probe output -- include the actual file/command output")
     if missing:
         problems.append("cited but never run: " + ", ".join(f"`{c}`" for c in missing))
     if empty:

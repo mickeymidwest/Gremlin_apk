@@ -266,7 +266,11 @@ class ShellToolHost:
         "chmod", "chown", "chattr", "ln", "install", "rsync", "kill", "pkill",
         "systemctl", "reboot", "shutdown", "poweroff", "mount", "umount",
         "pacman", "yay", "pip", "npm", "apt", "docker rm", "docker stop",
-        "docker rmi", "docker kill", "git commit", "git push", "git reset",
+        "docker rmi", "docker kill", "docker start", "docker restart",
+        "docker pause", "docker unpause", "docker run", "docker exec",
+        "docker create", "docker build", "docker pull", "docker push",
+        "docker cp", "docker prune", "docker update", "docker rename",
+        "git commit", "git push", "git reset",
         "git checkout", "git clean", "git apply", "git rm", "git mv", "git add",
         "git stash", "git rebase", "git merge", "git cherry-pick", "git config",
         "curl", "wget", "nc", "ncat",
@@ -482,6 +486,13 @@ class ShellToolHost:
                 pair = (base, seg[idx + 1].lower())
                 if pair in two_word_verbs:
                     return " ".join(pair)
+                if base == "docker" and seg[idx + 1].lower() == "compose" and idx + 2 < len(seg):
+                    sub = seg[idx + 2].lower()
+                    if sub in ("up", "down", "restart", "start", "stop", "rm", "exec", "run", "build", "pull", "push", "kill"):
+                        return f"docker compose {sub}"
+                if base == "docker" and seg[idx + 1].lower() == "system" and idx + 2 < len(seg):
+                    if seg[idx + 2].lower() == "prune":
+                        return "docker system prune"
                 # git -C ... <subcmd>
                 if base == "git":
                     for sub in seg[idx + 1:]:
@@ -495,6 +506,23 @@ class ShellToolHost:
                     return t
         return None
 
+    @staticmethod
+    def _cap_readonly_cmd(cmd: str) -> str:
+        """Bound unbounded streaming/log probes in readonly /do mode:
+        - inject `--tail 80` on `docker logs` / `docker compose logs` when no tail/n flag is set
+        - strip `-f` / `--follow` on `docker logs` / `journalctl` so probes never hang."""
+        if re.search(r"\bdocker\b(?:\s+compose)?\s+logs\b", cmd):
+            cmd = re.sub(r"(?<=\s)(?:--follow|-f)(?=\s|$)", "", cmd)
+            if not re.search(r"(?:^|\s)(?:--tail\b|-n\b)", cmd):
+                cmd = re.sub(r"\b((?:docker(?:\s+compose)?)\s+logs)\b", r"\1 --tail 80", cmd, count=1)
+            cmd = re.sub(r"  +", " ", cmd).strip()
+        elif re.search(r"\bjournalctl\b", cmd):
+            cmd = re.sub(r"(?<=\s)(?:--follow|-f)(?=\s|$)", "", cmd)
+            if not re.search(r"(?:^|\s)(?:-n\b|--lines\b)", cmd):
+                cmd = re.sub(r"\b(journalctl)\b", r"\1 -n 80", cmd, count=1)
+            cmd = re.sub(r"  +", " ", cmd).strip()
+        return cmd
+
     def _t_run_shell(self, args: dict) -> ToolResult:
         cmd = self._val(args, "cmd", "command", "shell", "run")
         if not cmd:
@@ -507,6 +535,7 @@ class ShellToolHost:
             if hit:
                 return ToolResult(False, f"read-only mode: `{hit}` can change state and is blocked. "
                                          "Use a command that only reads (df, du, ls, ps, cat, ...).")
+            cmd = self._cap_readonly_cmd(cmd)
         from .. import hooks as _hooks_mod
         _hdec = _hooks_mod.authorize_pre_tool("run_shell", {"command": cmd, "cmd": cmd}, root=str(self.root))
         if not _hdec.allowed:
@@ -523,11 +552,27 @@ class ShellToolHost:
             # read-only filesystem, private /tmp, no network (bwrap_sandbox).
             # The deny-list above stays as a second layer.
             from .. import bwrap_sandbox as _bws
+            uses_docker = bool(re.search(r"(?:^|[|;&\s])(?:\S*/)?docker\b", cmd))
             if _bws.HAVE_BWRAP:
                 try:
-                    proc = _bws.run_readonly_shell(cmd, cwd=str(self.root), env=self._env,
-                                                   timeout=self.shell_timeout)
+                    proc = _bws.run_readonly_shell(
+                        cmd, cwd=str(self.root), env=self._env,
+                        timeout=self.shell_timeout, bind_docker_sock=uses_docker,
+                    )
                     body = (proc.stdout or "") + (proc.stderr or "")
+                    if uses_docker and proc.returncode != 0 and re.search(
+                        r"Cannot connect to the Docker daemon|permission denied.*docker\.sock|Got permission denied",
+                        body, re.I,
+                    ):
+                        return ToolResult(
+                            False,
+                            self._clip(
+                                f"[exit {proc.returncode}]\n{body}\n\n"
+                                "[hint] Docker daemon socket is inaccessible from this sandbox -- "
+                                "do NOT retry docker commands; check compose/config files with read_file/list_dir "
+                                "or finish with DONE stating Docker could not be queried."
+                            ),
+                        )
                     return ToolResult(proc.returncode == 0,
                                       self._clip(f"[exit {proc.returncode}]\n{body}"))
                 except subprocess.TimeoutExpired:

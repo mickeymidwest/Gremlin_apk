@@ -381,7 +381,31 @@ def run_mcp_tool_sandboxed(
 # toolhost's deny-list still runs first as a second layer against
 # `docker rm` / `systemctl restart`.
 
-def readonly_jail_argv(cmd: str, cwd: str, home: "str | None" = None) -> list:
+def _docker_socket_paths() -> list[str]:
+    """Return existing Docker daemon socket paths for safe read-only docker probes."""
+    cands: list[str] = []
+    for p in ("/var/run/docker.sock", "/run/docker.sock"):
+        if os.path.exists(p):
+            rp = os.path.realpath(p)
+            if p not in cands:
+                cands.append(p)
+            if rp not in cands and os.path.exists(rp):
+                cands.append(rp)
+    rt = os.environ.get("XDG_RUNTIME_DIR")
+    if rt:
+        p = os.path.join(rt, "docker.sock")
+        if os.path.exists(p) and p not in cands:
+            cands.append(p)
+    return cands
+
+
+def readonly_jail_argv(
+    cmd: str,
+    cwd: str,
+    home: "str | None" = None,
+    *,
+    bind_docker_sock: bool = False,
+) -> list:
     home = os.path.abspath(home or os.path.expanduser("~"))
     argv = ["bwrap", "--ro-bind", "/", "/"]
     if os.path.isdir(home):
@@ -389,6 +413,9 @@ def readonly_jail_argv(cmd: str, cwd: str, home: "str | None" = None) -> list:
     argv += ["--dev", "/dev"]
     for dev in sorted(_glob_nvidia()):
         argv += ["--dev-bind", dev, dev]
+    if bind_docker_sock:
+        for sock in _docker_socket_paths():
+            argv += ["--bind", sock, sock]
     argv += ["--tmpfs", "/tmp"]
     # a home / working dir that lives under /tmp would be hidden by the private
     # tmpfs: layer it back on top, still read-only
@@ -407,11 +434,20 @@ def _glob_nvidia() -> list:
     return [d for d in glob.glob("/dev/nvidia*") if not os.path.isdir(d)]
 
 
-def run_readonly_shell(cmd: str, *, cwd: str, env: "dict | None" = None,
-                       timeout: float = 60.0, home: "str | None" = None) -> subprocess.CompletedProcess:
+def run_readonly_shell(
+    cmd: str,
+    *,
+    cwd: str,
+    env: "dict | None" = None,
+    timeout: float = 60.0,
+    home: "str | None" = None,
+    bind_docker_sock: bool = False,
+) -> subprocess.CompletedProcess:
     """Run `cmd` in the read-only jail. Raises RuntimeError if bwrap is missing
     (callers decide whether to fall back)."""
     if not HAVE_BWRAP:
         raise RuntimeError("bubblewrap (bwrap) is not installed")
-    return subprocess.run(readonly_jail_argv(cmd, cwd, home), capture_output=True, text=True,
-                          timeout=timeout, env=env, stdin=subprocess.DEVNULL)
+    return subprocess.run(
+        readonly_jail_argv(cmd, cwd, home, bind_docker_sock=bind_docker_sock),
+        capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL,
+    )
