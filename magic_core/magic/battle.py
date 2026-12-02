@@ -144,10 +144,17 @@ def _assemble_static_system(repo_path: str, toolhost: ShellToolHost) -> str:
         forged=getattr(toolhost, "_forged", None),
         forged_root=getattr(toolhost, "_forged_root", None),
         allow_web=getattr(toolhost, "allow_web", True),
+        exclude_tools=getattr(toolhost, "_exclude_tools", ()),
     )
-    return _PROTOCOL.replace("{tools}", full_host.tool_help()).replace(
+    sys_prompt = _PROTOCOL.replace("{tools}", full_host.tool_help()).replace(
         "{test_cmd}", "(see the verification command specified in the task opening)"
     )
+    if "repo_map" not in full_host.allowed:
+        sys_prompt = sys_prompt.replace("list_dir / repo_map", "list_dir / read_file").replace(
+            "Your FIRST action should be list_dir or repo_map to see what's actually\n  here -- don't assume a path.",
+            "Your FIRST action should directly inspect the requested path or run the live probe (read_file, list_dir, or run_shell).",
+        )
+    return sys_prompt
 
 
 def _assemble_system(task: Task, facts: Sequence[Fact], skills: Sequence[Skill],
@@ -833,6 +840,8 @@ def _initial_scout(task: Task, repo_path: str, toolhost: ShellToolHost) -> str:
     """Gemini-style locate-before-reading scout: run cheap deterministic repo_map
     + targeted symbol grep from task anchors before Step 1 so the pilot doesn't
     burn 2-3 turns guessing paths (zero LLM calls; phase_gate stays intact)."""
+    if getattr(toolhost, "readonly", False):
+        return ""
     try:
         rm = toolhost.run(ToolCall(name="repo_map", args={"query": task.prompt[:240]}))
         parts: list[str] = []
@@ -946,7 +955,8 @@ def run_battle(task: Task, repo_path: str, model: Model,
                turn_lookahead: bool = False,
                skill_statuses: Sequence[str] = ("active",),
                plan_escalate=None,
-               diagnose_escalate=None) -> Transcript:
+               diagnose_escalate=None,
+               exclude_tools: Sequence[str] = ()) -> Transcript:
     """on_done: optional `() -> (passed: bool, signal: str)` run when the
     agent says DONE -- False rejects the DONE and feeds the signal back.
     lessons: one-line takeaways from past lost battles on similar tasks
@@ -977,6 +987,7 @@ def run_battle(task: Task, repo_path: str, model: Model,
         allowed=(ShellToolHost.EXPLORE_TOOLS if (phase_gate and not readonly) else None),
         protect_glob=protect_glob, forged=_forged, forged_root=forged_root,
         allow_web=allow_web, delegate_model=model,
+        exclude_tools=exclude_tools,
     )
     if readonly:
         phase_gate = False
@@ -1170,6 +1181,13 @@ def run_battle(task: Task, repo_path: str, model: Model,
     _turn_t0: Optional[float] = None
     _last_turn_s = 0.0
     for _ in range(step_budget):
+        try:
+            from .. import runtime_control as _rt_ctrl
+            if _rt_ctrl.is_cancelled():
+                transcript.final_message = "(aborted by /override end)"
+                break
+        except Exception:
+            pass
         _now = time.monotonic()
         if _turn_t0 is not None:
             _last_turn_s = _now - _turn_t0

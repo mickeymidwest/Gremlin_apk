@@ -304,7 +304,8 @@ class ShellToolHost:
     def __init__(self, root: str | Path, shell_timeout: int = 60, max_output: int = 8000,
                  allowed: "tuple[str, ...] | None" = None, readonly: bool = False,
                  protect_glob: str | None = None, forged=None, forged_root=None,
-                 allow_web: bool = True, delegate_model=None):
+                 allow_web: bool = True, delegate_model=None,
+                 exclude_tools: "tuple[str, ...] | list[str]" = ()):
         self.root = Path(root).resolve()
         self.shell_timeout = shell_timeout
         self.max_output = max_output
@@ -336,12 +337,16 @@ class ShellToolHost:
             self.TOOLS = {**self.TOOLS, **extra}
         self.allowed = tuple(allowed) if allowed is not None else tuple(self.TOOLS)
         self.readonly = readonly
+        self._exclude_tools = tuple(exclude_tools)
         # paths (relative-glob) the agent may READ but not write -- e.g. the
         # target-under-test in a fuzzing battle, which must keep its bug
         self.protect_glob = protect_glob
         if readonly:
             self.allowed = tuple(t for t in self.allowed
                                  if t not in self._READONLY_BLOCKED_TOOLS)
+        if self._exclude_tools:
+            _ex = set(self._exclude_tools)
+            self.allowed = tuple(t for t in self.allowed if t not in _ex)
         # Put the interpreter running Einherjar first on PATH so the agent's
         # `pytest` / `python` resolve to the env that actually has the test
         # deps -- otherwise a bare shell has neither and the agent can't
@@ -945,6 +950,8 @@ class ShellToolHost:
         target = self._resolve(where)
         if target is None:
             return ToolResult(False, "path escapes the repo root")
+        if self.readonly and where in (".", "") and target == Path.home().resolve():
+            return ToolResult(False, "grep in /do requires a specific subdirectory or file path (not '.')")
         try:
             proc = subprocess.run(
                 ["grep", "-rniI", "--line-number",

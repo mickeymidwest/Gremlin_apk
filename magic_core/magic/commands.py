@@ -1088,6 +1088,19 @@ async def _profile(args: str, ctx: CommandContext) -> dict:
                       f"/profile add <{sections}> <text>"}
 
 
+_DO_EXCLUDE_TOOLS = (
+    "repo_map",
+    "find_symbol",
+    "find_callers",
+    "lsp_definition",
+    "lsp_references",
+    "lsp_diagnostics",
+    "git_diff",
+    "skill_view",
+    "delegate_task",
+)
+
+
 _DIRECT_DO_CMD_RE = re.compile(
     r"^\s*(?:cat|head|tail|ls|df|free|uptime|uname|ps)\b"
     r"|^\s*docker\s+(?:ps|logs|inspect|images|version|info)\b"
@@ -1153,9 +1166,10 @@ async def _do_single(args: str, ctx: CommandContext) -> dict:
         return {"ok": False, "answer": "no model available"}
     model = BackendModel(backend, loop=ctx.loop)
     task = Task(id="do", prompt=(
-        "Answer this by checking the live system, then say DONE with the grounded answer "
-        "(when asked to cat, read, show, or inspect a file, directory, or logs, include the "
-        f"actual relevant output in your DONE reply rather than only a header): {args}"))
+        "Answer this by checking the live system, then say DONE with a concise grounded answer "
+        "(if the question names an exact file path, call read_file on it directly as your first step "
+        "instead of listing '.'; summarize findings cleanly without re-typing long files verbatim): "
+        f"{args}"))
 
     store = Store(ctx.project_root)
     skills = store.read_skills()
@@ -1181,9 +1195,10 @@ async def _do_single(args: str, ctx: CommandContext) -> dict:
                         skills=lifecycle.loadable(skills) if learn else [],
                         facts=facts if learn else [],
                         step_budget=10 if learn else 8,
-                        max_tokens=3072 if learn else 1536,
+                        max_tokens=3072 if learn else 1024,
                         plan=False, readonly=True,
                         static_system=(not learn), think=False,
+                        exclude_tools=() if learn else _DO_EXCLUDE_TOOLS,
                         forged_root=ctx.project_root, on_done=do_oracle.on_done_for(args))
         cmds = [f"$ {s.tool_args.get('cmd', '')}" for s in tr.steps
                 if s.kind == "tool" and s.tool_name == "run_shell"]

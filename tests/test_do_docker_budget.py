@@ -416,4 +416,10 @@ def test_do_direct_read_bypasses_llm_and_do_battle_isolates_thinking(tmp_path, m
     assert captured["skills"] == []
     assert captured["facts"] == []
     assert captured["step_budget"] == 8
-    assert captured["max_tokens"] == 1536
+    assert captured["max_tokens"] == 1024
+    assert "repo_map" in captured["exclude_tools"]
+
+    # _initial_scout must skip full-tree repo_map/grep when readonly=True
+    ro_host = ToolHost(tmp_path, readonly=True, exclude_tools=commands._DO_EXCLUDE_TOOLS)
+    assert "repo_map" not in ro_host.allowed
+    assert battle_mod._initial_scout(Task(id="do", prompt="inspect compose"), str(tmp_path), ro_host) == ""
