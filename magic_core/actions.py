@@ -171,7 +171,7 @@ def prepare(intent: Intent, project_root: str) -> tuple[Intent, Optional[str]]:
     if intent.action == "build_project":
         from . import build_project
         raw_name = str(intent.args.get("name") or "").strip()
-        safe_name = build_project.sanitize_folder_name(raw_name)
+        safe_name = build_project.normalize_folder_name(raw_name)
         if not safe_name:
             intent.args.pop("name", None)
             intent.args["_awaiting_folder_name"] = True

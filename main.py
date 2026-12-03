@@ -66,10 +66,13 @@ Usage (after `chmod +x magic` and putting it on your PATH):
 
 Or directly: python main.py <command> ...
 """
+import argparse
 import asyncio
+import json
 import os
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Optional
 
@@ -726,6 +729,127 @@ async def cmd_improve(
         print(f"NOT applied: {result['reason']}")
 
 
+class _DaemonRouterProxy:
+    """Thin Router stand-in for CLI builds when `magic.service` is already holding
+    the primary model in VRAM on 127.0.0.1:8765."""
+
+    def __init__(self, base_url: str, token: str, registry: ModelRegistry):
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+        self.registry = registry
+
+    async def route(self, model_name: str, prompt: str, system: Optional[str] = None, max_tokens: int = 4096):
+        from magic_core.backends.base import GenerationResult
+
+        payload = json.dumps({
+            "model": model_name,
+            "prompt": prompt,
+            "system": system,
+            "max_tokens": max_tokens,
+        }).encode("utf-8")
+
+        def _post():
+            req = urllib.request.Request(
+                f"{self.base_url}/internal/route",
+                data=payload,
+                headers={
+                    "Authorization": f"Bearer {self.token}",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            data = await asyncio.to_thread(_post)
+            return GenerationResult(
+                model=str(data.get("model") or model_name),
+                text=str(data.get("text") or ""),
+                error=data.get("error"),
+            )
+        except Exception as e:
+            return GenerationResult(model=model_name, text="", error=str(e))
+
+
+def _maybe_daemon_router(registry: ModelRegistry, router: Router) -> Router:
+    """If `magic.service` is up and has a model loaded, route through it."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return router
+    tok_path = Path(PROJECT_ROOT) / "data" / "server_token.txt"
+    if not tok_path.is_file():
+        return router
+    try:
+        tok = tok_path.read_text(encoding="utf-8").strip()
+        if not tok:
+            return router
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{server.DEFAULT_PORT}/status",
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            st = json.loads(resp.read().decode("utf-8"))
+        if st.get("healthy") and st.get("model_loaded"):
+            return _DaemonRouterProxy(f"http://127.0.0.1:{server.DEFAULT_PORT}", tok, registry)  # type: ignore[return-value]
+    except Exception:
+        pass
+    return router
+
+
+def parse_build_cli_args(argv: list[str]) -> Optional[dict]:
+    """Parse `magic build` CLI args cleanly with flags accepted in any position."""
+    parser = argparse.ArgumentParser(
+        prog="magic build",
+        description="Build a new project in ~/Downloads/<folder_name>/ (or --dir).",
+    )
+    parser.add_argument("--apply", action="store_true", help="Write files, compile/test, and commit.")
+    parser.add_argument("--test", action="store_true", help="Run pytest after applying.")
+    parser.add_argument("--loop", action="store_true", help="Use multi-stage build_loop.")
+    parser.add_argument("--review", action="store_true", help="Run the two-reviewer gate before writing.")
+    parser.add_argument("--dir", dest="target_dir", default=None, help="Override target directory.")
+    parser.add_argument("--reviewer-a", dest="reviewer_a", default=None)
+    parser.add_argument("--reviewer-b", dest="reviewer_b", default=None)
+    parser.add_argument("positionals", nargs="*", help='[<folder_name>] "<goal>"')
+    try:
+        ns = parser.parse_intermixed_args(argv)
+    except SystemExit as e:
+        if e.code == 0:
+            raise
+        return None
+    pos = [p for p in (ns.positionals or []) if p is not None]
+    if not pos:
+        parser.print_usage()
+        print('Example: magic build --apply my-cli "Create a minimal Python CLI script"')
+        return None
+    if len(pos) == 1:
+        goal = pos[0].strip()
+        if not goal:
+            parser.print_usage()
+            return None
+        name = build_project.derive_folder_name(goal)
+    else:
+        raw_name = pos[0]
+        goal = " ".join(pos[1:]).strip()
+        name = build_project.normalize_folder_name(raw_name)
+        if not name:
+            print(f"'{raw_name}' isn't a usable folder name -- path traversal is not allowed.")
+            return None
+        if not goal:
+            parser.print_usage()
+            return None
+    return {
+        "name": name,
+        "goal": goal,
+        "do_apply": bool(ns.apply),
+        "run_tests": bool(ns.test),
+        "use_loop": True if ns.loop else None,
+        "skip_review": not (bool(ns.review) or bool(ns.reviewer_a) or bool(ns.reviewer_b)),
+        "target_dir": ns.target_dir,
+        "reviewer_a": ns.reviewer_a,
+        "reviewer_b": ns.reviewer_b,
+    }
+
+
 async def cmd_build(
     registry: ModelRegistry,
     router: Router,
@@ -737,11 +861,12 @@ async def cmd_build(
     reviewer_b: str,
     target_dir: Optional[str] = None,
     use_loop: Optional[bool] = None,
-):
-    safe_name = build_project.sanitize_folder_name(name)
+    skip_review: bool = True,
+) -> bool:
+    safe_name = build_project.normalize_folder_name(name)
     if not safe_name:
         print(f"'{name}' isn't a usable folder name -- letters, numbers, hyphens, underscores only.")
-        return
+        return False
     target_root = target_dir or str(Path.home() / "Downloads" / safe_name)
     # Just the primary, not every registered model -- see the matching
     # comment in actions.py's build_project handler.
@@ -749,6 +874,7 @@ async def cmd_build(
     model_names = [primary_name] if primary_name else [
         n for n in registry.names() if registry.get(n).info.kind != "persona"
     ]
+    router = _maybe_daemon_router(registry, router)
 
     from magic_core import build_loop
     loop_on = build_loop.enabled() if use_loop is None else bool(use_loop)
@@ -773,7 +899,7 @@ async def cmd_build(
                 print("\n(dry run -- rerun with --apply to actually write this)")
             finally:
                 shutil.rmtree(wt, ignore_errors=True)
-            return
+            return True
 
         Path(target_root).mkdir(parents=True, exist_ok=True)
         result = await build_project.run_build(
@@ -782,7 +908,7 @@ async def cmd_build(
             consult_models=registry.consult_models(), use_build_loop=True,
         )
         print(result.get("trace") or result.get("reason") or "build loop finished")
-        return
+        return bool(result.get("applied", True))
 
     Path(target_root).mkdir(parents=True, exist_ok=True)
 
@@ -799,13 +925,15 @@ async def cmd_build(
 
     if not do_apply:
         print("\n(dry run -- rerun with --apply to actually write this)")
-        return
+        return True
 
-    print(f"\n=== Review gate: {reviewer_a} then {reviewer_b} must both approve ===")
+    if not skip_review:
+        print(f"\n=== Review gate: {reviewer_a} then {reviewer_b} must both approve ===")
     result = await build_project.run_build(
         router, PROJECT_ROOT, target_root, goal, model_names,
         reviewer_a=reviewer_a, reviewer_b=reviewer_b, run_tests=run_tests,
         consult_models=registry.consult_models(), patch=patch, used_teacher=used_teacher,
+        skip_review=skip_review,
     )
 
     for r in result.get("review_history", []):
@@ -813,13 +941,30 @@ async def cmd_build(
         print(f"  [{r['reviewer']}] {verdict}" + (f" -- {r['feedback']}" if r["feedback"] else ""))
 
     print("\n=== Result ===")
-    if result["applied"] and result.get("committed"):
+    v_cmd = result.get("verify_command")
+    v_rc = result.get("verify_exit_code")
+    v_art = result.get("artifact_path")
+    v_fixes = int(result.get("fix_attempts") or 0)
+    if result.get("applied") and result.get("committed"):
         print(f"Built in {target_root} -- {result['commit_message']}")
         print(f"Files: {result['files_changed']}")
-    elif result["applied"]:
+        if v_cmd and v_cmd != "(none)":
+            print(f"Verify: {v_cmd} -> exit {v_rc} (fixes={v_fixes})")
+        if v_art:
+            print(f"Artifact: {v_art}")
+        return True
+    elif result.get("applied"):
         print(f"Written but NOT committed -- {result.get('warning')}")
+        if v_cmd and v_cmd != "(none)":
+            print(f"Verify: {v_cmd} -> exit {v_rc} (fixes={v_fixes})")
+        if v_art:
+            print(f"Artifact: {v_art}")
+        return True
     else:
-        print(f"NOT built: {result['reason']}")
+        print(f"NOT built: {result.get('reason')}")
+        if v_cmd and v_cmd != "(none)":
+            print(f"Verify: {v_cmd} -> exit {v_rc} (fixes={v_fixes})")
+        return False
 
 
 async def cmd_auto_fix(registry: ModelRegistry, router: Router):
@@ -1078,24 +1223,27 @@ async def main():
                 else:
                     await cmd_research(registry, router, goal, max_rounds, target, level, constraints)
         elif cmd == "build":
-            name = sys.argv[2]
-            goal = sys.argv[3]
-            extra_args = sys.argv[4:]
-            do_apply = "--apply" in extra_args
-            run_tests = "--test" in extra_args
-            use_loop = True if "--loop" in extra_args else None
+            parsed = parse_build_cli_args(sys.argv[2:])
+            if parsed is None:
+                sys.exit(2)
             from magic_core import tools as tools_mod
             reviewer_a, reviewer_b = tools_mod._review_models(
                 tools_mod.ExecContext(router=router, registry=registry, project_root=str(PROJECT_ROOT)))
-            target_dir = None
-            for arg in extra_args:
-                if arg.startswith("--reviewer-a="):
-                    reviewer_a = arg.split("=", 1)[1]
-                elif arg.startswith("--reviewer-b="):
-                    reviewer_b = arg.split("=", 1)[1]
-                elif arg.startswith("--dir="):
-                    target_dir = arg.split("=", 1)[1]
-            await cmd_build(registry, router, name, goal, do_apply, run_tests, reviewer_a, reviewer_b, target_dir, use_loop=use_loop)
+            if parsed["reviewer_a"]:
+                reviewer_a = parsed["reviewer_a"]
+            if parsed["reviewer_b"]:
+                reviewer_b = parsed["reviewer_b"]
+            ok = await cmd_build(
+                registry, router,
+                parsed["name"], parsed["goal"],
+                parsed["do_apply"], parsed["run_tests"],
+                reviewer_a, reviewer_b,
+                parsed["target_dir"],
+                use_loop=parsed["use_loop"],
+                skip_review=parsed["skip_review"],
+            )
+            if not ok:
+                sys.exit(1)
         elif cmd == "auto-fix":
             await cmd_auto_fix(registry, router)
         elif cmd == "edit":

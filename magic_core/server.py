@@ -1697,6 +1697,39 @@ def create_app(
 
         return jsonify(_note_answer(result) if (result.get("action") == "chat") else result)
 
+    @app.route("/internal/route", methods=["POST"])
+    def internal_route():
+        """Authenticated local proxy so `magic` CLI commands (e.g. `magic build`)
+        can reuse the warm primary model inside `magic.service` without trying to
+        load a second 26B GGUF into an already-full 8 GB GPU."""
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        body = request.get_json(silent=True) or {}
+        model_name = str(body.get("model") or "").strip() or registry.primary_model_name()
+        prompt = str(body.get("prompt") or "")
+        system = body.get("system")
+        max_tokens = int(body.get("max_tokens") or 4096)
+        if not prompt:
+            return jsonify({"ok": False, "text": "", "error": "empty prompt"}), 400
+        try:
+            res = run_coro(
+                loop,
+                _in_phase(
+                    agent_state.AgentState.TOOL_EXECUTION,
+                    router.route(model_name, prompt, system=system, max_tokens=max_tokens),
+                ),
+                timeout=300.0,
+            )
+            return jsonify({
+                "ok": bool(getattr(res, "ok", True)),
+                "model": getattr(res, "model", model_name),
+                "text": str(getattr(res, "text", "") or ""),
+                "error": getattr(res, "error", None),
+            })
+        except Exception as e:
+            return jsonify({"ok": False, "model": model_name, "text": "", "error": str(e)}), 500
+
     @app.route("/override/end", methods=["POST"])
     def override_end():
         e = _check_auth()
@@ -2396,15 +2429,18 @@ def create_app(
         def _extract_build_folder_name(raw_msg: str) -> Optional[str]:
             from . import build_project as _bp
             clean = (raw_msg or "").strip().strip("`'\".,!")
-            if not clean:
+            if not clean or "?" in clean:
                 return None
             m = re.match(
-                r"^(?:call\s+it|name\s+it|use|folder(?:\s+name)?(?:\s+is)?)\s+([A-Za-z0-9_-]+)$",
+                r"^(?:call\s+it|name\s+it|use|folder(?:\s+name)?(?:\s+is)?)\s+([^\s]+)$",
                 clean,
                 re.IGNORECASE,
             )
-            cand = m.group(1) if m else clean
-            return _bp.sanitize_folder_name(cand)
+            if m:
+                return _bp.normalize_folder_name(m.group(1))
+            if len(clean.split()) > 3:
+                return None
+            return _bp.normalize_folder_name(clean)
 
         pending = pending_confirmations.get(key)
         if pending is not None:
@@ -2422,7 +2458,12 @@ def create_app(
                         "build_project",
                         ok=False,
                     )
-                if folder_cand and (awaiting_folder or ("-" in folder_cand or "_" in folder_cand)):
+                if folder_cand and (
+                    awaiting_folder
+                    or "-" in folder_cand
+                    or "_" in folder_cand
+                    or "." in (message or "")
+                ):
                     new_args = {
                         k: v for k, v in (pending.args or {}).items()
                         if k not in ("_awaiting_folder_name", "_confirmed")
@@ -3106,7 +3147,7 @@ def create_app(
         def _emit():
             idle_windows = 0
             interval = max(0.01, float(_SSE_KEEPALIVE_INTERVAL_S))
-            max_idle_windows = 90 if _is_slash_cmd else 30
+            max_idle_windows = 90
             try:
                 while True:
                     try:

@@ -33,9 +33,12 @@ repeated requests can surface as skill candidates, not just one-off tricks.
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -136,10 +139,12 @@ BOOTSTRAP_TEACHER_SYSTEM_PROMPT = (
 _TEXT_EXTENSIONS = {
     "txt", "md", "markdown", "csv", "tsv", "json", "xml", "yaml", "yml",
     "toml", "ini", "cfg", "conf", "sh", "bash", "zsh", "py", "kt", "kts",
-    "java", "js", "ts", "tsx", "jsx", "c", "h", "cpp", "hpp", "rs", "go",
-    "rb", "php", "sql", "html", "css", "gradle", "env.example",
+    "java", "js", "ts", "tsx", "jsx", "c", "h", "cpp", "hpp", "cs",
+    "csproj", "sln", "props", "targets", "rs", "go", "mod", "rb", "php",
+    "sql", "html", "css", "gradle", "env.example",
 }
-_SKIP_DIRS = {".git", "__pycache__", "node_modules", "venv", ".venv", "build", "dist", ".gradle"}
+_SPECIAL_FILENAMES = {"dockerfile", "makefile"}
+_SKIP_DIRS = {".git", "__pycache__", "node_modules", "venv", ".venv", "build", "dist", "obj", ".gradle"}
 _MAX_FILE_CHARS = 20_000
 _MAX_TOTAL_CHARS = 120_000
 
@@ -167,6 +172,42 @@ def sanitize_folder_name(name: str) -> Optional[str]:
     return name
 
 
+def normalize_folder_name(name: str) -> Optional[str]:
+    """Normalize a user/classifier-supplied folder name into a safe bare slug.
+
+    Preserves already-valid `[A-Za-z0-9_-]+` names as-is; otherwise replaces
+    dots, slashes, spaces, and invalid characters with `-` (lowercased), while
+    still rejecting path-traversal inputs (`..` or leading `~`).
+    """
+    raw = (name or "").strip()
+    if not raw or raw in (".", "..") or raw.startswith("~"):
+        return None
+    if ".." in raw.replace("\\", "/").split("/"):
+        return None
+    already = sanitize_folder_name(raw)
+    if already:
+        return already
+    cleaned = re.sub(r"[./\\\s]+", "-", raw)
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", cleaned)
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-_").lower()
+    return sanitize_folder_name(cleaned)
+
+
+_DERIVE_STOPWORDS = frozenset({
+    "a", "an", "the", "create", "build", "make", "write", "me", "my",
+    "new", "project", "app", "script", "for", "with", "that", "and", "to",
+    "in", "on", "of", "minimal", "simple",
+})
+
+
+def derive_folder_name(goal: str) -> str:
+    """Derive a clean `[a-zA-Z0-9_-]` folder name from a natural-language goal."""
+    words = re.findall(r"[A-Za-z0-9]+", (goal or "").lower())
+    chosen = [w for w in words if w not in _DERIVE_STOPWORDS] or words
+    slug = "-".join(chosen[:4])[:40].strip("-_")
+    return normalize_folder_name(slug) or "magic-build"
+
+
 def gather_project_source(root: str) -> dict[str, str]:
     """Read whatever's already in `root` -- empty on a brand new folder,
     which is exactly the signal _is_bootstrap uses to switch modes."""
@@ -181,7 +222,7 @@ def gather_project_source(root: str) -> dict[str, str]:
         if any(part in _SKIP_DIRS for part in path.relative_to(base).parts):
             continue
         ext = path.suffix.lstrip(".").lower()
-        if ext not in _TEXT_EXTENSIONS:
+        if ext not in _TEXT_EXTENSIONS and path.name.lower() not in _SPECIAL_FILENAMES:
             continue
         try:
             text = path.read_text(errors="ignore")
@@ -204,6 +245,24 @@ def _format_source_dump(source: dict[str, str]) -> str:
     if not source:
         return "(empty folder -- this is a brand new project, create it from scratch)"
     return "\n\n".join(f"--- FILE: {path} ---\n{content}" for path, content in source.items())
+
+
+_FILE_OPEN_RE = re.compile(r"^===\s*FILE:\s*(.+?)\s*===\s*$", re.MULTILINE)
+_FILE_CLOSE_RE = re.compile(r"^===\s*END\s+FILE\s*===\s*$", re.MULTILINE)
+
+
+def find_truncated_file_blocks(text: str) -> list[str]:
+    """Return paths of `=== FILE: ... ===` blocks missing a matching `=== END FILE ===`."""
+    opens = list(_FILE_OPEN_RE.finditer(text or ""))
+    if not opens:
+        return []
+    truncated: list[str] = []
+    for idx, m in enumerate(opens):
+        end_bound = opens[idx + 1].start() if idx + 1 < len(opens) else len(text)
+        body = (text or "")[m.end():end_bound]
+        if not _FILE_CLOSE_RE.search(body):
+            truncated.append(m.group(1).strip())
+    return truncated
 
 
 def parse_file_blocks(text: str) -> dict[str, str]:
@@ -232,7 +291,8 @@ def parse_file_blocks(text: str) -> dict[str, str]:
 _BUILD_DOCS_RE = re.compile(
     r"\b(api|sdk|library|framework|fastapi|flask|django|pydantic|sqlalchemy|pytest|"
     r"pygame|sqlite|retrofit|compose|jetpack|okhttp|mlkit|torch|pytorch|opencv|cuda|"
-    r"ffmpeg|gradle|android|systemd|docker|kubectl|asyncio|click|typer|tkinter|qt|pyqt|pyside)\b",
+    r"ffmpeg|gradle|android|systemd|docker|kubectl|asyncio|click|typer|tkinter|qt|pyqt|pyside|"
+    r"jellyfin|dotnet|csproj|golang|torbox|real-debrid)\b",
     re.I,
 )
 _ERR_DOCS_RE = re.compile(
@@ -308,11 +368,18 @@ async def propose_project_patch(
 
 def _proposal_is_valid(text: str, root: str, bootstrap: bool) -> tuple[bool, str]:
     """Unified success/failure check for either mode -- bootstrap mode
-    just needs at least one parsed, non-empty file block; diff mode
-    needs to actually pass `git apply --check`."""
+    needs complete (non-truncated) === FILE: ... === / === END FILE === blocks;
+    diff mode needs to pass `git apply --check`."""
     if not text or not text.strip():
         return False, "empty response"
     if bootstrap:
+        truncated = find_truncated_file_blocks(text)
+        if truncated:
+            return (
+                False,
+                "truncated file block(s) missing === END FILE ===: "
+                + ", ".join(truncated),
+            )
         files = parse_file_blocks(text)
         if not files or not any(c.strip() for c in files.values()):
             return False, "no usable === FILE: ... === blocks were found"
@@ -534,6 +601,250 @@ async def write_new_files(
             "checks": checks}
 
 
+_MAX_BUILD_FIX_RETRIES = 3
+
+
+def _safe_write_files_to_root(files: dict[str, str], root: str) -> list[str]:
+    """Write parsed file blocks strictly confined inside `root`, skipping `.git`."""
+    root_path = Path(root).resolve()
+    written: list[str] = []
+    for rel_path, content in files.items():
+        if any(part.lower() == ".git" for part in Path(rel_path).parts):
+            continue
+        full_path = (root_path / rel_path).resolve()
+        if full_path == root_path:
+            continue
+        try:
+            rel_resolved = full_path.relative_to(root_path)
+        except ValueError:
+            continue
+        if any(part.lower() == ".git" for part in rel_resolved.parts):
+            continue
+        full_path.parent.mkdir(parents=True, exist_ok=True)
+        full_path.write_text(content)
+        if content.startswith("#!"):
+            full_path.chmod(full_path.stat().st_mode | 0o111)
+        written.append(rel_path)
+    return written
+
+
+def _run_subprocess(cmd: list[str], cwd: str, timeout: int, extra_env: Optional[dict[str, str]] = None) -> tuple[int, str, str]:
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    try:
+        proc = subprocess.run(
+            cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env,
+        )
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        return 124, out, (err + f"\nCommand timed out after {timeout}s").strip()
+    except OSError as e:
+        return 127, "", str(e)
+
+
+def _find_dotnet_artifact(root_path: Path, csprojs: list[Path]) -> Optional[str]:
+    stems = {p.stem.lower() for p in csprojs}
+    dlls = [
+        p for p in sorted(root_path.rglob("*.dll"))
+        if "bin" in p.parts and "obj" not in p.parts and ".git" not in p.parts
+    ]
+    for p in dlls:
+        if "release" in [x.lower() for x in p.parts] and p.stem.lower() in stems:
+            return str(p)
+    for p in dlls:
+        if p.stem.lower() in stems:
+            return str(p)
+    return str(dlls[0]) if dlls else None
+
+
+def verify_project(
+    root: str,
+    written: Optional[list[str]] = None,
+    *,
+    timeout: int = 180,
+) -> dict:
+    """Auto-detect project type in `root` and run its real build/test command.
+
+    Returns {command, exit_code, passed, stdout, stderr, artifact}.
+    """
+    root_path = Path(root).resolve()
+    if not root_path.is_dir():
+        return {"command": "(none)", "exit_code": 0, "passed": True, "stdout": "", "stderr": "", "artifact": None}
+
+    def _walk(suffix: str) -> list[Path]:
+        return [
+            p for p in sorted(root_path.rglob(f"*{suffix}"))
+            if p.is_file() and not any(part in _SKIP_DIRS for part in p.relative_to(root_path).parts)
+        ]
+
+    csprojs = _walk(".csproj")
+    if csprojs:
+        dotnet_bin = shutil.which("dotnet")
+        cmd_str = "dotnet build -c Release"
+        rc, out, err = (-1, "", "dotnet not found")
+        if dotnet_bin:
+            rc, out, err = _run_subprocess([dotnet_bin, "build", "-c", "Release"], str(root_path), timeout)
+        combined = f"{out}\n{err}"
+        needs_docker = (
+            not dotnet_bin
+            or (
+                rc != 0
+                and any(tok in combined for tok in ("NETSDK1045", "was not found", "No .NET SDKs were found"))
+            )
+        )
+        if needs_docker and shutil.which("docker"):
+            docker_cmd = [
+                "docker", "run", "--rm",
+                "-v", f"{root_path}:/src", "-w", "/src",
+                "mcr.microsoft.com/dotnet/sdk:9.0",
+                "dotnet", "build", "-c", "Release",
+            ]
+            cmd_str = " ".join(shlex.quote(c) for c in docker_cmd)
+            rc, out, err = _run_subprocess(docker_cmd, str(root_path), max(timeout, 240))
+        artifact = _find_dotnet_artifact(root_path, csprojs) if rc == 0 else None
+        return {
+            "command": cmd_str,
+            "exit_code": rc,
+            "passed": rc == 0,
+            "stdout": out,
+            "stderr": err,
+            "artifact": artifact,
+        }
+
+    pkg_json = root_path / "package.json"
+    if pkg_json.is_file():
+        try:
+            pkg_data = json.loads(pkg_json.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            pkg_data = {}
+        scripts = pkg_data.get("scripts") if isinstance(pkg_data, dict) else None
+        if isinstance(scripts, dict) and scripts.get("build"):
+            npm_bin = shutil.which("npm")
+            if not npm_bin:
+                return {
+                    "command": "npm run build",
+                    "exit_code": 127,
+                    "passed": False,
+                    "stdout": "",
+                    "stderr": "npm not installed",
+                    "artifact": None,
+                }
+            rc, out, err = _run_subprocess([npm_bin, "run", "build"], str(root_path), timeout)
+            artifact = None
+            if rc == 0:
+                for sub in ("dist", "build"):
+                    if (root_path / sub).is_dir():
+                        artifact = str(root_path / sub)
+                        break
+            return {
+                "command": "npm run build",
+                "exit_code": rc,
+                "passed": rc == 0,
+                "stdout": out,
+                "stderr": err,
+                "artifact": artifact,
+            }
+
+    py_files = _walk(".py")
+    if py_files or (root_path / "pyproject.toml").is_file():
+        rel_pys = [str(p.relative_to(root_path)) for p in py_files]
+        out_all: list[str] = []
+        err_all: list[str] = []
+        cmd_parts: list[str] = []
+        if rel_pys:
+            py_cmd = [sys.executable, "-m", "py_compile", *rel_pys]
+            cmd_parts.append(f"{Path(sys.executable).name} -m py_compile ({len(rel_pys)} file(s))")
+            rc, out, err = _run_subprocess(py_cmd, str(root_path), timeout)
+            if out:
+                out_all.append(out)
+            if err:
+                err_all.append(err)
+            if rc != 0:
+                return {
+                    "command": " && ".join(cmd_parts),
+                    "exit_code": rc,
+                    "passed": False,
+                    "stdout": "\n".join(out_all),
+                    "stderr": "\n".join(err_all),
+                    "artifact": None,
+                }
+        test_files = [
+            p for p in py_files
+            if p.name.startswith("test_") or p.name.endswith("_test.py") or "tests" in p.relative_to(root_path).parts
+        ]
+        if test_files:
+            pytest_cmd = [sys.executable, "-m", "pytest", "-q"]
+            cmd_parts.append("pytest -q")
+            extra_env = {"PYTHONPATH": str(root_path)}
+            rc, out, err = _run_subprocess(pytest_cmd, str(root_path), timeout, extra_env=extra_env)
+            if out:
+                out_all.append(out)
+            if err:
+                err_all.append(err)
+            return {
+                "command": " && ".join(cmd_parts),
+                "exit_code": rc,
+                "passed": rc == 0,
+                "stdout": "\n".join(out_all),
+                "stderr": "\n".join(err_all),
+                "artifact": str(root_path) if rc == 0 else None,
+            }
+        return {
+            "command": " && ".join(cmd_parts) if cmd_parts else "(none)",
+            "exit_code": 0,
+            "passed": True,
+            "stdout": "\n".join(out_all),
+            "stderr": "\n".join(err_all),
+            "artifact": str(root_path),
+        }
+
+    return {"command": "(none)", "exit_code": 0, "passed": True, "stdout": "", "stderr": "", "artifact": None}
+
+
+async def _complete_truncated_patch(
+    router: Router,
+    model_names: list[str],
+    goal: str,
+    patch: str,
+    teacher_model: str,
+) -> str:
+    """Retry/complete any truncated `=== FILE: ... ===` blocks before writing to disk."""
+    current = patch
+    for attempt in range(2):
+        truncated = find_truncated_file_blocks(current)
+        if not truncated:
+            return current
+        if router is None:
+            break
+        existing_complete = parse_file_blocks(current)
+        model = model_names[0] if attempt == 0 and model_names else (teacher_model or (model_names[0] if model_names else ""))
+        if not model:
+            break
+        prompt = (
+            f"Goal: {goal}\n\n"
+            f"Your previous output truncated before closing `=== END FILE ===` for: {', '.join(truncated)}.\n"
+            "Output ONLY the COMPLETE file(s) listed above (or all needed files) using EXACTLY "
+            "`=== FILE: path ===` followed by the complete contents and `=== END FILE ===`:\n\n"
+            f"{current[-4000:]}"
+        )
+        res = await router.route(model, prompt, system=BOOTSTRAP_REVISE_SYSTEM_PROMPT, max_tokens=DIFF_MAX_TOKENS)
+        if not res.ok or not (res.text or "").strip():
+            continue
+        new_files = parse_file_blocks(res.text)
+        merged = dict(existing_complete)
+        merged.update(new_files)
+        if merged and not find_truncated_file_blocks(res.text):
+            return "\n\n".join(
+                f"=== FILE: {p} ===\n{c}\n=== END FILE ==="
+                for p, c in merged.items()
+            )
+        current = res.text
+    return current
+
+
 async def run_build(
     router: Router,
     magic_root: str,
@@ -646,6 +957,20 @@ async def run_build(
         applied_by = f"{','.join(model_names)} (consult-consensus override)"
 
     if bootstrap:
+        outcome.patch = await _complete_truncated_patch(
+            router, model_names, goal, outcome.patch, teacher_model,
+        )
+        trunc_after = find_truncated_file_blocks(outcome.patch)
+        if trunc_after:
+            return {
+                "applied": False,
+                "reason": (
+                    "truncated output -- missing === END FILE === for: "
+                    + ", ".join(trunc_after)
+                ),
+                "review_history": review_history,
+                "used_teacher": used_teacher,
+            }
         files = parse_file_blocks(outcome.patch)
         result = await write_new_files(
             files, target_root, goal, applied_by=applied_by, run_tests=run_tests, router=router,
@@ -656,6 +981,98 @@ async def run_build(
         )
     result["review_history"] = review_history
     result["used_teacher"] = used_teacher
+
+    # Real compile/test + self-fix loop (skipped cleanly when tests mock write_new_files
+    # and no actual files exist on disk in target_root).
+    fix_attempts = 0
+    verify: dict = {"command": "(none)", "exit_code": 0, "passed": True, "stdout": "", "stderr": "", "artifact": None}
+    has_disk_files = any(
+        p.is_file() and not any(part in _SKIP_DIRS for part in p.relative_to(Path(target_root)).parts)
+        for p in Path(target_root).rglob("*")
+    ) if Path(target_root).is_dir() else False
+
+    if result.get("applied") and has_disk_files:
+        verify = await asyncio.to_thread(verify_project, target_root, result.get("files_changed"))
+    elif not result.get("applied") and bootstrap and router is not None:
+        # e.g. write_new_files reverted due to syntax/test failure -- capture error for repair
+        verify = {
+            "command": "py_compile / pytest",
+            "exit_code": 1,
+            "passed": False,
+            "stdout": "",
+            "stderr": str(result.get("reason") or "build failed"),
+            "artifact": None,
+        }
+
+    while not verify.get("passed", True) and fix_attempts < _MAX_BUILD_FIX_RETRIES and router is not None:
+        fix_attempts += 1
+        err_text = (verify.get("stderr") or "") + ("\n" + verify.get("stdout") if verify.get("stdout") else "")
+        err_clip = err_text.strip()[-4000:]
+        src_map = gather_project_source(target_root)
+        if not src_map and bootstrap:
+            src_map = parse_file_blocks(outcome.patch)
+        source_dump = _format_source_dump(src_map)
+        fix_prompt = (
+            f"Goal: {goal}\n\n"
+            f"Build/check command `{verify.get('command')}` failed with exit code {verify.get('exit_code')}:\n"
+            f"{err_clip}\n\n"
+            f"Current files in {target_root}:\n\n{source_dump}\n\n"
+            "Fix ALL compiler/test errors and return the COMPLETE corrected file(s) using "
+            "`=== FILE: relative/path ===` ... `=== END FILE ===`."
+        )
+        fixer_model = model_names[0] if (fix_attempts <= 2 or not teacher_model) and model_names else teacher_model
+        fix_res = await router.route(
+            fixer_model, fix_prompt, system=BOOTSTRAP_REVISE_SYSTEM_PROMPT, max_tokens=DIFF_MAX_TOKENS,
+        )
+        if (not fix_res.ok or not (fix_res.text or "").strip()) and teacher_model and teacher_model != fixer_model:
+            fix_res = await router.route(
+                teacher_model, fix_prompt, system=BOOTSTRAP_REVISE_SYSTEM_PROMPT, max_tokens=DIFF_MAX_TOKENS,
+            )
+        if not fix_res.ok or not (fix_res.text or "").strip():
+            break
+        patched_text = await _complete_truncated_patch(
+            router, model_names, goal, fix_res.text, teacher_model,
+        )
+        if find_truncated_file_blocks(patched_text):
+            continue
+        patched_files = parse_file_blocks(patched_text)
+        if not patched_files:
+            continue
+        if not Path(target_root, ".git").exists():
+            _run(["git", "init"], target_root)
+            _run(["git", "config", "user.email", "magic@localhost"], target_root)
+            _run(["git", "config", "user.name", "Magic"], target_root)
+        merged_files = dict(src_map)
+        merged_files.update(patched_files)
+        written_now = _safe_write_files_to_root(merged_files, target_root)
+        if not written_now:
+            continue
+        result["files_changed"] = sorted(set(result.get("files_changed") or []) | set(written_now))
+        verify = await asyncio.to_thread(verify_project, target_root, result["files_changed"])
+        if verify.get("passed"):
+            _run(["git", "add", "-A"], target_root)
+            cmsg = result.get("commit_message") or f"build ({applied_by}): {goal}"
+            commit = _run(["git", "commit", "-m", cmsg], target_root)
+            result["applied"] = True
+            result["committed"] = (commit.returncode == 0) or bool(result.get("committed"))
+            result["commit_message"] = cmsg
+            result.pop("reason", None)
+            break
+
+    result["verify_command"] = verify.get("command", "(none)")
+    result["verify_exit_code"] = verify.get("exit_code", 0)
+    result["verify_passed"] = bool(verify.get("passed", True))
+    result["artifact_path"] = verify.get("artifact")
+    result["fix_attempts"] = fix_attempts
+    result["verify_output"] = ((verify.get("stderr") or "") + "\n" + (verify.get("stdout") or "")).strip()[:1500]
+
+    if not result["verify_passed"]:
+        result["applied"] = False
+        result["reason"] = (
+            f"build verification failed after {fix_attempts} fix attempt(s) "
+            f"(`{result['verify_command']}` exited {result['verify_exit_code']}):\n"
+            f"{result['verify_output']}"
+        )
 
     if result.get("applied") and result.get("committed"):
         _log_as_learning_material(magic_root, goal, Path(target_root).name, model_names, result)

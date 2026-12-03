@@ -78,6 +78,7 @@ def test_casual_affirmatives_and_negatives_match():
 
 
 def test_pending_build_project_confirmation_and_folder_name_route_before_chat_or_run_command(tmp_path, monkeypatch):
+    import asyncio
     import json
     from magic_core import actions as actions_mod, intent as intent_mod, server
     from magic_core.backends.base import ModelBackend, ModelInfo
@@ -163,5 +164,43 @@ def test_pending_build_project_confirmation_and_folder_name_route_before_chat_or
         assert r6.status_code == 200
         assert r6.get_json()["action"] == "build_project"
         assert executed_builds[-1] == ("build_project", {"goal": "build smartmerge plugin", "name": "app-two"})
+
+        # 5) Proposed folder name with dots (e.g. Jellyfin.Plugin.SmartMerge) auto-sanitizes
+        # before confirmation prompt and streams SSE keepalives during slow build execution
+        monkeypatch.setattr(server, "_SSE_KEEPALIVE_INTERVAL_S", 0.05)
+
+        async def _slow_classify(router, model_name, message, **kw):
+            return intent_mod.Intent(
+                action="build_project",
+                args={"name": "Jellyfin.Plugin.SmartMerge", "goal": "merge versions plugin"},
+                confidence=0.95,
+                needs_confirmation=True,
+            )
+
+        async def _slow_execute(intent_obj, router, reg_, project_root, history=""):
+            await asyncio.sleep(0.18)
+            executed_builds.append((intent_obj.action, dict(intent_obj.args or {})))
+            return {"ok": True, "action": "build_project", "answer": "Built dotnet plugin."}
+
+        monkeypatch.setattr(intent_mod, "classify", _slow_classify)
+        monkeypatch.setattr(actions_mod, "execute", _slow_execute)
+
+        r7 = client.post("/chat", json={"message": "build Jellyfin.Plugin.SmartMerge"}, headers=hdr)
+        assert r7.status_code == 200
+        d7 = r7.get_json()
+        assert d7["action"] == "build_project"
+        assert "jellyfin-plugin-smartmerge" in d7["answer"]
+
+        r8 = client.post("/chat/stream", json={"message": "sounds good, build it"}, headers=hdr)
+        assert r8.status_code == 200
+        raw8 = r8.get_data(as_text=True)
+        assert raw8.count(": keepalive") >= 2
+        frames8 = [json.loads(ln[6:]) for ln in raw8.splitlines() if ln.startswith("data: ")]
+        done8 = next(f for f in frames8 if f.get("type") == "done")
+        assert done8["action"] == "build_project"
+        assert executed_builds[-1] == (
+            "build_project",
+            {"name": "jellyfin-plugin-smartmerge", "goal": "merge versions plugin"},
+        )
     finally:
         loop.call_soon_threadsafe(loop.stop)

@@ -544,7 +544,7 @@ async def _tool_build_project(args: dict[str, Any], ctx: ExecContext) -> dict[st
     goal = str(args.get("goal") or "").strip()
     if not goal:
         return {"answer": "What should I build?", "action": "build_project", "ok": False}
-    safe_name = build_project.sanitize_folder_name(name)
+    safe_name = build_project.normalize_folder_name(name)
     if not safe_name:
         return {
             "answer": "What should I call the project folder? (letters, numbers, hyphens, underscores only)",
@@ -589,13 +589,22 @@ async def _tool_build_project(args: dict[str, Any], ctx: ExecContext) -> dict[st
             extra_evidence=(["committed to git in that folder"] if result.get("committed")
                             else ["NOT committed: " + str(result.get("warning") or "commit failed")]),
             run_hint="the program")
+    v_cmd = result.get("verify_command")
+    v_rc = result.get("verify_exit_code")
+    v_art = result.get("artifact_path")
+    v_fixes = int(result.get("fix_attempts") or 0)
+    verify_note = ""
+    if v_cmd and v_cmd != "(none)":
+        verify_note = f"\nVerify: `{v_cmd}` (exit {v_rc}, fixes={v_fixes})"
+        if v_art:
+            verify_note += f"\nArtifact: {v_art}"
     if result.get("applied") and result.get("committed"):
         post_dec = hooks_mod.run_post_tool("build_project", {"files": files}, root=target_root)
         fb = f"\n\n{post_dec.feedback}" if post_dec.feedback else ""
         verdict = f"\n{result['verdict']}" if result.get("verdict") else ""
         return receipt_mod.attach({
             "answer": f"Built it in ~/Downloads/{safe_name}/ -- {result.get('commit_message')}\n"
-                      f"Files: {result.get('files_changed')}{verdict}{fb}",
+                      f"Files: {result.get('files_changed')}{verify_note}{verdict}{fb}",
             "action": "build_project",
             "ok": True,
         }, receipt)
@@ -603,11 +612,11 @@ async def _tool_build_project(args: dict[str, Any], ctx: ExecContext) -> dict[st
         post_dec = hooks_mod.run_post_tool("build_project", {"files": files}, root=target_root)
         fb = f"\n\n{post_dec.feedback}" if post_dec.feedback else ""
         return receipt_mod.attach({
-            "answer": f"Written to ~/Downloads/{safe_name}/ but not committed -- {result.get('warning')}{fb}",
+            "answer": f"Written to ~/Downloads/{safe_name}/ but not committed -- {result.get('warning')}{verify_note}{fb}",
             "action": "build_project",
             "ok": True,
         }, receipt)
-    return {"answer": f"Didn't build it: {result.get('reason')}", "action": "build_project", "ok": False}
+    return {"answer": f"Didn't build it: {result.get('reason')}{verify_note}", "action": "build_project", "ok": False}
 
 
 async def _tool_script_fix(args: dict[str, Any], ctx: ExecContext) -> dict[str, Any]:
