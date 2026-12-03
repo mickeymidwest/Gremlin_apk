@@ -2393,11 +2393,76 @@ def create_app(
         can only ever confirm that client's own most recent proposal."""
         key = auth_key if auth_key is not None else (request.headers.get("Authorization", "") or "default")
 
+        def _extract_build_folder_name(raw_msg: str) -> Optional[str]:
+            from . import build_project as _bp
+            clean = (raw_msg or "").strip().strip("`'\".,!")
+            if not clean:
+                return None
+            m = re.match(
+                r"^(?:call\s+it|name\s+it|use|folder(?:\s+name)?(?:\s+is)?)\s+([A-Za-z0-9_-]+)$",
+                clean,
+                re.IGNORECASE,
+            )
+            cand = m.group(1) if m else clean
+            return _bp.sanitize_folder_name(cand)
+
         pending = pending_confirmations.get(key)
         if pending is not None:
             if intent_mod.is_negative(message):
                 pending_confirmations.clear(key)
                 return _chat_reply("Alright, left it alone.")
+            if pending.action == "build_project":
+                awaiting_folder = bool((pending.args or {}).get("_awaiting_folder_name")) or not bool(
+                    (pending.args or {}).get("name")
+                )
+                folder_cand = None if intent_mod.is_affirmative(message) else _extract_build_folder_name(message)
+                if awaiting_folder and intent_mod.is_affirmative(message):
+                    return _chat_reply(
+                        "What should I call the project folder? (letters, numbers, hyphens, underscores only)",
+                        "build_project",
+                        ok=False,
+                    )
+                if folder_cand and (awaiting_folder or ("-" in folder_cand or "_" in folder_cand)):
+                    new_args = {
+                        k: v for k, v in (pending.args or {}).items()
+                        if k not in ("_awaiting_folder_name", "_confirmed")
+                    }
+                    new_args["name"] = folder_cand
+                    already_confirmed = bool((pending.args or {}).get("_confirmed"))
+                    next_intent = intent_mod.Intent(
+                        action="build_project",
+                        args=new_args,
+                        confidence=pending.confidence,
+                        needs_confirmation=not already_confirmed,
+                    )
+                    if already_confirmed:
+                        pending_confirmations.clear(key)
+                        try:
+                            result = run_coro(
+                                loop,
+                                _in_phase(
+                                    agent_state.AgentState.TOOL_EXECUTION,
+                                    actions.execute(next_intent, router, registry, str(project_root), history=history),
+                                ),
+                                timeout=900.0,
+                            )
+                        except job_control.JobAborted:
+                            raise
+                        except Exception:
+                            return _chat_reply(
+                                "That took too long or hit an error -- try again in a moment.",
+                                "build_project",
+                                ok=False,
+                            )
+                        return _chat_reply(
+                            result.get("answer", "Done."),
+                            result.get("action", "build_project"),
+                            result.get("ok", True),
+                            result.get("receipt"),
+                        )
+                    next_intent.confirmation_prompt = intent_mod._confirmation_text(next_intent, "")
+                    pending_confirmations.put(key, next_intent)
+                    return _chat_reply(next_intent.confirmation_prompt, "build_project")
             if intent_mod.is_affirmative(message):
                 pending_confirmations.clear(key)
                 try:
@@ -2417,6 +2482,24 @@ def create_app(
                     return _chat_reply(
                         "That took too long or hit an error -- try again in a moment.",
                         pending.action, ok=False,
+                    )
+                if (
+                    pending.action == "build_project"
+                    and not result.get("ok")
+                    and "project folder" in str(result.get("answer") or "").lower()
+                ):
+                    follow_args = dict(pending.args or {})
+                    follow_args.pop("name", None)
+                    follow_args["_awaiting_folder_name"] = True
+                    follow_args["_confirmed"] = True
+                    pending_confirmations.put(
+                        key,
+                        intent_mod.Intent(
+                            action="build_project",
+                            args=follow_args,
+                            confidence=pending.confidence,
+                            needs_confirmation=False,
+                        ),
                     )
                 return _chat_reply(result.get("answer", "Done."),
                                    result.get("action", pending.action),
@@ -2494,6 +2577,8 @@ def create_app(
 
         prepared, question = actions.prepare(detected, str(project_root))
         if question:
+            if prepared.action == "build_project" and (prepared.args or {}).get("_awaiting_folder_name"):
+                pending_confirmations.put(key, prepared)
             return _chat_reply(question, prepared.action, ok=False)
 
         if not prepared.needs_confirmation:

@@ -599,20 +599,25 @@ _HIGH_RISK_CONFIRM_ACTIONS = frozenset({
 })
 
 _AFFIRMATIVE = re.compile(
-    r"^\s*(y|ya|yes+|yeah|yep|yup|sure|ok|okay|do it|go|go ahead|please do|"
-    r"send it|confirm|confirmed|affirmative|absolutely|definitely)\b[\s.!]*",
+    r"^\s*(y|ya|yes+|yeah+|yea+|yep+|yup+|sure|ok|okay|do it|go|go ahead|"
+    r"build it|run it|sounds good|please do|send it|confirm|confirmed|"
+    r"affirmative|absolutely|definitely)\b[\s.!]*",
     re.IGNORECASE,
 )
 _AFFIRMATIVE_CONFIRM = re.compile(
-    r"^\s*(?:y|ya|yes+|yeah|yep|yup|sure|ok|okay|do it|go|go ahead|please do|"
-    r"send it|confirm|confirmed|affirmative|absolutely|definitely)"
-    r"(?:[\s,]+(?:please|thanks|thank you|thing|do it|go ahead|go for it|"
-    r"proceed|continue|run it|build it|fix it|restart it|reboot|rollback|apply it|now|man|bro)){0,2}"
+    r"^\s*(?:y|ya|yes+|yeah+|yea+|yep+|yup+|sure|ok|okay|do it|go|go ahead|"
+    r"build it|run it|sounds good|please do|send it|confirm|confirmed|"
+    r"affirmative|absolutely|definitely)"
+    r"(?:[\s,]+(?:and|please|thanks|thank you|thing|that|it|with that|to me|"
+    r"do it|go ahead|go for it|proceed|continue|run it|build it|fix it|"
+    r"restart it|reboot|rollback|apply it|sounds good|let'?s do it|"
+    r"(?:build|run|make|create|start)\s+(?:it|that|this|the\s+(?:project|app|plugin|script|build))|"
+    r"now|man|bro|ahead)){0,4}"
     r"[\s.!]*$",
     re.IGNORECASE,
 )
 _NEGATIVE = re.compile(
-    r"^\s*(n|no+|nope|nah|don'?t|do not|cancel|stop|never\s*mind|nevermind|abort|wait)\b[\s.!]*",
+    r"^\s*(?:(?:ok|okay|actually|please)[\s,]+)?(n|no+|nope|nah|don'?t|do not|cancel|stop|never\s*mind|nevermind|abort|wait)\b[\s.!]*",
     re.IGNORECASE,
 )
 
@@ -651,10 +656,11 @@ class PendingConfirmations:
 
 
 def is_affirmative(message: str) -> bool:
-    """True only for standalone or short confirmation replies ('yes', 'ok, do it'),
-    never arbitrary sentences that happen to start with 'ok'/'sure'/'go'."""
+    """True only for standalone or short confirmation replies ('yes', 'ok, do it',
+    'Yea go ahead', 'yep', 'sounds good'), never arbitrary sentences that happen to
+    start with 'ok'/'sure'/'go'."""
     m = (message or "").strip()
-    if not m or "?" in m:
+    if not m or "?" in m or is_negative(m):
         return False
     return bool(_AFFIRMATIVE_CONFIRM.fullmatch(m))
 

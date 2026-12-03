@@ -47,3 +47,121 @@ def test_a_fuller_message_is_not_a_bare_affirmative():
 def test_empty_message_is_not_a_bare_affirmative():
     assert not is_bare_affirmative("")
     assert not is_bare_affirmative(None)
+
+
+def test_casual_affirmatives_and_negatives_match():
+    from magic_core.intent import is_affirmative, is_negative
+
+    for msg in (
+        "yes",
+        "yeah",
+        "Yea",
+        "Yea go ahead",
+        "yep",
+        "yup!",
+        "sure",
+        "ok",
+        "okay",
+        "go ahead",
+        "do it",
+        "build it",
+        "run it",
+        "sounds good",
+        "Yes, go ahead and build it!",
+        "okay, sounds good!",
+    ):
+        assert is_affirmative(msg), msg
+
+    for neg in ("no", "nah", "nope", "cancel", "stop", "Stop it!", "nah never mind"):
+        assert is_negative(neg), neg
+        assert not is_affirmative(neg), neg
+
+
+def test_pending_build_project_confirmation_and_folder_name_route_before_chat_or_run_command(tmp_path, monkeypatch):
+    import json
+    from magic_core import actions as actions_mod, intent as intent_mod, server
+    from magic_core.backends.base import ModelBackend, ModelInfo
+    from magic_core.registry import ModelRegistry
+    from magic_core.router import Router
+
+    class _FailChatBackend(ModelBackend):
+        async def generate(self, *a, **k):
+            raise AssertionError("plain chat generate should not run for pending build_project")
+
+        async def generate_stream(self, *a, **k):
+            raise AssertionError("plain chat stream should not run for pending build_project")
+            yield ""
+
+    reg = ModelRegistry()
+    reg.backends["magic"] = _FailChatBackend(ModelInfo(name="magic", kind="local"))
+
+    classify_calls = []
+    executed_builds = []
+
+    async def _fake_classify(router, model_name, message, **kw):
+        classify_calls.append(message)
+        if "smartmerge" in message.lower() and not message.startswith("jellyfin-"):
+            return intent_mod.Intent(
+                action="build_project",
+                args={"goal": "build smartmerge plugin"},
+                confidence=0.95,
+                needs_confirmation=True,
+            )
+        # Simulate classifier misrouting casual replies if it ever ran
+        return intent_mod.Intent(action="run_command", args={"command": message}, confidence=0.9)
+
+    async def _fake_execute(intent_obj, router, reg_, project_root, history=""):
+        executed_builds.append((intent_obj.action, dict(intent_obj.args or {})))
+        return {
+            "ok": True,
+            "action": intent_obj.action,
+            "answer": f"Built {intent_obj.args.get('name')} cleanly.",
+        }
+
+    monkeypatch.setattr(intent_mod, "classify", _fake_classify)
+    monkeypatch.setattr(actions_mod, "execute", _fake_execute)
+
+    loop = server.start_background_loop()
+    try:
+        app = server.create_app(reg, Router(reg), tmp_path, loop, token="tok", admin_token="adm")
+        client = app.test_client()
+        hdr = {"Authorization": "Bearer tok"}
+
+        # 1) Initial build_project request missing folder name -> asks for folder name, stores pending
+        r1 = client.post("/chat", json={"message": "create smartmerge plugin"}, headers=hdr)
+        assert r1.status_code == 200
+        d1 = r1.get_json()
+        assert d1["action"] == "build_project"
+        assert "project folder" in d1["answer"].lower()
+        assert classify_calls == ["create smartmerge plugin"]
+
+        # 2) Folder-name reply "jellyfin-smartmerge" must NOT hit classify() / run_command / plain chat
+        r2 = client.post("/chat/stream", json={"message": "jellyfin-smartmerge"}, headers=hdr)
+        assert r2.status_code == 200
+        frames2 = [json.loads(ln[6:]) for ln in r2.get_data(as_text=True).splitlines() if ln.startswith("data: ")]
+        done2 = next(f for f in frames2 if f.get("type") == "done")
+        assert done2["action"] == "build_project"
+        assert "jellyfin-smartmerge" in done2["answer"]
+        assert classify_calls == ["create smartmerge plugin"]  # never called on folder reply!
+
+        # 3) Casual affirmative "Yea go ahead" routes straight into build_project execution
+        r3 = client.post("/chat/stream", json={"message": "Yea go ahead"}, headers=hdr)
+        assert r3.status_code == 200
+        frames3 = [json.loads(ln[6:]) for ln in r3.get_data(as_text=True).splitlines() if ln.startswith("data: ")]
+        done3 = next(f for f in frames3 if f.get("type") == "done")
+        assert done3["action"] == "build_project"
+        assert "jellyfin-smartmerge" in done3["answer"]
+        assert executed_builds == [("build_project", {"goal": "build smartmerge plugin", "name": "jellyfin-smartmerge"})]
+        assert classify_calls == ["create smartmerge plugin"]
+
+        # 4) Verify "yep" also confirms pending build_project in /chat
+        r4 = client.post("/chat", json={"message": "create another smartmerge app"}, headers=hdr)
+        assert r4.status_code == 200
+        r5 = client.post("/chat", json={"message": "app-two"}, headers=hdr)
+        assert r5.status_code == 200 and r5.get_json()["action"] == "build_project"
+        r6 = client.post("/chat", json={"message": "yep"}, headers=hdr)
+        assert r6.status_code == 200
+        assert r6.get_json()["action"] == "build_project"
+        assert executed_builds[-1] == ("build_project", {"goal": "build smartmerge plugin", "name": "app-two"})
+    finally:
+        loop.call_soon_threadsafe(loop.stop)

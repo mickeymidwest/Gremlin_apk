@@ -168,4 +168,17 @@ def prepare(intent: Intent, project_root: str) -> tuple[Intent, Optional[str]]:
                 f"(e.g. `systemctl restart {command}`, `{command} ps`, something else?)"
             )
 
+    if intent.action == "build_project":
+        from . import build_project
+        raw_name = str(intent.args.get("name") or "").strip()
+        safe_name = build_project.sanitize_folder_name(raw_name)
+        if not safe_name:
+            intent.args.pop("name", None)
+            intent.args["_awaiting_folder_name"] = True
+            return intent, "What should I call the project folder? (letters, numbers, hyphens, underscores only)"
+        intent.args["name"] = safe_name
+        intent.args.pop("_awaiting_folder_name", None)
+        intent.confirmation_prompt = intent_mod._confirmation_text(intent, "")
+        return intent, None
+
     return intent, None
