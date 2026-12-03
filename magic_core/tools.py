@@ -582,6 +582,7 @@ async def _tool_build_project(args: dict[str, Any], ctx: ExecContext) -> dict[st
         teacher_model=teacher_model, skip_review=True,
         consult_models=ctx.registry.consult_models(),
         conversation_key=ctx.conversation_key,
+        adversarial=True,
     )
     if result.get("applied"):
         files = result.get("files_changed") or []

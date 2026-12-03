@@ -76,6 +76,11 @@ def record_build_session(
     artifact_path: Optional[str] = None,
     deploy_target: Optional[dict[str, Any]] = None,
     model_names: Optional[list[str]] = None,
+    worktree_path: Optional[str] = None,
+    locked_test_hashes: Optional[dict[str, str]] = None,
+    attempt_history: Optional[list[dict[str, Any]]] = None,
+    error_signatures: Optional[list[str]] = None,
+    lessons_applied: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Persist active build session context in memory and on disk."""
     key = str(conversation_key or "default").strip() or "default"
@@ -95,6 +100,11 @@ def record_build_session(
             "artifact_path": artifact_path if artifact_path is not None else prev.get("artifact_path"),
             "deploy_target": deploy_target if deploy_target is not None else prev.get("deploy_target"),
             "model_names": list(model_names if model_names is not None else (prev.get("model_names") or [])),
+            "worktree_path": worktree_path if worktree_path is not None else prev.get("worktree_path"),
+            "locked_test_hashes": dict(locked_test_hashes if locked_test_hashes is not None else (prev.get("locked_test_hashes") or {})),
+            "attempt_history": list(attempt_history if attempt_history is not None else (prev.get("attempt_history") or [])),
+            "error_signatures": list(error_signatures if error_signatures is not None else (prev.get("error_signatures") or [])),
+            "lessons_applied": list(lessons_applied if lessons_applied is not None else (prev.get("lessons_applied") or [])),
             "updated_at": time.time(),
         }
         _SESSIONS[mk] = entry

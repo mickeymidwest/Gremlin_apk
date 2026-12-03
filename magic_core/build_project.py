@@ -1775,6 +1775,7 @@ async def run_build(
     use_build_loop: Optional[bool] = None,
     deploy_target: Optional[dict] = None,
     conversation_key: Optional[str] = None,
+    adversarial: Optional[bool] = None,
 ) -> dict:
     """Same propose -> two-reviewer gate -> apply pipeline as
     self_improve.run_self_edit, retargeted at an arbitrary new project
@@ -1805,6 +1806,18 @@ async def run_build(
             "applied": False,
             "reason": "refusing to modify Magic repo directly on branch 'main' -- use self-edit on an isolated git branch or worktree",
         }
+
+    if adversarial is True and patch is None:
+        from . import adversarial_gate
+        return await adversarial_gate.run_adversarial_build(
+            router,
+            magic_root,
+            target_root,
+            goal,
+            model_names,
+            deploy_target=deploy_target,
+            conversation_key=conversation_key,
+        )
 
     from . import build_loop
     loop_on = build_loop.enabled() if use_build_loop is None else bool(use_build_loop)

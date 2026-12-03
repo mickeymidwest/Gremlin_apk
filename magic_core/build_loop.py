@@ -1967,6 +1967,27 @@ async def run_project_build_loop(
     use_battle: bool = False,
 ) -> dict:
     """Drop-in disciplined loop for `build_project.run_build`."""
+    if steps is None and step_proposer is None and step_fixer is None:
+        from . import adversarial_gate
+        adv = await adversarial_gate.run_adversarial_build(
+            router,
+            magic_root,
+            target_root,
+            goal,
+            model_names,
+            on_event=on_event,
+        )
+        ok = bool(adv.get("applied") and adv.get("released", adv.get("verify_passed", True)))
+        trace = " -> ".join(adv.get("stage_trace") or [])
+        verdict = "VERDICT: APPROVE" if ok else f"VERDICT: BLOCK -- {adv.get('reason', 'failed adversarial gate')}"
+        return {
+            **adv,
+            "ok": ok,
+            "trace": f"Stages: {trace}\n{verdict}",
+            "verdict": verdict,
+            "commits": [adv["commit_sha"]] if adv.get("commit_sha") else [],
+        }
+
     res = await run_build_loop(
         router,
         target_root,

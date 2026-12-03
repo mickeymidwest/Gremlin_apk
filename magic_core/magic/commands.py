@@ -270,6 +270,7 @@ async def _build(args: str, ctx: CommandContext) -> dict:
                 model_names=[coder], reviewer_a=reviewer, reviewer_b=reviewer,
                 teacher_model=reviewer, use_build_loop=False,
                 conversation_key=ctx.conversation_key,
+                adversarial=True,
             )
             return {"ok": bool(result.get("applied") or result.get("ok", True)),
                     "answer": (result.get("answer") or result.get("summary")

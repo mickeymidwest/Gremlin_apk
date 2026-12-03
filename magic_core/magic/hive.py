@@ -165,6 +165,14 @@ _WEB_FACT_SYSTEM = (
     "Return ok=true and an empty unsupported list when every specific claim is backed by the source text."
 )
 
+_VERIFIER_SYSTEM = (
+    "You are the adversarial VERIFIER specialist in the Hive. You see ONLY the user's "
+    "goal/specification and target stack—NEVER the Builder's implementation. Write concise, "
+    "deterministic acceptance test file(s) that FAIL on an empty/broken baseline and PASS "
+    "only when the real implementation satisfies the spec. Output ONLY file blocks using:\n"
+    "=== FILE: <relative_test_path> ===\n<test source>\n=== END FILE ==="
+)
+
 DEFAULT_SPECIALISTS = [
     # Each specialist names the CPU model it runs on. The tiny 1.5B classifier is
     # pinned-resident (cheap); the 4B is soft-pinned on >=24GB RAM; the 3B coder
@@ -190,6 +198,9 @@ DEFAULT_SPECIALISTS = [
                "for unverified names, dates, or plot claims",
                _WEB_FACT_SYSTEM, model="qwen3.5-4b-cpu", grammar=_WEB_FACT_SCHEMA,
                max_tokens=250, temperature=0.1, budget_s=15.0),
+    Specialist("verifier", "adversarial spec-only acceptance test writer (blind to builder code)",
+               _VERIFIER_SYSTEM, model="qwen2.5-coder-3b-cpu",
+               max_tokens=900, temperature=0.1, budget_s=45.0, strict=False),
 ]
 
 
@@ -377,6 +388,68 @@ class Hive:
             return [str(c).strip() for c in (d.get("unsupported") or []) if str(c).strip()][:5]
         except Exception:
             return []
+
+    def generate_acceptance_test(
+        self,
+        goal: str,
+        stack: str = "python",
+        *,
+        router=None,
+        model_name: Optional[str] = None,
+        test_proposer=None,
+    ) -> tuple[dict[str, str], str]:
+        """Split-role Hive Verifier: sees ONLY `goal` + `stack` (never Builder code)."""
+        from .. import build_project
+
+        if test_proposer is not None:
+            raw = test_proposer(goal, stack)
+            if isinstance(raw, dict):
+                return {str(k): str(v) for k, v in raw.items() if str(k).strip()}, "test_proposer"
+            return build_project.parse_file_blocks(str(raw or "")), "test_proposer"
+
+        prompt = (
+            f"Specification / User Goal:\n{goal}\n\n"
+            f"Target Stack: {stack or 'python'}\n\n"
+            "Write deterministic acceptance test file(s) verifying this specification. "
+            "Use ONLY `=== FILE: relative/test/path ===` ... `=== END FILE ===`."
+        )
+        r = self.ask("verifier", prompt)
+        if r.ok and r.text:
+            parsed = build_project.parse_file_blocks(r.text)
+            if parsed:
+                return parsed, f"hive:{r.model or 'verifier'}"
+
+        if router is not None and model_name:
+            try:
+                import asyncio
+                coro = router.route(model_name, prompt, system=_VERIFIER_SYSTEM, max_tokens=1600)
+                if self._loop is not None and self._loop.is_running():
+                    fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+                    resp = fut.result(timeout=45.0)
+                else:
+                    resp = asyncio.run(coro)
+                if getattr(resp, "ok", False) and getattr(resp, "text", ""):
+                    parsed = build_project.parse_file_blocks(resp.text)
+                    if parsed:
+                        return parsed, f"router:{model_name}"
+            except Exception:
+                pass
+        return {}, "unavailable"
+
+    async def run_verified_build(
+        self,
+        router,
+        magic_root: str,
+        target_root: str,
+        goal: str,
+        model_names: list[str],
+        **kwargs,
+    ) -> dict:
+        """Execute the 5-stage deterministic adversarial verification gate through the Hive."""
+        from .. import adversarial_gate
+        return await adversarial_gate.run_adversarial_build(
+            router, magic_root, target_root, goal, model_names, **kwargs
+        )
 
 
 def build_hive(registry, *, loop=None, log=print) -> Hive:
