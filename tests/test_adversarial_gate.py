@@ -76,12 +76,14 @@ def test_locked_test_tampering_is_detected_and_rejected(tmp_path):
                 "def mul(a, b):\n    return 0\n"
                 "=== END FILE ===\n"
             )
-        # Attempt 2 implements the real function cleanly
+        # Attempt 2 implements the real function cleanly via surgical unified diff
         return (
-            "=== FILE: calc.py ===\n"
-            "def mul(a, b):\n"
-            "    return a * b\n"
-            "=== END FILE ===\n"
+            "--- a/calc.py\n"
+            "+++ b/calc.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " def mul(a, b):\n"
+            "-    return 0\n"
+            "+    return a * b\n"
         )
 
     h = hive_mod.build_hive(ModelRegistry())
@@ -155,10 +157,33 @@ def test_duplicate_error_signature_triggers_rollback_and_antispin_prompt(tmp_pat
     def builder(attempt: int, prompt: str, anti_spin: str) -> str:
         anti_spin_seen.append(anti_spin)
         prompts_seen.append(prompt)
-        if attempt in (1, 2):
-            # Identical broken implementation -> identical normalized error signature
-            return "=== FILE: adder.py ===\ndef add(a, b):\n    return a - b\n=== END FILE ===\n"
-        return "=== FILE: adder.py ===\ndef add(a, b):\n    return a + b\n=== END FILE ===\n"
+        if attempt == 1:
+            return (
+                "--- a/adder.py\n"
+                "+++ b/adder.py\n"
+                "@@ -1,2 +1,2 @@\n"
+                " def add(a, b):\n"
+                "-    return 0\n"
+                "+    return a - b\n"
+            )
+        if attempt == 2:
+            # Anchors on Attempt 1's content and fails with the identical assertion error
+            return (
+                "--- a/adder.py\n"
+                "+++ b/adder.py\n"
+                "@@ -1,2 +1,2 @@\n"
+                " def add(a, b):\n"
+                "-    return a - b\n"
+                "+    return (a - b)\n"
+            )
+        return (
+            "--- a/adder.py\n"
+            "+++ b/adder.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " def add(a, b):\n"
+            "-    return 0\n"
+            "+    return a + b\n"
+        )
 
     events: list[dict] = []
     with build_project.progress_scope(events.append):
@@ -331,7 +356,7 @@ def test_failed_run_and_self_edit_heavy_failure_leave_main_untouched(tmp_path):
             model_names=["coder"],
             retry_cap=2,
             test_proposer=lambda g, s: {"test_acc.py": "import calc\ndef test_x():\n    assert calc.fn() == 99\n"},
-            builder_fn=lambda a, p, w: "=== FILE: calc.py ===\ndef fn():\n    return 0\n=== END FILE ===\n",
+            builder_fn=lambda a, p, w: "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def fn():\n-    return 1\n+    return 0\n",
         )
     )
     assert res_fail["applied"] is False
@@ -367,7 +392,7 @@ def test_failed_run_and_self_edit_heavy_failure_leave_main_untouched(tmp_path):
             model_names=["coder"],
             retry_cap=2,
             test_proposer=lambda g, s: {"test_spec.py": "from magic_core import core\ndef test_s():\n    assert core.val() == 2\n"},
-            builder_fn=lambda a, p, w: "=== FILE: magic_core/core.py ===\ndef val():\n    return 2\n=== END FILE ===\n",
+            builder_fn=lambda a, p, w: "--- a/magic_core/core.py\n+++ b/magic_core/core.py\n@@ -1,2 +1,2 @@\n def val():\n-    return 1\n+    return 2\n",
         )
     )
     assert res_self["applied"] is False

@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import build_lessons, build_project, build_session, self_improve
+from . import build_lessons, build_project, build_session, builder_guardrails, self_improve
 
 DEFAULT_RETRY_CAP = 4
 
@@ -798,6 +798,7 @@ async def run_adversarial_build(
     _emit("WORKTREE", "Creating isolated git worktree sandbox", Path(target_abs).name)
     ws = prepare_isolated_workspace(target_abs)
     wt = ws.worktree_path
+    guard = builder_guardrails.BuilderSessionGuard(wt)
     stage_trace = ["WORKTREE"]
 
     locked_hashes: dict[str, str] = {}
@@ -874,10 +875,13 @@ async def run_adversarial_build(
             _emit("BUILDER", f"Attempt {attempt}/{cap} building in isolated worktree", inferred_stack)
             stage_trace.append("BUILDER")
 
-            # Construct Builder prompt WITHOUT modifying locked test files; include lessons + error + anti-spin warning
+            # Construct Builder prompt WITHOUT modifying locked test files; inject real worktree tree + lessons
             src_map = build_project.gather_project_source(wt)
             # Exclude locked test file contents from being rewritten; show them read-only for reference
             editable_src = {k: v for k, v in src_map.items() if k not in locked_hashes}
+            for k in editable_src:
+                guard.mark_read(k)
+            tree_listing = guard.tree_listing()
             locked_note = (
                 f"\nLOCKED ACCEPTANCE TEST(S) (READ-ONLY, DO NOT MODIFY OR DELETE: {', '.join(sorted(locked_hashes))}):\n"
                 + "\n\n".join(f"--- {k} ---\n{src_map.get(k, '')}" for k in sorted(locked_hashes))
@@ -888,9 +892,12 @@ async def run_adversarial_build(
             anti_note = f"\n\nWARNING: {anti_spin_warning}\n" if anti_spin_warning else ""
             err_note = f"\n\nPREVIOUS FAILURE OUTPUT:\n{last_err_context}\n" if last_err_context else ""
             builder_prompt = (
-                f"Goal: {goal}{lessons_note}{anti_note}{err_note}{locked_note}\n\n"
+                f"Goal: {goal}{lessons_note}{anti_note}{err_note}\n\n"
+                f"WORKTREE DIRECTORY TREE (verified real files on disk):\n{tree_listing}"
+                f"{locked_note}\n\n"
                 f"Current editable files in worktree:\n\n{build_project._format_source_dump(editable_src)}\n\n"
-                "Return COMPLETE file contents using `=== FILE: relative/path ===` ... `=== END FILE ===`. "
+                "For EXISTING files: return ONLY surgical unified diff hunks (`--- a/path`, `+++ b/path`, `@@`). "
+                "For BRAND-NEW files only: use `=== FILE: relative/path ===` ... `=== END FILE ===` inside an existing parent directory. "
                 "Never modify locked test files."
             )
 
@@ -898,13 +905,16 @@ async def run_adversarial_build(
                 patch_text = await asyncio.to_thread(builder_fn, attempt, builder_prompt, anti_spin_warning)
             else:
                 model = model_names[0] if model_names else "magic"
+                sys_p = build_project.BOOTSTRAP_SYSTEM_PROMPT if not editable_src else build_project.BUILD_SYSTEM_PROMPT
                 resp = await router.route(
-                    model, builder_prompt, system=build_project.BOOTSTRAP_SYSTEM_PROMPT, max_tokens=build_project.DIFF_MAX_TOKENS
+                    model, builder_prompt, system=sys_p, max_tokens=build_project.DIFF_MAX_TOKENS
                 )
                 patch_text = resp.text if resp.ok else ""
 
             parsed_files = build_project.parse_file_blocks(patch_text or "")
-            tamper_targets = [k for k in parsed_files if k in locked_hashes]
+            diff_entries = builder_guardrails.parse_unified_diff_per_file(patch_text or "")
+            diff_targets = [e["b_path"] for e in diff_entries]
+            tamper_targets = [k for k in list(parsed_files.keys()) + diff_targets if k in locked_hashes]
             if tamper_targets:
                 # Immediately reject Builder attempt that tries to alter locked tests
                 _emit("ROLLBACK", "Builder attempted to modify locked test file(s)", ", ".join(tamper_targets))
@@ -921,9 +931,36 @@ async def run_adversarial_build(
                 _persist(extra_compiler=last_err_context)
                 continue
 
+            # Guardrails for whole-file blocks (new files only) + unified diffs (existing files)
+            guard_err = ""
             if parsed_files:
-                written_now = build_project._safe_write_files_to_root(parsed_files, wt)
-                all_written_files.update(written_now)
+                for rel, content in parsed_files.items():
+                    fw_chk = guard.validate_full_write(rel, content, create_new=True)
+                    if not fw_chk.ok:
+                        guard_err = fw_chk.reason
+                        break
+                if not guard_err:
+                    written_now = build_project._safe_write_files_to_root(parsed_files, wt)
+                    all_written_files.update(written_now)
+
+            if not guard_err and diff_entries:
+                d_ok, d_written, d_err = builder_guardrails.apply_unified_diff_guarded(guard, patch_text or "")
+                if not d_ok:
+                    guard_err = d_err
+                else:
+                    all_written_files.update(d_written)
+
+            if guard_err:
+                _emit("ROLLBACK", "Builder guardrail rejected edit", guard_err[:120])
+                stage_trace.append("ROLLBACK")
+                revert_builder_changes(wt, pristine_tests)
+                sig = compute_error_signature("builder_guardrail", 1, "", guard_err, wt_path=wt)
+                error_signatures.append(sig)
+                attempt_history.append({"attempt": attempt, "passed": False, "guard_blocked": True, "sig": sig})
+                last_sig = sig
+                last_err_context = guard_err
+                _persist(extra_compiler=guard_err)
+                continue
 
             # Check SHA-256 tamper even if Builder ran external writes or overwrote files
             ok_lock, tampered_now = check_locked_test_integrity(wt, locked_hashes)

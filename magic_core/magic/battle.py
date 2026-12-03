@@ -1101,6 +1101,14 @@ def run_battle(task: Task, repo_path: str, model: Model,
             + prior_failure.strip()
         )
     _scout = _initial_scout(task, repo_path, toolhost)
+    if not readonly:
+        try:
+            from ..builder_guardrails import build_worktree_listing
+            _tree = build_worktree_listing(repo_path, max_entries=150)
+            if _tree:
+                opening += f"\n\nWORKTREE DIRECTORY TREE (verified real files on disk):\n{_tree}"
+        except Exception:
+            pass
     if _scout:
         opening += f"\n\nINITIAL LOCATE SCOUT (read exact target lines before editing):\n{_scout}"
         _emit("scout", "initial repo_map + symbol hits ready")

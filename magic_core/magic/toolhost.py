@@ -305,10 +305,14 @@ class ShellToolHost:
                  allowed: "tuple[str, ...] | None" = None, readonly: bool = False,
                  protect_glob: str | None = None, forged=None, forged_root=None,
                  allow_web: bool = True, delegate_model=None,
-                 exclude_tools: "tuple[str, ...] | list[str]" = ()):
+                 exclude_tools: "tuple[str, ...] | list[str]" = (),
+                 slow_study: bool = False):
         self.root = Path(root).resolve()
         self.shell_timeout = shell_timeout
         self.max_output = max_output
+        self._slow_study = bool(slow_study)
+        from ..builder_guardrails import BuilderSessionGuard
+        self._guard = BuilderSessionGuard(self.root)
         self._allow_web = allow_web and os.environ.get("MAGIC_OFFLINE") != "1"
         self._delegate_model = delegate_model
         # Forged tools (data/forged_tools) joined into THIS instance's tool
@@ -590,6 +594,13 @@ class ShellToolHost:
         body = (proc.stdout or "") + (proc.stderr or "")
         return ToolResult(proc.returncode == 0, self._clip(f"[exit {proc.returncode}]\n{body}"))
 
+    @property
+    def read_files(self) -> set[str]:
+        return self._guard.read_files
+
+    def reset_read_files(self) -> None:
+        self._guard.reset(self.root)
+
     def _t_read_file(self, args: dict) -> ToolResult:
         rel = self._val(args, "path", "file", "filename", "arg", "name")
         p = self._resolve(rel)
@@ -598,6 +609,7 @@ class ShellToolHost:
         if not p.is_file():
             return ToolResult(False, f"no such file: {rel or '(empty path)'} -- "
                               "list_dir to see what's there; give read_file a 'path'")
+        self._guard.mark_read(rel)
         return ToolResult(True, self._clip(p.read_text()))
 
     def _t_read_files(self, args: dict) -> ToolResult:
@@ -632,6 +644,7 @@ class ShellToolHost:
             except OSError as e:
                 chunks.append(f"=== {rel}: (read error: {e}) ===")
                 continue
+            self._guard.mark_read(rel)
             hdr = rel
             if start_ln >= 1:
                 all_lines = txt.splitlines()
@@ -833,6 +846,21 @@ class ShellToolHost:
                 new_text, rej = alt, ""
         if rej:
             return ToolResult(False, rej)
+        if self._slow_study:
+            import difflib
+            rb = self._guard.check_read_before_write(rel)
+            if not rb.ok:
+                return ToolResult(False, rb.reason)
+            diff_lines = list(difflib.ndiff(orig.splitlines(), new_text.splitlines()))
+            del_lines = sum(1 for ln in diff_lines if ln.startswith("- "))
+            add_lines = sum(1 for ln in diff_lines if ln.startswith("+ "))
+            chk = self._guard.validate_anchored_edit(
+                rel, orig, new_text, del_lines,
+                added_lines=add_lines,
+                allow_large_delete=bool(args.get("allow_large_delete")),
+            )
+            if not chk.ok:
+                return ToolResult(False, chk.reason)
         p.write_text(new_text)
         return self._finish_edit_result("multi_edit", rel, p, f"applied {len(spans)} edits to {rel}")
 
@@ -926,6 +954,7 @@ class ShellToolHost:
         p = self._resolve(rel)
         if p is None or not p.is_file():
             return ToolResult(False, f"no such file: {rel or '(empty path)'}")
+        self._guard.mark_read(rel)
         lines = p.read_text().splitlines()
         try:
             start = max(1, int(args.get("start", 1)))
@@ -979,6 +1008,16 @@ class ShellToolHost:
         _blk = self._check_edit_pre_hook("write_file", rel, p)
         if _blk is not None:
             return _blk
+        if self._slow_study:
+            rb = self._guard.check_read_before_write(rel)
+            if not rb.ok:
+                return ToolResult(False, rb.reason)
+            fw = self._guard.validate_full_write(
+                rel, str(args.get("text", args.get("content", args.get("body", "")))),
+                create_new=bool(args.get("create_new")),
+            )
+            if not fw.ok:
+                return ToolResult(False, fw.reason)
         has_text = any(k in args for k in ("text", "content", "body"))
         text = args.get("text", args.get("content", args.get("body", "")))
         if not rel or not has_text or not str(text).strip():
@@ -1008,10 +1047,19 @@ class ShellToolHost:
         search = args.get("search", args.get("old", args.get("find", "")))
         replace = args.get("replace", args.get("new", args.get("with", "")))
         if not p.is_file():
+            if self._slow_study:
+                pt_res, _, _ = self._guard.validate_target_path(rel, create_new=bool(args.get("create_new")))
+                if not pt_res.ok:
+                    return ToolResult(False, pt_res.reason)
             # a 7B often calls edit_file to CREATE a new file (empty search +
             # the whole body in replace). Treat that as write_file rather
             # than dead-ending it -- it's what it meant.
             if replace and not search:
+                if self._slow_study:
+                    from ..builder_guardrails import validate_local_imports
+                    imp_chk = validate_local_imports(self.root, rel, str(replace))
+                    if not imp_chk.ok:
+                        return ToolResult(False, imp_chk.reason)
                 rej = _precheck(str(p), replace)
                 if rej:
                     return ToolResult(False, f"NOT WRITTEN -- {rej}\nFix the syntax and try again.")
@@ -1019,6 +1067,10 @@ class ShellToolHost:
                 p.write_text(replace if replace.endswith("\n") else replace + "\n")
                 return self._finish_edit_result("edit_file", rel, p, f"created {rel} ({len(replace)} chars)")
             return ToolResult(False, f"no such file: {rel or '(empty path)'} (use write_file to create it)")
+        if self._slow_study:
+            rb = self._guard.check_read_before_write(rel)
+            if not rb.ok:
+                return ToolResult(False, rb.reason)
         original = p.read_text()
         if not search:
             if replace:   # empty search + real replace = prepend header/import only
@@ -1078,6 +1130,18 @@ class ShellToolHost:
                 f"({rej}). The file is UNCHANGED. Your 'replace' text must be a complete, "
                 "correctly-indented drop-in for what 'search' matched (e.g. if search is a "
                 "method header, replace is the whole method with its body).")
+        if self._slow_study:
+            import difflib
+            diff_lines = list(difflib.ndiff(original.splitlines(), updated.splitlines()))
+            del_lines = sum(1 for ln in diff_lines if ln.startswith("- "))
+            add_lines = sum(1 for ln in diff_lines if ln.startswith("+ "))
+            chk = self._guard.validate_anchored_edit(
+                rel, original, updated, del_lines,
+                added_lines=add_lines,
+                allow_large_delete=bool(args.get("allow_large_delete")),
+            )
+            if not chk.ok:
+                return ToolResult(False, chk.reason)
         p.write_text(updated)
         return self._finish_edit_result(
             "edit_file", rel, p, f"{verb} {rel} ({len(original)} -> {len(updated)} chars)"
