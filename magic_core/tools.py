@@ -47,6 +47,7 @@ class ExecContext:
     registry: ModelRegistry
     project_root: str
     history: str = ""   # rendered recent conversation, for tools that need context (web_search)
+    conversation_key: str = "default"
 
 
 @dataclass
@@ -580,6 +581,7 @@ async def _tool_build_project(args: dict[str, Any], ctx: ExecContext) -> dict[st
         ctx.router, ctx.project_root, target_root, goal, model_names,
         teacher_model=teacher_model, skip_review=True,
         consult_models=ctx.registry.consult_models(),
+        conversation_key=ctx.conversation_key,
     )
     if result.get("applied"):
         files = result.get("files_changed") or []
@@ -598,6 +600,11 @@ async def _tool_build_project(args: dict[str, Any], ctx: ExecContext) -> dict[st
         verify_note = f"\nVerify: `{v_cmd}` (exit {v_rc}, fixes={v_fixes})"
         if v_art:
             verify_note += f"\nArtifact: {v_art}"
+    if result.get("deployed"):
+        dep_target = result.get("deploy_target") or {}
+        dep_cont = dep_target.get("container") or dep_target.get("target_dir") or "target"
+        dep_status = "clean" if result.get("deploy_passed", True) else "errors detected"
+        verify_note += f"\nDeploy: `{dep_cont}` ({dep_status})"
     if result.get("applied") and result.get("committed"):
         post_dec = hooks_mod.run_post_tool("build_project", {"files": files}, root=target_root)
         fb = f"\n\n{post_dec.feedback}" if post_dec.feedback else ""

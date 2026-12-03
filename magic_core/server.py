@@ -2479,14 +2479,15 @@ def create_app(
                     if already_confirmed:
                         pending_confirmations.clear(key)
                         try:
-                            result = run_coro(
-                                loop,
-                                _in_phase(
-                                    agent_state.AgentState.TOOL_EXECUTION,
-                                    actions.execute(next_intent, router, registry, str(project_root), history=history),
-                                ),
-                                timeout=900.0,
-                            )
+                            with actions.conversation_scope(key):
+                                result = run_coro(
+                                    loop,
+                                    _in_phase(
+                                        agent_state.AgentState.TOOL_EXECUTION,
+                                        actions.execute(next_intent, router, registry, str(project_root), history=history),
+                                    ),
+                                    timeout=900.0,
+                                )
                         except job_control.JobAborted:
                             raise
                         except Exception:
@@ -2507,12 +2508,15 @@ def create_app(
             if intent_mod.is_affirmative(message):
                 pending_confirmations.clear(key)
                 try:
-                    result = run_coro(
-                        loop,
-                        _in_phase(agent_state.AgentState.TOOL_EXECUTION,
-                                  actions.execute(pending, router, registry, str(project_root), history=history)),
-                        timeout=900.0,
-                    )
+                    with actions.conversation_scope(key):
+                        result = run_coro(
+                            loop,
+                            _in_phase(
+                                agent_state.AgentState.TOOL_EXECUTION,
+                                actions.execute(pending, router, registry, str(project_root), history=history),
+                            ),
+                            timeout=900.0,
+                        )
                 except job_control.JobAborted:
                     raise
                 except Exception:
@@ -2600,6 +2604,46 @@ def create_app(
                 return _chat_reply(_pg.honest_reply(_missing_paths), "path_check", ok=True)
         except Exception:
             pass
+        from . import build_project as _bp_mod, build_session as _bs_mod
+        _active_bs = _bs_mod.get_build_session(str(project_root), key)
+        _followup_act = _bs_mod.detect_followup_action(message) if _active_bs else None
+        if _followup_act and _active_bs:
+            _primary_name = registry.primary_model_name()
+            _model_list = [_primary_name] if _primary_name else [
+                n for n in registry.names() if registry.get(n).info.kind != "persona"
+            ]
+            _teacher_name = "gemini" if registry.get("gemini") else (_model_list[0] if _model_list else "magic")
+            try:
+                f_res = run_coro(
+                    loop,
+                    _in_phase(
+                        agent_state.AgentState.TOOL_EXECUTION,
+                        _bp_mod.run_build_followup(
+                            _followup_act,
+                            router=router,
+                            magic_root=str(project_root),
+                            conversation_key=key,
+                            message=message,
+                            model_names=_model_list,
+                            teacher_model=_teacher_name,
+                        ),
+                    ),
+                    timeout=900.0,
+                )
+            except job_control.JobAborted:
+                raise
+            except Exception:
+                return _chat_reply(
+                    "That build follow-up took too long or hit an error -- try again in a moment.",
+                    f"build_{_followup_act}",
+                    ok=False,
+                )
+            return _chat_reply(
+                f_res.get("answer", "Done."),
+                f_res.get("action", f"build_{_followup_act}"),
+                bool(f_res.get("ok", True)),
+            )
+
         from . import act_mode as _act_mode
         _act_on = _act_mode.is_on(str(project_root))
         try:
@@ -2624,12 +2668,15 @@ def create_app(
 
         if not prepared.needs_confirmation:
             try:
-                result = run_coro(
-                    loop,
-                    _in_phase(agent_state.AgentState.TOOL_EXECUTION,
-                              actions.execute(prepared, router, registry, str(project_root), history=history)),
-                    timeout=900.0,
-                )
+                with actions.conversation_scope(key):
+                    result = run_coro(
+                        loop,
+                        _in_phase(
+                            agent_state.AgentState.TOOL_EXECUTION,
+                            actions.execute(prepared, router, registry, str(project_root), history=history),
+                        ),
+                        timeout=900.0,
+                    )
             except job_control.JobAborted:
                 raise
             except Exception:
@@ -2988,9 +3035,16 @@ def create_app(
                 try:
                     if _is_slash_cmd:
                         from .magic import commands as _cmds_mod
+                        from . import build_project as _bp_mod
                         _cmd_head, _ = _cmds_mod.parse(message)
                         _t_cmd0 = time.perf_counter()
-                        _emit_stream_activity({
+                        _cmd_acts: list[dict] = []
+
+                        def _emit_cmd_act(ev: dict) -> None:
+                            _cmd_acts.append(ev)
+                            _emit_stream_activity(ev)
+
+                        _emit_cmd_act({
                             "stage": "tool",
                             "label": f"Running /{_cmd_head}",
                             "detail": "",
@@ -3005,14 +3059,15 @@ def create_app(
                             thread_id=body.get("thread"),
                             loop=loop,
                         )
-                        cmd_res = run_coro(
-                            loop,
-                            _in_phase(
-                                agent_state.AgentState.TOOL_EXECUTION,
-                                _cmds_mod.dispatch(message, c_ctx),
-                            ),
-                            timeout=900.0,
-                        )
+                        with _bp_mod.progress_scope(_emit_cmd_act):
+                            cmd_res = run_coro(
+                                loop,
+                                _in_phase(
+                                    agent_state.AgentState.TOOL_EXECUTION,
+                                    _cmds_mod.dispatch(message, c_ctx),
+                                ),
+                                timeout=900.0,
+                            )
                         if _cmd_head in ("fix", "build", "raw") or cmd_res.get("action") in ("fix", "build", "raw"):
                             async def _rewarm_stream():
                                 be = getattr(registry.get("magic"), "primary", registry.get("magic"))
@@ -3038,8 +3093,8 @@ def create_app(
                             "detail": "",
                             "duration_ms": cmd_ms,
                         }
-                        _emit_stream_activity(done_ev)
-                        done_cmd["activity_summary"] = [done_ev]
+                        _emit_cmd_act(done_ev)
+                        done_cmd["activity_summary"] = list(_cmd_acts)
                         if is_reroll and cmd_ok:
                             conversation_history.drop_last(conv_key)
                         conversation_history.record(
@@ -3062,15 +3117,23 @@ def create_app(
                         return
 
                     from . import attachments as _att_mod
+                    from . import build_project as _bp_mod
                     att_prep = _att_mod.prepare_turn_attachments(
                         attachment_ids, project_root=project_root, message=message
                     )
                     hist_now = _render_stream_history()
                     action_result = None
                     action_ms = 0.0
+                    _act_progress: list[dict] = []
+
+                    def _emit_action_progress(ev: dict) -> None:
+                        _act_progress.append(ev)
+                        _emit_stream_activity(ev)
+
                     if not is_continue and not attachment_ids:
                         t0 = time.perf_counter()
-                        action_result = _handle_possible_action(message, history=hist_now, auth_key=conv_key)
+                        with _bp_mod.progress_scope(_emit_action_progress):
+                            action_result = _handle_possible_action(message, history=hist_now, auth_key=conv_key)
                         action_ms = round((time.perf_counter() - t0) * 1000, 1)
                     if action_result is not None:
                         act_name = str(action_result.get("action") or "tool")
@@ -3081,8 +3144,8 @@ def create_app(
                             "detail": "",
                             "duration_ms": action_ms,
                         }
-                        _emit_stream_activity(act_ev)
-                        action_result["activity_summary"] = [act_ev]
+                        _emit_action_progress(act_ev)
+                        action_result["activity_summary"] = list(_act_progress)
                         if is_reroll and action_result.get("ok", True):
                             conversation_history.drop_last(conv_key)
                         conversation_history.record(

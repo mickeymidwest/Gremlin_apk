@@ -229,6 +229,26 @@ async def _build(args: str, ctx: CommandContext) -> dict:
             await desktop_heavy.async_wait_for_foreground_idle()
             await vram.ensure_only(ctx.registry, keep=coder)   # two local models don't fit on 8GB
             reviewer = "gemini" if ctx.registry.get("gemini") else coder
+
+            low_args = clean_args.strip().lower()
+            if low_args in ("logs", "check logs", "redeploy") or low_args.startswith("fix"):
+                followup_act = "logs" if "logs" in low_args else ("redeploy" if low_args == "redeploy" else "fix")
+                f_res = await build_project.run_build_followup(
+                    followup_act,
+                    router=router,
+                    magic_root=str(ctx.project_root),
+                    conversation_key=ctx.conversation_key,
+                    message=clean_args,
+                    model_names=[coder],
+                    teacher_model=reviewer,
+                )
+                return {
+                    "ok": bool(f_res.get("ok", True)),
+                    "answer": f_res.get("answer") or "Done.",
+                    "build": Path(f_res.get("project_dir") or target).name,
+                    "action": f_res.get("action") or "build",
+                }
+
             if use_loop:
                 result = await build_loop.run_project_build_loop(
                     router, str(ctx.project_root), target, goal,
@@ -249,6 +269,7 @@ async def _build(args: str, ctx: CommandContext) -> dict:
                 router, str(ctx.project_root), target, goal,
                 model_names=[coder], reviewer_a=reviewer, reviewer_b=reviewer,
                 teacher_model=reviewer, use_build_loop=False,
+                conversation_key=ctx.conversation_key,
             )
             return {"ok": bool(result.get("applied") or result.get("ok", True)),
                     "answer": (result.get("answer") or result.get("summary")

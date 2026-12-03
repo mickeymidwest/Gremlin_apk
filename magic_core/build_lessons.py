@@ -1,0 +1,99 @@
+"""Stack lessons registry backed by `lessons.md`.
+
+Detects relevant stacks from a build goal or target workspace files and injects
+the matching lessons into builder/fixer prompts.
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Optional
+
+_SECTION_RE = re.compile(r"^##\s+\[([^\]]+)\]\s*(.*?)\s*$", re.MULTILINE)
+
+
+def detect_stacks(goal: str = "", root: Optional[str] = None) -> list[str]:
+    """Infer matching stack tags (e.g. `jellyfin`, `dotnet`, `docker`, `python`)."""
+    tags: list[str] = []
+    hay = (goal or "").lower()
+
+    def _add(tag: str) -> None:
+        if tag not in tags:
+            tags.append(tag)
+
+    if any(k in hay for k in ("jellyfin", "emby", "ihaswebpages", "baseplugin", "linkedalternateversions")):
+        _add("jellyfin")
+        _add("dotnet")
+    if any(k in hay for k in ("dotnet", "c#", "csharp", ".csproj", "aspnet", "net9", "net8")):
+        _add("dotnet")
+    if any(k in hay for k in ("docker", "compose", "container", "dockerfile", "unarr", "robofuse")):
+        _add("docker")
+
+    if root:
+        rp = Path(root)
+        if rp.is_dir():
+            for p in rp.rglob("*"):
+                if not p.is_file():
+                    continue
+                parts_low = {part.lower() for part in p.parts}
+                if parts_low & {".git", "bin", "obj", "node_modules", "venv", ".venv"}:
+                    continue
+                name_low = p.name.lower()
+                if name_low.endswith(".csproj") or name_low.endswith(".cs") or name_low.endswith(".sln"):
+                    _add("dotnet")
+                    try:
+                        txt = p.read_text(errors="ignore")[:8000].lower()
+                        if "jellyfin" in txt or "mediabrowser" in txt:
+                            _add("jellyfin")
+                    except OSError:
+                        pass
+                elif name_low == "dockerfile" or name_low.startswith("docker-compose") or name_low == "compose.yaml":
+                    _add("docker")
+
+    return tags
+
+
+def load_stack_lessons(
+    magic_root: str,
+    goal: str = "",
+    root: Optional[str] = None,
+    *,
+    max_chars: int = 2600,
+) -> str:
+    """Read `<magic_root>/lessons.md` and return matching stack guidance, or ''."""
+    stacks = set(detect_stacks(goal, root))
+    if not stacks:
+        return ""
+
+    candidates = [
+        Path(magic_root) / "lessons.md",
+        Path(__file__).resolve().parent.parent / "lessons.md",
+    ]
+    lessons_path = next((p for p in candidates if p.is_file()), None)
+    if lessons_path is None:
+        return ""
+
+    try:
+        raw = lessons_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+    matches = list(_SECTION_RE.finditer(raw))
+    if not matches:
+        return ""
+
+    selected: list[str] = []
+    for idx, m in enumerate(matches):
+        sec_tags = {t.strip().lower() for t in m.group(1).split(",") if t.strip()}
+        if not (sec_tags & stacks or "general" in sec_tags):
+            continue
+        start = m.start()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
+        block = raw[start:end].strip()
+        if block:
+            selected.append(block)
+
+    if not selected:
+        return ""
+    combined = "\n\n".join(selected)
+    return combined[:max_chars].strip()

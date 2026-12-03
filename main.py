@@ -945,6 +945,11 @@ async def cmd_build(
     v_rc = result.get("verify_exit_code")
     v_art = result.get("artifact_path")
     v_fixes = int(result.get("fix_attempts") or 0)
+    dep_target = result.get("deploy_target") or {}
+    dep_note = ""
+    if result.get("deployed"):
+        dep_cont = dep_target.get("container") or dep_target.get("target_dir") or "target"
+        dep_note = f"Deploy: {dep_cont} -> {'clean' if result.get('deploy_passed', True) else 'ERROR'}"
     if result.get("applied") and result.get("committed"):
         print(f"Built in {target_root} -- {result['commit_message']}")
         print(f"Files: {result['files_changed']}")
@@ -952,6 +957,8 @@ async def cmd_build(
             print(f"Verify: {v_cmd} -> exit {v_rc} (fixes={v_fixes})")
         if v_art:
             print(f"Artifact: {v_art}")
+        if dep_note:
+            print(dep_note)
         return True
     elif result.get("applied"):
         print(f"Written but NOT committed -- {result.get('warning')}")
@@ -959,11 +966,15 @@ async def cmd_build(
             print(f"Verify: {v_cmd} -> exit {v_rc} (fixes={v_fixes})")
         if v_art:
             print(f"Artifact: {v_art}")
+        if dep_note:
+            print(dep_note)
         return True
     else:
         print(f"NOT built: {result.get('reason')}")
         if v_cmd and v_cmd != "(none)":
             print(f"Verify: {v_cmd} -> exit {v_rc} (fixes={v_fixes})")
+        if dep_note:
+            print(dep_note)
         return False
 
 

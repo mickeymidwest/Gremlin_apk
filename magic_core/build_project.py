@@ -34,6 +34,8 @@ repeated requests can surface as skill candidates, not just one-off tricks.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import json
 import os
 import re
@@ -43,13 +45,52 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Iterator, Optional
 
+from . import build_lessons, build_session
 from . import learning_log as consult_mod
 from . import review as review_mod
 from .router import Router
 from .sandbox import SecureExecutionSandbox
 from .self_improve import _run, apply_patch, check_patch_applies
+
+_BUILD_PROGRESS_SINK: contextvars.ContextVar[Optional[Callable[[dict], None]]] = contextvars.ContextVar(
+    "_BUILD_PROGRESS_SINK", default=None
+)
+
+
+@contextlib.contextmanager
+def progress_scope(callback: Optional[Callable[[dict], None]]) -> Iterator[None]:
+    """Bind a stream-progress callback for the duration of a build/deploy run."""
+    tok = _BUILD_PROGRESS_SINK.set(callback)
+    try:
+        yield
+    finally:
+        _BUILD_PROGRESS_SINK.reset(tok)
+
+
+def _emit_progress(stage: str, label: str, detail: str = "") -> None:
+    cb = _BUILD_PROGRESS_SINK.get()
+    if cb is None:
+        return
+    try:
+        cb({"stage": stage, "label": label, "detail": detail, "duration_ms": 0.0})
+    except Exception:
+        pass
+
+
+def _default_magic_root(magic_root: Optional[str] = None) -> str:
+    return str(magic_root or Path(__file__).resolve().parent.parent)
+
+
+def _stack_lessons_note(root: str, goal: str, magic_root: Optional[str] = None) -> str:
+    try:
+        text = build_lessons.load_stack_lessons(_default_magic_root(magic_root), goal=goal, root=root)
+        if text:
+            return f"\n\n{text}"
+    except Exception:
+        pass
+    return ""
 
 BUILD_SYSTEM_PROMPT = (
     "You are a coding assistant extending an EXISTING project inside a specific folder, "
@@ -349,7 +390,8 @@ async def propose_project_patch(
         if docs_context
         else ""
     )
-    prompt = f"Goal: {goal}{docs_note}\n\nCurrent contents of the project folder:\n\n{source_dump}"
+    lessons_note = _stack_lessons_note(root, goal)
+    prompt = f"Goal: {goal}{lessons_note}{docs_note}\n\nCurrent contents of the project folder:\n\n{source_dump}"
 
     if len(model_names) == 1:
         result = await router.route(model_names[0], prompt, system=system, max_tokens=DIFF_MAX_TOKENS)
@@ -420,7 +462,8 @@ async def propose_with_retry_and_teacher(
         if docs_context
         else ""
     )
-    prompt = f"Goal: {goal}{docs_note}\n\nCurrent contents of the project folder:\n\n{source_dump}"
+    lessons_note = _stack_lessons_note(root, goal)
+    prompt = f"Goal: {goal}{lessons_note}{docs_note}\n\nCurrent contents of the project folder:\n\n{source_dump}"
     result = await router.route(teacher_model, prompt, system=teacher_system, max_tokens=DIFF_MAX_TOKENS)
     teacher_patch = result.text if result.ok else ""
 
@@ -645,19 +688,301 @@ def _run_subprocess(cmd: list[str], cwd: str, timeout: int, extra_env: Optional[
         return 127, "", str(e)
 
 
+_RUNTIME_LOG_ERROR_RE = re.compile(
+    r"(?:\b(?:ERR|FTL)\b|Exception|BadImageFormatException|Malfunctioned)",
+    re.IGNORECASE,
+)
+
+
+def _is_valid_runtime_dll(path: Path, root_path: Optional[Path] = None) -> bool:
+    """Reject reference/intermediate assemblies in obj/ or ref/ directories."""
+    try:
+        rel_parts = [x.lower() for x in (path.relative_to(root_path).parts if root_path else path.parts)]
+    except ValueError:
+        rel_parts = [x.lower() for x in path.parts]
+    if "obj" in rel_parts or "ref" in rel_parts or ".git" in rel_parts:
+        return False
+    return "bin" in rel_parts
+
+
 def _find_dotnet_artifact(root_path: Path, csprojs: list[Path]) -> Optional[str]:
     stems = {p.stem.lower() for p in csprojs}
     dlls = [
         p for p in sorted(root_path.rglob("*.dll"))
-        if "bin" in p.parts and "obj" not in p.parts and ".git" not in p.parts
+        if _is_valid_runtime_dll(p, root_path)
     ]
     for p in dlls:
         if "release" in [x.lower() for x in p.parts] and p.stem.lower() in stems:
             return str(p)
     for p in dlls:
+        if "release" in [x.lower() for x in p.parts]:
+            return str(p)
+    for p in dlls:
         if p.stem.lower() in stems:
             return str(p)
     return str(dlls[0]) if dlls else None
+
+
+def select_dotnet_artifact(root: str) -> Optional[str]:
+    """Select the compiled .NET runtime DLL in `root`, strictly excluding obj/ and ref/."""
+    root_path = Path(root)
+    if not root_path.is_dir():
+        return None
+    csprojs = [
+        p for p in sorted(root_path.rglob("*.csproj"))
+        if not any(part in _SKIP_DIRS for part in p.relative_to(root_path).parts)
+    ]
+    return _find_dotnet_artifact(root_path, csprojs)
+
+
+def _workspace_search_roots(magic_root: Optional[str]) -> list[Path]:
+    roots: list[Path] = []
+    if magic_root:
+        cfg = Path(magic_root) / "data" / "workspace_roots.json"
+        if cfg.is_file():
+            try:
+                data = json.loads(cfg.read_text(encoding="utf-8", errors="ignore"))
+                for raw in data.get("roots") or []:
+                    p = Path(str(raw)).expanduser()
+                    if p.is_dir():
+                        roots.append(p)
+            except Exception:
+                pass
+    default_stack = Path.home() / "robofuse-stack"
+    if default_stack.is_dir() and default_stack not in roots:
+        roots.append(default_stack)
+    return roots
+
+
+def _looks_like_jellyfin_plugin(root_path: Path, goal: str = "") -> bool:
+    if "jellyfin" in (goal or "").lower() and any(root_path.rglob("*.csproj")):
+        return True
+    for p in root_path.rglob("*.csproj"):
+        try:
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            if "Jellyfin." in txt or "MediaBrowser." in txt:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _find_jellyfin_plugin_dir(root_path: Path, magic_root: Optional[str]) -> Optional[Path]:
+    csprojs = sorted(root_path.rglob("*.csproj"))
+    candidates = {root_path.name.lower()}
+    for c in csprojs:
+        candidates.add(c.stem.lower())
+        candidates.add(c.stem.split(".")[-1].lower())
+    candidates.add(root_path.name.lower().replace("jellyfin-", ""))
+
+    for ws_root in _workspace_search_roots(magic_root):
+        for rel in ("config/jellyfin/plugins", "jellyfin/plugins", "plugins"):
+            pdir = ws_root / rel
+            if not pdir.is_dir():
+                continue
+            for sub in sorted(pdir.iterdir()):
+                if not sub.is_dir():
+                    continue
+                sub_low = sub.name.lower()
+                if any(cand and (cand == sub_low or sub_low in cand or cand in sub_low) for cand in candidates):
+                    return sub
+    return None
+
+
+def detect_deploy_target(
+    root: str,
+    goal: str = "",
+    magic_root: Optional[str] = None,
+) -> Optional[dict]:
+    """Detect deployment config from `.magic-deploy.json` or Jellyfin plugin mounts."""
+    root_path = Path(root)
+    cfg_path = root_path / ".magic-deploy.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(cfg, dict) and (cfg.get("container") or cfg.get("target_dir")):
+                out = dict(cfg)
+                out.setdefault("wait_seconds", 9.0)
+                return out
+        except Exception:
+            pass
+
+    if root_path.is_dir() and _looks_like_jellyfin_plugin(root_path, goal):
+        plugin_dir = _find_jellyfin_plugin_dir(root_path, magic_root)
+        if plugin_dir is not None:
+            return {
+                "type": "jellyfin_plugin",
+                "container": "jellyfin",
+                "target_dir": str(plugin_dir),
+                "clear_meta_json": True,
+                "wait_seconds": 9.0,
+            }
+    return None
+
+
+def scan_docker_logs(container: str, *, tail: int = 80, timeout: int = 20) -> dict:
+    """Read `docker logs --tail N <container>` and check for runtime errors."""
+    cmd = ["docker", "logs", "--tail", str(tail), container]
+    rc, out, err = _run_subprocess(cmd, os.getcwd(), timeout=timeout)
+    combined = "\n".join(part for part in (out.strip(), err.strip()) if part).strip()
+    if rc != 0:
+        return {
+            "command": f"docker logs --tail {tail} {container}",
+            "exit_code": rc,
+            "passed": False,
+            "error_lines": [combined or f"docker logs failed with exit {rc}"],
+            "log_output": combined[-3000:],
+        }
+    lines = combined.splitlines()
+    error_lines = [ln for ln in lines if _RUNTIME_LOG_ERROR_RE.search(ln)]
+    return {
+        "command": f"docker logs --tail {tail} {container}",
+        "exit_code": 0,
+        "passed": len(error_lines) == 0,
+        "error_lines": error_lines,
+        "log_output": "\n".join(lines[-80:])[-3000:],
+    }
+
+
+def deploy_and_verify(
+    target_root: str,
+    artifact_path: Optional[str],
+    deploy_cfg: dict,
+    *,
+    tail: int = 80,
+) -> dict:
+    """Copy verified runtime artifact to target mount, restart Docker container, wait, and check logs."""
+    root_path = Path(target_root)
+    selected: Optional[Path] = Path(artifact_path) if artifact_path else None
+    if selected is None or not selected.is_file() or (selected.suffix.lower() == ".dll" and not _is_valid_runtime_dll(selected, root_path)):
+        fallback = select_dotnet_artifact(target_root)
+        selected = Path(fallback) if fallback else None
+
+    if selected is None or not selected.is_file():
+        return {
+            "deployed": False,
+            "passed": False,
+            "command": "deploy_artifact",
+            "exit_code": 1,
+            "error_lines": ["No valid runtime artifact found (obj/ and ref/ paths are excluded)."],
+            "log_output": "",
+            "artifact_path": None,
+            "target_dir": deploy_cfg.get("target_dir"),
+            "container": deploy_cfg.get("container"),
+            "removed_meta_json": False,
+        }
+
+    if selected.suffix.lower() == ".dll" and not _is_valid_runtime_dll(selected, root_path):
+        return {
+            "deployed": False,
+            "passed": False,
+            "command": "deploy_artifact",
+            "exit_code": 1,
+            "error_lines": [f"Refusing non-runtime assembly path: {selected}"],
+            "log_output": "",
+            "artifact_path": str(selected),
+            "target_dir": deploy_cfg.get("target_dir"),
+            "container": deploy_cfg.get("container"),
+            "removed_meta_json": False,
+        }
+
+    target_dir_raw = str(deploy_cfg.get("target_dir") or "").strip()
+    removed_meta = False
+    copied_to: Optional[str] = None
+    if target_dir_raw:
+        target_dir = Path(target_dir_raw)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        dest = target_dir / selected.name
+        shutil.copy2(selected, dest)
+        copied_to = str(dest)
+        clear_meta = bool(deploy_cfg.get("clear_meta_json") or deploy_cfg.get("type") == "jellyfin_plugin")
+        if clear_meta:
+            meta_file = target_dir / "meta.json"
+            if meta_file.is_file():
+                meta_file.unlink()
+                removed_meta = True
+
+    container = str(deploy_cfg.get("container") or "").strip()
+    if not container:
+        return {
+            "deployed": True,
+            "passed": True,
+            "command": f"copy -> {copied_to or target_dir_raw}",
+            "exit_code": 0,
+            "error_lines": [],
+            "log_output": "",
+            "artifact_path": str(selected),
+            "copied_to": copied_to,
+            "target_dir": target_dir_raw or None,
+            "container": None,
+            "removed_meta_json": removed_meta,
+        }
+
+    rc, r_out, r_err = _run_subprocess(["docker", "restart", container], target_root, timeout=45)
+    if rc != 0:
+        msg = (r_err or r_out or f"docker restart {container} failed ({rc})").strip()
+        return {
+            "deployed": True,
+            "passed": False,
+            "command": f"docker restart {container}",
+            "exit_code": rc,
+            "error_lines": [msg],
+            "log_output": msg,
+            "artifact_path": str(selected),
+            "copied_to": copied_to,
+            "target_dir": target_dir_raw or None,
+            "container": container,
+            "removed_meta_json": removed_meta,
+        }
+
+    wait_s = float(deploy_cfg.get("wait_seconds", 9.0) or 0.0)
+    if wait_s > 0:
+        time.sleep(wait_s)
+
+    logs = scan_docker_logs(container, tail=tail)
+    return {
+        "deployed": True,
+        "passed": bool(logs.get("passed")),
+        "command": logs.get("command", f"docker logs --tail {tail} {container}"),
+        "exit_code": int(logs.get("exit_code", 0)),
+        "error_lines": list(logs.get("error_lines") or []),
+        "log_output": str(logs.get("log_output") or ""),
+        "artifact_path": str(selected),
+        "copied_to": copied_to,
+        "target_dir": target_dir_raw or None,
+        "container": container,
+        "removed_meta_json": removed_meta,
+    }
+
+
+def _verify_and_deploy(
+    root: str,
+    written: Optional[list[str]],
+    deploy_cfg: Optional[dict],
+) -> dict:
+    """Run compile/test verification, then deploy + runtime log verification if configured."""
+    _emit_progress("build", "Compiling and verifying project", Path(root).name)
+    verify = verify_project(root, written)
+    if not verify.get("passed") or not deploy_cfg:
+        return verify
+    label_target = deploy_cfg.get("container") or deploy_cfg.get("target_dir") or "target"
+    _emit_progress("deploy", f"Deploying & verifying {label_target}", str(verify.get("artifact") or ""))
+    deploy_res = deploy_and_verify(root, verify.get("artifact"), deploy_cfg)
+    verify = dict(verify)
+    verify["deploy"] = deploy_res
+    if deploy_res.get("artifact_path"):
+        verify["artifact"] = deploy_res["artifact_path"]
+    if not deploy_res.get("passed", True):
+        err_lines = "\n".join(deploy_res.get("error_lines") or []).strip()
+        verify["passed"] = False
+        verify["phase"] = "runtime"
+        verify["command"] = deploy_res.get("command") or verify.get("command")
+        verify["exit_code"] = int(deploy_res.get("exit_code") or 1)
+        verify["stderr"] = err_lines or deploy_res.get("log_output") or "runtime verification failed"
+        verify["stdout"] = deploy_res.get("log_output") or ""
+    else:
+        verify["phase"] = "runtime_ok"
+    return verify
 
 
 def verify_project(
@@ -845,6 +1170,131 @@ async def _complete_truncated_patch(
     return current
 
 
+async def _run_fix_loop(
+    *,
+    router: Router,
+    magic_root: str,
+    target_root: str,
+    goal: str,
+    model_names: list[str],
+    teacher_model: str,
+    applied_by: str,
+    result: dict,
+    verify: dict,
+    effective_deploy: Optional[dict],
+    fallback_patch: str = "",
+) -> tuple[dict, int, str]:
+    """Shared self-fix loop for compile/test and Docker/runtime verification failures."""
+    fix_attempts = 0
+    last_compiler_out = ""
+    while not verify.get("passed", True) and fix_attempts < _MAX_BUILD_FIX_RETRIES and router is not None:
+        fix_attempts += 1
+        phase = verify.get("phase") or "build"
+        _emit_progress(
+            "build",
+            f"Fixing {phase} failure (attempt {fix_attempts}/{_MAX_BUILD_FIX_RETRIES})",
+            str(verify.get("command") or ""),
+        )
+        err_text = (verify.get("stderr") or "") + ("\n" + verify.get("stdout") if verify.get("stdout") else "")
+        err_clip = err_text.strip()[-4000:]
+        if phase != "runtime":
+            last_compiler_out = err_clip
+        src_map = gather_project_source(target_root)
+        if not src_map and fallback_patch:
+            src_map = parse_file_blocks(fallback_patch)
+        source_dump = _format_source_dump(src_map)
+        lessons_note = _stack_lessons_note(target_root, goal, magic_root=magic_root)
+        phase_hint = (
+            "Runtime/Docker startup log verification reported errors after deployment:\n"
+            if phase == "runtime"
+            else f"Build/check command `{verify.get('command')}` failed with exit code {verify.get('exit_code')}:\n"
+        )
+        fix_prompt = (
+            f"Goal: {goal}{lessons_note}\n\n"
+            f"{phase_hint}{err_clip}\n\n"
+            f"Current files in {target_root}:\n\n{source_dump}\n\n"
+            "Fix ALL compiler/test/runtime errors and return the COMPLETE corrected file(s) using "
+            "`=== FILE: relative/path ===` ... `=== END FILE ===`."
+        )
+        fixer_model = model_names[0] if (fix_attempts <= 2 or not teacher_model) and model_names else teacher_model
+        fix_res = await router.route(
+            fixer_model, fix_prompt, system=BOOTSTRAP_REVISE_SYSTEM_PROMPT, max_tokens=DIFF_MAX_TOKENS,
+        )
+        if (not fix_res.ok or not (fix_res.text or "").strip()) and teacher_model and teacher_model != fixer_model:
+            fix_res = await router.route(
+                teacher_model, fix_prompt, system=BOOTSTRAP_REVISE_SYSTEM_PROMPT, max_tokens=DIFF_MAX_TOKENS,
+            )
+        if not fix_res.ok or not (fix_res.text or "").strip():
+            break
+        patched_text = await _complete_truncated_patch(
+            router, model_names, goal, fix_res.text, teacher_model,
+        )
+        if find_truncated_file_blocks(patched_text):
+            continue
+        patched_files = parse_file_blocks(patched_text)
+        if not patched_files:
+            continue
+        if not Path(target_root, ".git").exists():
+            _run(["git", "init"], target_root)
+            _run(["git", "config", "user.email", "magic@localhost"], target_root)
+            _run(["git", "config", "user.name", "Magic"], target_root)
+        merged_files = dict(src_map)
+        merged_files.update(patched_files)
+        written_now = _safe_write_files_to_root(merged_files, target_root)
+        if not written_now:
+            continue
+        result["files_changed"] = sorted(set(result.get("files_changed") or []) | set(written_now))
+        verify = await asyncio.to_thread(_verify_and_deploy, target_root, result["files_changed"], effective_deploy)
+        if verify.get("passed"):
+            _run(["git", "add", "-A"], target_root)
+            cmsg = result.get("commit_message") or f"build ({applied_by}): {goal}"
+            commit = _run(["git", "commit", "-m", cmsg], target_root)
+            result["applied"] = True
+            result["committed"] = (commit.returncode == 0) or bool(result.get("committed"))
+            result["commit_message"] = cmsg
+            result.pop("reason", None)
+            break
+    return verify, fix_attempts, last_compiler_out
+
+
+def _record_session_safe(
+    magic_root: str,
+    conversation_key: Optional[str],
+    *,
+    project_dir: str,
+    goal: str = "",
+    result: Optional[dict] = None,
+    verify: Optional[dict] = None,
+    effective_deploy: Optional[dict] = None,
+    model_names: Optional[list[str]] = None,
+    last_compiler_out: str = "",
+) -> None:
+    res = result or {}
+    ver = verify or {}
+    dep = ver.get("deploy") or {}
+    deploy_summary = ""
+    if dep:
+        deploy_summary = (
+            f"container={dep.get('container')} target={dep.get('target_dir')} passed={dep.get('passed')}"
+        )
+    try:
+        build_session.record_build_session(
+            magic_root,
+            conversation_key or "default",
+            project_dir=project_dir,
+            goal=goal,
+            files_modified=res.get("files_changed") or [],
+            last_compiler_output=last_compiler_out or (res.get("verify_output") or "" if ver.get("phase") != "runtime" else ""),
+            last_deploy_output=deploy_summary,
+            last_log_output=str(dep.get("log_output") or res.get("log_output") or res.get("deploy_error") or ""),
+            artifact_path=res.get("artifact_path") or dep.get("artifact_path"),
+            deploy_target=effective_deploy,
+            model_names=model_names,
+        )
+    except Exception:
+        pass
+
+
 async def run_build(
     router: Router,
     magic_root: str,
@@ -861,6 +1311,8 @@ async def run_build(
     used_teacher: bool = False,
     skip_review: bool = False,
     use_build_loop: Optional[bool] = None,
+    deploy_target: Optional[dict] = None,
+    conversation_key: Optional[str] = None,
 ) -> dict:
     """Same propose -> two-reviewer gate -> apply pipeline as
     self_improve.run_self_edit, retargeted at an arbitrary new project
@@ -982,21 +1434,26 @@ async def run_build(
     result["review_history"] = review_history
     result["used_teacher"] = used_teacher
 
-    # Real compile/test + self-fix loop (skipped cleanly when tests mock write_new_files
-    # and no actual files exist on disk in target_root).
+    # Real compile/test + runtime deploy/log verify + self-fix loop
+    # (skipped cleanly when tests mock write_new_files and no files exist on disk).
     fix_attempts = 0
     verify: dict = {"command": "(none)", "exit_code": 0, "passed": True, "stdout": "", "stderr": "", "artifact": None}
     has_disk_files = any(
         p.is_file() and not any(part in _SKIP_DIRS for part in p.relative_to(Path(target_root)).parts)
         for p in Path(target_root).rglob("*")
     ) if Path(target_root).is_dir() else False
+    effective_deploy = (
+        deploy_target
+        if deploy_target is not None
+        else (detect_deploy_target(target_root, goal=goal, magic_root=magic_root) if has_disk_files else None)
+    )
 
     if result.get("applied") and has_disk_files:
-        verify = await asyncio.to_thread(verify_project, target_root, result.get("files_changed"))
-    elif not result.get("applied") and bootstrap and router is not None:
-        # e.g. write_new_files reverted due to syntax/test failure -- capture error for repair
+        verify = await asyncio.to_thread(_verify_and_deploy, target_root, result.get("files_changed"), effective_deploy)
+    elif not result.get("applied") and (bootstrap or has_disk_files) and router is not None:
+        # e.g. write_new_files/apply_patch failed -- capture error for repair loop
         verify = {
-            "command": "py_compile / pytest",
+            "command": "py_compile / pytest" if bootstrap else "apply_patch",
             "exit_code": 1,
             "passed": False,
             "stdout": "",
@@ -1004,67 +1461,32 @@ async def run_build(
             "artifact": None,
         }
 
-    while not verify.get("passed", True) and fix_attempts < _MAX_BUILD_FIX_RETRIES and router is not None:
-        fix_attempts += 1
-        err_text = (verify.get("stderr") or "") + ("\n" + verify.get("stdout") if verify.get("stdout") else "")
-        err_clip = err_text.strip()[-4000:]
-        src_map = gather_project_source(target_root)
-        if not src_map and bootstrap:
-            src_map = parse_file_blocks(outcome.patch)
-        source_dump = _format_source_dump(src_map)
-        fix_prompt = (
-            f"Goal: {goal}\n\n"
-            f"Build/check command `{verify.get('command')}` failed with exit code {verify.get('exit_code')}:\n"
-            f"{err_clip}\n\n"
-            f"Current files in {target_root}:\n\n{source_dump}\n\n"
-            "Fix ALL compiler/test errors and return the COMPLETE corrected file(s) using "
-            "`=== FILE: relative/path ===` ... `=== END FILE ===`."
-        )
-        fixer_model = model_names[0] if (fix_attempts <= 2 or not teacher_model) and model_names else teacher_model
-        fix_res = await router.route(
-            fixer_model, fix_prompt, system=BOOTSTRAP_REVISE_SYSTEM_PROMPT, max_tokens=DIFF_MAX_TOKENS,
-        )
-        if (not fix_res.ok or not (fix_res.text or "").strip()) and teacher_model and teacher_model != fixer_model:
-            fix_res = await router.route(
-                teacher_model, fix_prompt, system=BOOTSTRAP_REVISE_SYSTEM_PROMPT, max_tokens=DIFF_MAX_TOKENS,
-            )
-        if not fix_res.ok or not (fix_res.text or "").strip():
-            break
-        patched_text = await _complete_truncated_patch(
-            router, model_names, goal, fix_res.text, teacher_model,
-        )
-        if find_truncated_file_blocks(patched_text):
-            continue
-        patched_files = parse_file_blocks(patched_text)
-        if not patched_files:
-            continue
-        if not Path(target_root, ".git").exists():
-            _run(["git", "init"], target_root)
-            _run(["git", "config", "user.email", "magic@localhost"], target_root)
-            _run(["git", "config", "user.name", "Magic"], target_root)
-        merged_files = dict(src_map)
-        merged_files.update(patched_files)
-        written_now = _safe_write_files_to_root(merged_files, target_root)
-        if not written_now:
-            continue
-        result["files_changed"] = sorted(set(result.get("files_changed") or []) | set(written_now))
-        verify = await asyncio.to_thread(verify_project, target_root, result["files_changed"])
-        if verify.get("passed"):
-            _run(["git", "add", "-A"], target_root)
-            cmsg = result.get("commit_message") or f"build ({applied_by}): {goal}"
-            commit = _run(["git", "commit", "-m", cmsg], target_root)
-            result["applied"] = True
-            result["committed"] = (commit.returncode == 0) or bool(result.get("committed"))
-            result["commit_message"] = cmsg
-            result.pop("reason", None)
-            break
+    verify, fix_attempts, last_compiler_out = await _run_fix_loop(
+        router=router,
+        magic_root=magic_root,
+        target_root=target_root,
+        goal=goal,
+        model_names=model_names,
+        teacher_model=teacher_model,
+        applied_by=applied_by,
+        result=result,
+        verify=verify,
+        effective_deploy=effective_deploy,
+        fallback_patch=outcome.patch if bootstrap else "",
+    )
 
+    deploy_res = verify.get("deploy") or {}
     result["verify_command"] = verify.get("command", "(none)")
     result["verify_exit_code"] = verify.get("exit_code", 0)
     result["verify_passed"] = bool(verify.get("passed", True))
-    result["artifact_path"] = verify.get("artifact")
+    result["artifact_path"] = verify.get("artifact") or deploy_res.get("artifact_path")
     result["fix_attempts"] = fix_attempts
     result["verify_output"] = ((verify.get("stderr") or "") + "\n" + (verify.get("stdout") or "")).strip()[:1500]
+    result["deploy_target"] = effective_deploy
+    result["deployed"] = bool(deploy_res.get("deployed", False))
+    result["deploy_passed"] = bool(deploy_res.get("passed", True)) if deploy_res else True
+    result["log_output"] = str(deploy_res.get("log_output") or "")
+    result["deploy_error"] = "\n".join(deploy_res.get("error_lines") or []).strip()
 
     if not result["verify_passed"]:
         result["applied"] = False
@@ -1072,6 +1494,19 @@ async def run_build(
             f"build verification failed after {fix_attempts} fix attempt(s) "
             f"(`{result['verify_command']}` exited {result['verify_exit_code']}):\n"
             f"{result['verify_output']}"
+        )
+
+    if has_disk_files or result.get("files_changed") or deploy_res:
+        _record_session_safe(
+            magic_root,
+            conversation_key,
+            project_dir=target_root,
+            goal=goal,
+            result=result,
+            verify=verify,
+            effective_deploy=effective_deploy,
+            model_names=model_names,
+            last_compiler_out=last_compiler_out,
         )
 
     if result.get("applied") and result.get("committed"):
@@ -1088,3 +1523,210 @@ async def run_build(
             _log_teacher_assist(magic_root, goal, teacher_model, outcome.patch)
 
     return result
+
+
+async def run_build_followup(
+    action: str,
+    *,
+    router: Router,
+    magic_root: str,
+    conversation_key: str = "default",
+    message: str = "",
+    model_names: Optional[list[str]] = None,
+    teacher_model: str = "gemini",
+) -> dict:
+    """Execute app-first follow-up actions (`redeploy`, `logs`, `fix`) on the active build session."""
+    sess = build_session.get_build_session(magic_root, conversation_key)
+    if not sess:
+        return {
+            "ok": False,
+            "action": f"build_{action}",
+            "answer": "No active build session found. Start a build first.",
+        }
+
+    project_dir = str(sess.get("project_dir") or "").strip()
+    if not project_dir or not Path(project_dir).is_dir():
+        return {
+            "ok": False,
+            "action": f"build_{action}",
+            "answer": f"Active project folder no longer exists: {project_dir}",
+        }
+
+    deploy_cfg = sess.get("deploy_target") or detect_deploy_target(
+        project_dir, goal=sess.get("goal") or "", magic_root=magic_root
+    )
+    sess_models = list(model_names or sess.get("model_names") or [])
+
+    if action == "logs":
+        container = str((deploy_cfg or {}).get("container") or "").strip()
+        if not container:
+            last_log = str(sess.get("last_log_output") or sess.get("last_compiler_output") or "").strip()
+            if last_log:
+                return {
+                    "ok": True,
+                    "action": "build_logs",
+                    "project_dir": project_dir,
+                    "answer": f"Last recorded build/runtime output for `{Path(project_dir).name}`:\n{last_log}",
+                }
+            return {
+                "ok": False,
+                "action": "build_logs",
+                "project_dir": project_dir,
+                "answer": f"No Docker container configured or detected for `{project_dir}`.",
+            }
+        _emit_progress("deploy", f"Checking docker logs for {container}", project_dir)
+        logs = await asyncio.to_thread(scan_docker_logs, container, tail=80)
+        build_session.record_build_session(
+            magic_root,
+            conversation_key,
+            project_dir=project_dir,
+            last_log_output=logs.get("log_output") or "",
+            deploy_target=deploy_cfg,
+        )
+        errs = logs.get("error_lines") or []
+        status = "clean (no runtime errors detected)" if logs.get("passed") else f"{len(errs)} error line(s) detected"
+        body = "\n".join(errs[:15]) if errs else (logs.get("log_output") or "(no recent log output)")
+        return {
+            "ok": bool(logs.get("passed")),
+            "action": "build_logs",
+            "project_dir": project_dir,
+            "container": container,
+            "error_lines": errs,
+            "log_output": logs.get("log_output") or "",
+            "answer": f"Logs for `{container}` ({status}):\n{body[:2500]}",
+        }
+
+    if action == "redeploy":
+        if not deploy_cfg:
+            return {
+                "ok": False,
+                "action": "build_redeploy",
+                "project_dir": project_dir,
+                "answer": f"No deploy target configured or detected for `{project_dir}`.",
+            }
+        _emit_progress("deploy", f"Redeploying {Path(project_dir).name}", str(deploy_cfg.get("container") or ""))
+        artifact = sess.get("artifact_path")
+        if not artifact or not Path(artifact).is_file() or (
+            Path(artifact).suffix.lower() == ".dll" and not _is_valid_runtime_dll(Path(artifact), Path(project_dir))
+        ):
+            artifact = select_dotnet_artifact(project_dir)
+        if not artifact:
+            v = await asyncio.to_thread(verify_project, project_dir, sess.get("files_modified"))
+            if not v.get("passed"):
+                return {
+                    "ok": False,
+                    "action": "build_redeploy",
+                    "project_dir": project_dir,
+                    "answer": f"Rebuild before redeploy failed:\n{(v.get('stderr') or v.get('stdout') or '')[:2000]}",
+                }
+            artifact = v.get("artifact")
+        dep = await asyncio.to_thread(deploy_and_verify, project_dir, artifact, deploy_cfg)
+        build_session.record_build_session(
+            magic_root,
+            conversation_key,
+            project_dir=project_dir,
+            last_deploy_output=f"container={dep.get('container')} target={dep.get('target_dir')} passed={dep.get('passed')}",
+            last_log_output=dep.get("log_output") or "",
+            artifact_path=dep.get("artifact_path"),
+            deploy_target=deploy_cfg,
+        )
+        if dep.get("passed"):
+            meta_note = " (cleared stale meta.json)" if dep.get("removed_meta_json") else ""
+            return {
+                "ok": True,
+                "action": "build_redeploy",
+                "project_dir": project_dir,
+                "deploy": dep,
+                "answer": (
+                    f"Redeployed `{Path(dep.get('artifact_path') or '').name}`"
+                    f" -> `{dep.get('target_dir') or dep.get('container')}`{meta_note}; "
+                    f"container `{dep.get('container')}` logs are clean."
+                ),
+            }
+        err_txt = "\n".join(dep.get("error_lines") or []) or dep.get("log_output") or "deploy failed"
+        return {
+            "ok": False,
+            "action": "build_redeploy",
+            "project_dir": project_dir,
+            "deploy": dep,
+            "answer": f"Redeploy hit runtime errors in `{dep.get('container')}`:\n{err_txt[:2500]}",
+        }
+
+    if action == "fix":
+        if not sess_models:
+            return {
+                "ok": False,
+                "action": "build_fix",
+                "project_dir": project_dir,
+                "answer": "No coding model is configured to run a fix pass.",
+            }
+        live_logs = ""
+        if deploy_cfg and deploy_cfg.get("container"):
+            scan = await asyncio.to_thread(scan_docker_logs, str(deploy_cfg["container"]), tail=80)
+            if scan.get("error_lines") or scan.get("log_output"):
+                live_logs = "\n".join(scan.get("error_lines") or []) or str(scan.get("log_output") or "")
+        diag = "\n\n".join(
+            part for part in (
+                f"User follow-up request: {message.strip()}" if message.strip() else "",
+                f"Compiler output:\n{sess.get('last_compiler_output')}" if sess.get("last_compiler_output") else "",
+                f"Runtime/Docker logs:\n{live_logs or sess.get('last_log_output')}" if (live_logs or sess.get("last_log_output")) else "",
+            )
+            if part
+        )
+        goal = str(sess.get("goal") or Path(project_dir).name)
+        is_runtime = bool(live_logs or (deploy_cfg and sess.get("last_log_output") and not sess.get("last_compiler_output")))
+        init_verify = {
+            "command": f"docker logs --tail 80 {deploy_cfg.get('container')}" if (is_runtime and deploy_cfg) else "followup_fix",
+            "exit_code": 1,
+            "passed": False,
+            "phase": "runtime" if is_runtime else "build",
+            "stderr": diag or message.strip() or "Fix requested",
+            "stdout": "",
+            "artifact": sess.get("artifact_path"),
+        }
+        fix_result: dict = {"applied": False, "files_changed": list(sess.get("files_modified") or [])}
+        verify, fix_attempts, last_compiler_out = await _run_fix_loop(
+            router=router,
+            magic_root=magic_root,
+            target_root=project_dir,
+            goal=goal,
+            model_names=sess_models,
+            teacher_model=teacher_model,
+            applied_by=",".join(sess_models) + " (followup fix)",
+            result=fix_result,
+            verify=init_verify,
+            effective_deploy=deploy_cfg,
+        )
+        dep = verify.get("deploy") or {}
+        fix_result["verify_output"] = ((verify.get("stderr") or "") + "\n" + (verify.get("stdout") or "")).strip()[:1500]
+        fix_result["artifact_path"] = verify.get("artifact") or dep.get("artifact_path") or sess.get("artifact_path")
+        _record_session_safe(
+            magic_root,
+            conversation_key,
+            project_dir=project_dir,
+            goal=goal,
+            result=fix_result,
+            verify=verify,
+            effective_deploy=deploy_cfg,
+            model_names=sess_models,
+            last_compiler_out=last_compiler_out,
+        )
+        if verify.get("passed"):
+            dep_note = f"; deployed to `{deploy_cfg.get('container')}` cleanly" if dep.get("deployed") else ""
+            return {
+                "ok": True,
+                "action": "build_fix",
+                "project_dir": project_dir,
+                "answer": (
+                    f"Fixed `{Path(project_dir).name}` (attempts={fix_attempts})"
+                    f"{dep_note}.\nFiles: {fix_result.get('files_changed')}"
+                ),
+            }
+        return {
+            "ok": False,
+            "action": "build_fix",
+            "project_dir": project_dir,
+            "answer": f"Couldn't finish the fix in `{Path(project_dir).name}`:\n{fix_result.get('verify_output')}",
+        }
+
+    return {"ok": False, "action": "build_followup", "answer": f"Unknown follow-up action: {action}"}

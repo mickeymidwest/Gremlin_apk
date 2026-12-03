@@ -17,7 +17,23 @@ about what runs or how carefully it's gated has changed.
 """
 from __future__ import annotations
 
-from typing import Any, Optional
+import contextlib
+import contextvars
+from typing import Any, Iterator, Optional
+
+_CONVERSATION_KEY: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "_ACTIONS_CONVERSATION_KEY", default="default"
+)
+
+
+@contextlib.contextmanager
+def conversation_scope(key: Optional[str]) -> Iterator[None]:
+    """Bind the active conversation key for action execution without altering call signatures."""
+    tok = _CONVERSATION_KEY.set(str(key or "default").strip() or "default")
+    try:
+        yield
+    finally:
+        _CONVERSATION_KEY.reset(tok)
 
 from . import intent as intent_mod
 from . import mutation_log
@@ -42,6 +58,7 @@ async def execute(
     registry: ModelRegistry,
     project_root: str,
     history: str = "",
+    conversation_key: Optional[str] = None,
 ) -> dict[str, Any]:
     """Run an already-confirmed intent.
 
@@ -52,7 +69,14 @@ async def execute(
     tool = tools.REGISTRY.get(intent.action)
     if tool is None:
         return {"answer": "", "action": "chat", "ok": True}
-    ctx = tools.ExecContext(router=router, registry=registry, project_root=project_root, history=history)
+    conv_key = str(conversation_key or _CONVERSATION_KEY.get() or "default")
+    ctx = tools.ExecContext(
+        router=router,
+        registry=registry,
+        project_root=project_root,
+        history=history,
+        conversation_key=conv_key,
+    )
     _check_fn = getattr(tool, "check_fn", None)
     if _check_fn is not None:
         try:
