@@ -955,15 +955,560 @@ def deploy_and_verify(
     }
 
 
+def _walk_project_files(root_path: Path, *, suffix: str = "") -> list[Path]:
+    return [
+        p for p in sorted(root_path.rglob(f"*{suffix}" if suffix else "*"))
+        if p.is_file() and not any(part in _SKIP_DIRS for part in p.relative_to(root_path).parts)
+    ]
+
+
+def detect_project_stack(root: str) -> str:
+    """Detect primary language/build stack for `root` (`dotnet`, `go`, `rust`, `cpp`, `c`, `node`, `python`)."""
+    root_path = Path(root)
+    if not root_path.is_dir():
+        return "unknown"
+    files = _walk_project_files(root_path)
+    names_low = {p.name.lower() for p in files}
+    exts_low = {p.suffix.lower() for p in files}
+
+    if ".csproj" in exts_low:
+        return "dotnet"
+    if "go.mod" in names_low or ".go" in exts_low:
+        return "go"
+    if "cargo.toml" in names_low or ".rs" in exts_low:
+        return "rust"
+    if "cmakelists.txt" in names_low or "makefile" in names_low or (exts_low & {".c", ".cpp", ".cc", ".cxx"}):
+        if exts_low & {".cpp", ".cc", ".cxx", ".hpp"}:
+            return "cpp"
+        return "c"
+    if (root_path / "package.json").is_file():
+        return "node"
+    if (
+        ".py" in exts_low
+        or "pyproject.toml" in names_low
+        or "requirements.txt" in names_low
+    ):
+        return "python"
+    return "unknown"
+
+
+def _verify_dotnet(root_path: Path, csprojs: list[Path], timeout: int) -> dict:
+    dotnet_bin = shutil.which("dotnet")
+    cmd_str = "dotnet build -c Release"
+    rc, out, err = (-1, "", "dotnet not found")
+    if dotnet_bin:
+        rc, out, err = _run_subprocess([dotnet_bin, "build", "-c", "Release"], str(root_path), timeout)
+    combined = f"{out}\n{err}"
+    needs_docker = (
+        not dotnet_bin
+        or (
+            rc != 0
+            and any(tok in combined for tok in ("NETSDK1045", "was not found", "No .NET SDKs were found"))
+        )
+    )
+    if needs_docker and shutil.which("docker"):
+        docker_cmd = [
+            "docker", "run", "--rm",
+            "-v", f"{root_path}:/src", "-w", "/src",
+            "mcr.microsoft.com/dotnet/sdk:9.0",
+            "dotnet", "build", "-c", "Release",
+        ]
+        cmd_str = " ".join(shlex.quote(c) for c in docker_cmd)
+        rc, out, err = _run_subprocess(docker_cmd, str(root_path), max(timeout, 240))
+    artifact = _find_dotnet_artifact(root_path, csprojs) if rc == 0 else None
+    return {
+        "stack": "dotnet",
+        "command": cmd_str,
+        "exit_code": rc,
+        "passed": rc == 0,
+        "stdout": out,
+        "stderr": err,
+        "artifact": artifact,
+    }
+
+
+def _verify_go(root_path: Path, timeout: int) -> dict:
+    go_bin = shutil.which("go")
+    if not go_bin:
+        return {
+            "stack": "go",
+            "command": "go build ./... && go test ./...",
+            "exit_code": 127,
+            "passed": False,
+            "stdout": "",
+            "stderr": "go not installed",
+            "artifact": None,
+        }
+    rc_b, out_b, err_b = _run_subprocess([go_bin, "build", "./..."], str(root_path), timeout)
+    outs = [out_b] if out_b else []
+    errs = [err_b] if err_b else []
+    if rc_b != 0:
+        return {
+            "stack": "go",
+            "command": "go build ./... && go test ./...",
+            "exit_code": rc_b,
+            "passed": False,
+            "stdout": "\n".join(outs),
+            "stderr": "\n".join(errs),
+            "artifact": None,
+        }
+    rc_t, out_t, err_t = _run_subprocess([go_bin, "test", "./..."], str(root_path), timeout)
+    if out_t:
+        outs.append(out_t)
+    if err_t:
+        errs.append(err_t)
+    return {
+        "stack": "go",
+        "command": "go build ./... && go test ./...",
+        "exit_code": rc_t,
+        "passed": rc_t == 0,
+        "stdout": "\n".join(outs),
+        "stderr": "\n".join(errs),
+        "artifact": str(root_path) if rc_t == 0 else None,
+    }
+
+
+def _verify_rust(root_path: Path, timeout: int) -> dict:
+    cargo_bin = shutil.which("cargo")
+    if not cargo_bin:
+        return {
+            "stack": "rust",
+            "command": "cargo build && cargo test",
+            "exit_code": 127,
+            "passed": False,
+            "stdout": "",
+            "stderr": "cargo not installed",
+            "artifact": None,
+        }
+    rc_b, out_b, err_b = _run_subprocess([cargo_bin, "build"], str(root_path), max(timeout, 240))
+    outs = [out_b] if out_b else []
+    errs = [err_b] if err_b else []
+    if rc_b != 0:
+        return {
+            "stack": "rust",
+            "command": "cargo build && cargo test",
+            "exit_code": rc_b,
+            "passed": False,
+            "stdout": "\n".join(outs),
+            "stderr": "\n".join(errs),
+            "artifact": None,
+        }
+    rc_t, out_t, err_t = _run_subprocess([cargo_bin, "test"], str(root_path), max(timeout, 240))
+    if out_t:
+        outs.append(out_t)
+    if err_t:
+        errs.append(err_t)
+    target_dir = root_path / "target" / "debug"
+    return {
+        "stack": "rust",
+        "command": "cargo build && cargo test",
+        "exit_code": rc_t,
+        "passed": rc_t == 0,
+        "stdout": "\n".join(outs),
+        "stderr": "\n".join(errs),
+        "artifact": str(target_dir) if (rc_t == 0 and target_dir.is_dir()) else (str(root_path) if rc_t == 0 else None),
+    }
+
+
+def _find_built_test_binary(search_dirs: list[Path]) -> Optional[Path]:
+    candidates: list[Path] = []
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*")):
+            if not p.is_file() or ".git" in p.parts:
+                continue
+            if os.access(p, os.X_OK) and not p.suffix:
+                candidates.append(p)
+    for p in candidates:
+        if "test" in p.name.lower():
+            return p
+    return candidates[0] if candidates else None
+
+
+def _verify_c_cpp(root_path: Path, stack: str, timeout: int) -> dict:
+    outs: list[str] = []
+    errs: list[str] = []
+    run_timeout = min(timeout, 20)
+
+    if (root_path / "CMakeLists.txt").is_file():
+        cmake_bin = shutil.which("cmake")
+        if not cmake_bin:
+            return {
+                "stack": stack,
+                "command": "cmake -S . -B build && cmake --build build",
+                "exit_code": 127,
+                "passed": False,
+                "stdout": "",
+                "stderr": "cmake not installed",
+                "artifact": None,
+            }
+        rc_cfg, out_c, err_c = _run_subprocess([cmake_bin, "-S", ".", "-B", "build"], str(root_path), timeout)
+        if out_c:
+            outs.append(out_c)
+        if err_c:
+            errs.append(err_c)
+        if rc_cfg != 0:
+            return {
+                "stack": stack,
+                "command": "cmake -S . -B build && cmake --build build",
+                "exit_code": rc_cfg,
+                "passed": False,
+                "stdout": "\n".join(outs),
+                "stderr": "\n".join(errs),
+                "artifact": None,
+            }
+        rc_b, out_b, err_b = _run_subprocess([cmake_bin, "--build", "build"], str(root_path), timeout)
+        if out_b:
+            outs.append(out_b)
+        if err_b:
+            errs.append(err_b)
+        if rc_b != 0:
+            return {
+                "stack": stack,
+                "command": "cmake --build build",
+                "exit_code": rc_b,
+                "passed": False,
+                "stdout": "\n".join(outs),
+                "stderr": "\n".join(errs),
+                "artifact": None,
+            }
+        build_dir = root_path / "build"
+        ctest_bin = shutil.which("ctest")
+        if (build_dir / "CTestTestfile.cmake").is_file() and ctest_bin:
+            rc_t, out_t, err_t = _run_subprocess(
+                [ctest_bin, "--test-dir", "build", "--output-on-failure"], str(root_path), run_timeout
+            )
+            if out_t:
+                outs.append(out_t)
+            if err_t:
+                errs.append(err_t)
+            return {
+                "stack": stack,
+                "command": "cmake --build build && ctest --test-dir build",
+                "exit_code": rc_t,
+                "passed": rc_t == 0,
+                "stdout": "\n".join(outs),
+                "stderr": "\n".join(errs),
+                "artifact": str(build_dir) if rc_t == 0 else None,
+            }
+        test_bin = _find_built_test_binary([build_dir])
+        if test_bin:
+            rc_r, out_r, err_r = _run_subprocess([str(test_bin)], str(root_path), run_timeout)
+            if out_r:
+                outs.append(out_r)
+            if err_r:
+                errs.append(err_r)
+            return {
+                "stack": stack,
+                "command": f"cmake --build build && {test_bin.name}",
+                "exit_code": rc_r,
+                "passed": rc_r == 0,
+                "stdout": "\n".join(outs),
+                "stderr": "\n".join(errs),
+                "artifact": str(test_bin) if rc_r == 0 else None,
+            }
+        return {
+            "stack": stack,
+            "command": "cmake -S . -B build && cmake --build build",
+            "exit_code": 0,
+            "passed": True,
+            "stdout": "\n".join(outs),
+            "stderr": "\n".join(errs),
+            "artifact": str(build_dir),
+        }
+
+    makefile = (root_path / "Makefile") if (root_path / "Makefile").is_file() else (root_path / "makefile")
+    if makefile.is_file():
+        make_bin = shutil.which("make")
+        if not make_bin:
+            return {
+                "stack": stack,
+                "command": "make",
+                "exit_code": 127,
+                "passed": False,
+                "stdout": "",
+                "stderr": "make not installed",
+                "artifact": None,
+            }
+        rc_m, out_m, err_m = _run_subprocess([make_bin], str(root_path), timeout)
+        if out_m:
+            outs.append(out_m)
+        if err_m:
+            errs.append(err_m)
+        if rc_m != 0:
+            return {
+                "stack": stack,
+                "command": "make",
+                "exit_code": rc_m,
+                "passed": False,
+                "stdout": "\n".join(outs),
+                "stderr": "\n".join(errs),
+                "artifact": None,
+            }
+        rc_dry, _, _ = _run_subprocess([make_bin, "-n", "test"], str(root_path), 10)
+        if rc_dry == 0:
+            rc_t, out_t, err_t = _run_subprocess([make_bin, "test"], str(root_path), run_timeout)
+            if out_t:
+                outs.append(out_t)
+            if err_t:
+                errs.append(err_t)
+            return {
+                "stack": stack,
+                "command": "make && make test",
+                "exit_code": rc_t,
+                "passed": rc_t == 0,
+                "stdout": "\n".join(outs),
+                "stderr": "\n".join(errs),
+                "artifact": str(root_path) if rc_t == 0 else None,
+            }
+        test_bin = _find_built_test_binary([root_path, root_path / "build"])
+        if test_bin:
+            rc_r, out_r, err_r = _run_subprocess([str(test_bin)], str(root_path), run_timeout)
+            if out_r:
+                outs.append(out_r)
+            if err_r:
+                errs.append(err_r)
+            return {
+                "stack": stack,
+                "command": f"make && ./{test_bin.relative_to(root_path)}",
+                "exit_code": rc_r,
+                "passed": rc_r == 0,
+                "stdout": "\n".join(outs),
+                "stderr": "\n".join(errs),
+                "artifact": str(test_bin) if rc_r == 0 else None,
+            }
+        return {
+            "stack": stack,
+            "command": "make",
+            "exit_code": 0,
+            "passed": True,
+            "stdout": "\n".join(outs),
+            "stderr": "\n".join(errs),
+            "artifact": str(root_path),
+        }
+
+    # Direct gcc / g++ build + test binary execution
+    cpp_srcs = [p for suf in (".cpp", ".cc", ".cxx") for p in _walk_project_files(root_path, suffix=suf)]
+    c_srcs = _walk_project_files(root_path, suffix=".c")
+    srcs = cpp_srcs + c_srcs
+    compiler_name = "g++" if cpp_srcs else "gcc"
+    compiler_bin = shutil.which(compiler_name) or shutil.which("clang++" if cpp_srcs else "clang")
+    if not compiler_bin:
+        return {
+            "stack": stack,
+            "command": f"{compiler_name} ...",
+            "exit_code": 127,
+            "passed": False,
+            "stdout": "",
+            "stderr": f"{compiler_name} not installed",
+            "artifact": None,
+        }
+    out_dir = root_path / "build"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bin_path = out_dir / "test_runner"
+    rel_srcs = [str(p.relative_to(root_path)) for p in srcs]
+    compile_cmd = [compiler_bin, "-Wall", "-Wextra", *rel_srcs, "-o", str(bin_path)]
+    cmd_label = f"{Path(compiler_bin).name} {' '.join(rel_srcs)} -o build/test_runner && ./build/test_runner"
+    rc_c, out_c, err_c = _run_subprocess(compile_cmd, str(root_path), timeout)
+    if out_c:
+        outs.append(out_c)
+    if err_c:
+        errs.append(err_c)
+    if rc_c != 0:
+        return {
+            "stack": stack,
+            "command": cmd_label,
+            "exit_code": rc_c,
+            "passed": False,
+            "stdout": "\n".join(outs),
+            "stderr": "\n".join(errs),
+            "artifact": None,
+        }
+    rc_r, out_r, err_r = _run_subprocess([str(bin_path)], str(root_path), run_timeout)
+    if out_r:
+        outs.append(out_r)
+    if err_r:
+        errs.append(err_r)
+    return {
+        "stack": stack,
+        "command": cmd_label,
+        "exit_code": rc_r,
+        "passed": rc_r == 0,
+        "stdout": "\n".join(outs),
+        "stderr": "\n".join(errs),
+        "artifact": str(bin_path) if rc_r == 0 else None,
+    }
+
+
+def _verify_node(root_path: Path, timeout: int) -> Optional[dict]:
+    pkg_json = root_path / "package.json"
+    if not pkg_json.is_file():
+        return None
+    try:
+        pkg_data = json.loads(pkg_json.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        pkg_data = {}
+    scripts = pkg_data.get("scripts") if isinstance(pkg_data, dict) else None
+    if not (isinstance(scripts, dict) and scripts.get("build")):
+        return None
+    npm_bin = shutil.which("npm")
+    if not npm_bin:
+        return {
+            "stack": "node",
+            "command": "npm run build",
+            "exit_code": 127,
+            "passed": False,
+            "stdout": "",
+            "stderr": "npm not installed",
+            "artifact": None,
+        }
+    rc, out, err = _run_subprocess([npm_bin, "run", "build"], str(root_path), timeout)
+    artifact = None
+    if rc == 0:
+        for sub in ("dist", "build"):
+            if (root_path / sub).is_dir():
+                artifact = str(root_path / sub)
+                break
+    return {
+        "stack": "node",
+        "command": "npm run build",
+        "exit_code": rc,
+        "passed": rc == 0,
+        "stdout": out,
+        "stderr": err,
+        "artifact": artifact,
+    }
+
+
+def _verify_python(root_path: Path, py_files: list[Path], timeout: int) -> dict:
+    rel_pys = [str(p.relative_to(root_path)) for p in py_files]
+    out_all: list[str] = []
+    err_all: list[str] = []
+    cmd_parts: list[str] = []
+
+    if rel_pys:
+        py_cmd = [sys.executable, "-m", "py_compile", *rel_pys]
+        cmd_parts.append(f"{Path(sys.executable).name} -m py_compile ({len(rel_pys)} file(s))")
+        rc, out, err = _run_subprocess(py_cmd, str(root_path), timeout)
+        if out:
+            out_all.append(out)
+        if err:
+            err_all.append(err)
+        if rc != 0:
+            return {
+                "stack": "python",
+                "command": " && ".join(cmd_parts),
+                "exit_code": rc,
+                "passed": False,
+                "stdout": "\n".join(out_all),
+                "stderr": "\n".join(err_all),
+                "artifact": None,
+            }
+
+        ruff_bin = shutil.which("ruff")
+        if ruff_bin:
+            rc_rf, out_rf, err_rf = _run_subprocess(
+                [ruff_bin, "check", "--select", "E9,F63,F7,F82", *rel_pys],
+                str(root_path),
+                min(timeout, 30),
+            )
+            cmd_parts.append("ruff check")
+            if out_rf:
+                out_all.append(out_rf)
+            if err_rf:
+                err_all.append(err_rf)
+            if rc_rf != 0:
+                return {
+                    "stack": "python",
+                    "command": " && ".join(cmd_parts),
+                    "exit_code": rc_rf,
+                    "passed": False,
+                    "stdout": "\n".join(out_all),
+                    "stderr": "\n".join(err_all),
+                    "artifact": None,
+                }
+
+    test_files = [
+        p for p in py_files
+        if p.name.startswith("test_") or p.name.endswith("_test.py") or "tests" in p.relative_to(root_path).parts
+    ]
+    if test_files:
+        pytest_cmd = [sys.executable, "-m", "pytest", "-q"]
+        cmd_parts.append("pytest -q")
+        rc, out, err = _run_subprocess(pytest_cmd, str(root_path), timeout, extra_env={"PYTHONPATH": str(root_path)})
+        if out:
+            out_all.append(out)
+        if err:
+            err_all.append(err)
+        return {
+            "stack": "python",
+            "command": " && ".join(cmd_parts),
+            "exit_code": rc,
+            "passed": rc == 0,
+            "stdout": "\n".join(out_all),
+            "stderr": "\n".join(err_all),
+            "artifact": str(root_path) if rc == 0 else None,
+        }
+
+    # Smoke-run an explicit `__main__` entrypoint when no pytest files exist
+    entry_candidates = [
+        p for p in py_files
+        if p.name in ("main.py", "app.py", "__main__.py") or len(py_files) == 1
+    ]
+    for ep in entry_candidates:
+        try:
+            txt = ep.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if 'if __name__ == "__main__"' in txt or "if __name__ == '__main__'" in txt:
+            rel_ep = str(ep.relative_to(root_path))
+            cmd_parts.append(f"{Path(sys.executable).name} {rel_ep}")
+            rc, out, err = _run_subprocess(
+                [sys.executable, rel_ep], str(root_path), min(timeout, 10), extra_env={"PYTHONPATH": str(root_path)}
+            )
+            if out:
+                out_all.append(out)
+            if err:
+                err_all.append(err)
+            return {
+                "stack": "python",
+                "command": " && ".join(cmd_parts),
+                "exit_code": rc,
+                "passed": rc == 0,
+                "stdout": "\n".join(out_all),
+                "stderr": "\n".join(err_all),
+                "artifact": str(root_path) if rc == 0 else None,
+            }
+
+    return {
+        "stack": "python",
+        "command": " && ".join(cmd_parts) if cmd_parts else "(none)",
+        "exit_code": 0,
+        "passed": True,
+        "stdout": "\n".join(out_all),
+        "stderr": "\n".join(err_all),
+        "artifact": str(root_path),
+    }
+
+
 def _verify_and_deploy(
     root: str,
     written: Optional[list[str]],
     deploy_cfg: Optional[dict],
 ) -> dict:
-    """Run compile/test verification, then deploy + runtime log verification if configured."""
-    _emit_progress("build", "Compiling and verifying project", Path(root).name)
+    """Run stack-aware compile/test verification, then deploy + runtime log verification if configured."""
+    stack = detect_project_stack(root)
+    _emit_progress("verify", f"Verifying {stack} build & tests", Path(root).name)
     verify = verify_project(root, written)
-    if not verify.get("passed") or not deploy_cfg:
+    if not verify.get("passed"):
+        _emit_progress(
+            "verify",
+            f"{verify.get('stack') or stack} verification failed (exit {verify.get('exit_code')})",
+            str(verify.get("command") or ""),
+        )
+        return verify
+    if not deploy_cfg:
         return verify
     label_target = deploy_cfg.get("container") or deploy_cfg.get("target_dir") or "target"
     _emit_progress("deploy", f"Deploying & verifying {label_target}", str(verify.get("artifact") or ""))
@@ -980,6 +1525,7 @@ def _verify_and_deploy(
         verify["exit_code"] = int(deploy_res.get("exit_code") or 1)
         verify["stderr"] = err_lines or deploy_res.get("log_output") or "runtime verification failed"
         verify["stdout"] = deploy_res.get("log_output") or ""
+        _emit_progress("deploy", f"{label_target} runtime logs reported errors", str(verify["command"]))
     else:
         verify["phase"] = "runtime_ok"
     return verify
@@ -991,142 +1537,57 @@ def verify_project(
     *,
     timeout: int = 180,
 ) -> dict:
-    """Auto-detect project type in `root` and run its real build/test command.
+    """Auto-detect project stack in `root` and run real build + test verification.
 
-    Returns {command, exit_code, passed, stdout, stderr, artifact}.
+    Returns {stack, command, exit_code, passed, stdout, stderr, artifact}.
     """
     root_path = Path(root).resolve()
     if not root_path.is_dir():
-        return {"command": "(none)", "exit_code": 0, "passed": True, "stdout": "", "stderr": "", "artifact": None}
-
-    def _walk(suffix: str) -> list[Path]:
-        return [
-            p for p in sorted(root_path.rglob(f"*{suffix}"))
-            if p.is_file() and not any(part in _SKIP_DIRS for part in p.relative_to(root_path).parts)
-        ]
-
-    csprojs = _walk(".csproj")
-    if csprojs:
-        dotnet_bin = shutil.which("dotnet")
-        cmd_str = "dotnet build -c Release"
-        rc, out, err = (-1, "", "dotnet not found")
-        if dotnet_bin:
-            rc, out, err = _run_subprocess([dotnet_bin, "build", "-c", "Release"], str(root_path), timeout)
-        combined = f"{out}\n{err}"
-        needs_docker = (
-            not dotnet_bin
-            or (
-                rc != 0
-                and any(tok in combined for tok in ("NETSDK1045", "was not found", "No .NET SDKs were found"))
-            )
-        )
-        if needs_docker and shutil.which("docker"):
-            docker_cmd = [
-                "docker", "run", "--rm",
-                "-v", f"{root_path}:/src", "-w", "/src",
-                "mcr.microsoft.com/dotnet/sdk:9.0",
-                "dotnet", "build", "-c", "Release",
-            ]
-            cmd_str = " ".join(shlex.quote(c) for c in docker_cmd)
-            rc, out, err = _run_subprocess(docker_cmd, str(root_path), max(timeout, 240))
-        artifact = _find_dotnet_artifact(root_path, csprojs) if rc == 0 else None
         return {
-            "command": cmd_str,
-            "exit_code": rc,
-            "passed": rc == 0,
-            "stdout": out,
-            "stderr": err,
-            "artifact": artifact,
-        }
-
-    pkg_json = root_path / "package.json"
-    if pkg_json.is_file():
-        try:
-            pkg_data = json.loads(pkg_json.read_text(encoding="utf-8", errors="ignore"))
-        except Exception:
-            pkg_data = {}
-        scripts = pkg_data.get("scripts") if isinstance(pkg_data, dict) else None
-        if isinstance(scripts, dict) and scripts.get("build"):
-            npm_bin = shutil.which("npm")
-            if not npm_bin:
-                return {
-                    "command": "npm run build",
-                    "exit_code": 127,
-                    "passed": False,
-                    "stdout": "",
-                    "stderr": "npm not installed",
-                    "artifact": None,
-                }
-            rc, out, err = _run_subprocess([npm_bin, "run", "build"], str(root_path), timeout)
-            artifact = None
-            if rc == 0:
-                for sub in ("dist", "build"):
-                    if (root_path / sub).is_dir():
-                        artifact = str(root_path / sub)
-                        break
-            return {
-                "command": "npm run build",
-                "exit_code": rc,
-                "passed": rc == 0,
-                "stdout": out,
-                "stderr": err,
-                "artifact": artifact,
-            }
-
-    py_files = _walk(".py")
-    if py_files or (root_path / "pyproject.toml").is_file():
-        rel_pys = [str(p.relative_to(root_path)) for p in py_files]
-        out_all: list[str] = []
-        err_all: list[str] = []
-        cmd_parts: list[str] = []
-        if rel_pys:
-            py_cmd = [sys.executable, "-m", "py_compile", *rel_pys]
-            cmd_parts.append(f"{Path(sys.executable).name} -m py_compile ({len(rel_pys)} file(s))")
-            rc, out, err = _run_subprocess(py_cmd, str(root_path), timeout)
-            if out:
-                out_all.append(out)
-            if err:
-                err_all.append(err)
-            if rc != 0:
-                return {
-                    "command": " && ".join(cmd_parts),
-                    "exit_code": rc,
-                    "passed": False,
-                    "stdout": "\n".join(out_all),
-                    "stderr": "\n".join(err_all),
-                    "artifact": None,
-                }
-        test_files = [
-            p for p in py_files
-            if p.name.startswith("test_") or p.name.endswith("_test.py") or "tests" in p.relative_to(root_path).parts
-        ]
-        if test_files:
-            pytest_cmd = [sys.executable, "-m", "pytest", "-q"]
-            cmd_parts.append("pytest -q")
-            extra_env = {"PYTHONPATH": str(root_path)}
-            rc, out, err = _run_subprocess(pytest_cmd, str(root_path), timeout, extra_env=extra_env)
-            if out:
-                out_all.append(out)
-            if err:
-                err_all.append(err)
-            return {
-                "command": " && ".join(cmd_parts),
-                "exit_code": rc,
-                "passed": rc == 0,
-                "stdout": "\n".join(out_all),
-                "stderr": "\n".join(err_all),
-                "artifact": str(root_path) if rc == 0 else None,
-            }
-        return {
-            "command": " && ".join(cmd_parts) if cmd_parts else "(none)",
+            "stack": "unknown",
+            "command": "(none)",
             "exit_code": 0,
             "passed": True,
-            "stdout": "\n".join(out_all),
-            "stderr": "\n".join(err_all),
-            "artifact": str(root_path),
+            "stdout": "",
+            "stderr": "",
+            "artifact": None,
         }
 
-    return {"command": "(none)", "exit_code": 0, "passed": True, "stdout": "", "stderr": "", "artifact": None}
+    csprojs = _walk_project_files(root_path, suffix=".csproj")
+    if csprojs:
+        return _verify_dotnet(root_path, csprojs, timeout)
+
+    if (root_path / "go.mod").is_file() or _walk_project_files(root_path, suffix=".go"):
+        return _verify_go(root_path, timeout)
+
+    if (root_path / "Cargo.toml").is_file() or _walk_project_files(root_path, suffix=".rs"):
+        return _verify_rust(root_path, timeout)
+
+    stack = detect_project_stack(str(root_path))
+    if stack in ("c", "cpp"):
+        return _verify_c_cpp(root_path, stack, timeout)
+
+    node_res = _verify_node(root_path, timeout)
+    if node_res is not None:
+        return node_res
+
+    py_files = _walk_project_files(root_path, suffix=".py")
+    if (
+        py_files
+        or (root_path / "pyproject.toml").is_file()
+        or (root_path / "requirements.txt").is_file()
+    ):
+        return _verify_python(root_path, py_files, timeout)
+
+    return {
+        "stack": "unknown",
+        "command": "(none)",
+        "exit_code": 0,
+        "passed": True,
+        "stdout": "",
+        "stderr": "",
+        "artifact": None,
+    }
 
 
 async def _complete_truncated_patch(
@@ -1283,6 +1744,7 @@ def _record_session_safe(
             conversation_key or "default",
             project_dir=project_dir,
             goal=goal,
+            stack=str(ver.get("stack") or detect_project_stack(project_dir)),
             files_modified=res.get("files_changed") or [],
             last_compiler_output=last_compiler_out or (res.get("verify_output") or "" if ver.get("phase") != "runtime" else ""),
             last_deploy_output=deploy_summary,
@@ -1337,6 +1799,13 @@ async def run_build(
     When True, the proposed patch is applied directly with no reviewer
     calls at all (not even a rubber-stamp) -- faster, and doesn't burn
     a review round on something mickey's fine deciding himself."""
+    from . import self_improve as _si_mod
+    if _si_mod.is_magic_self_repo(target_root) and _si_mod.current_branch(target_root) == "main":
+        return {
+            "applied": False,
+            "reason": "refusing to modify Magic repo directly on branch 'main' -- use self-edit on an isolated git branch or worktree",
+        }
+
     from . import build_loop
     loop_on = build_loop.enabled() if use_build_loop is None else bool(use_build_loop)
     if loop_on and patch is None:
@@ -1476,6 +1945,7 @@ async def run_build(
     )
 
     deploy_res = verify.get("deploy") or {}
+    result["verify_stack"] = verify.get("stack") or (detect_project_stack(target_root) if has_disk_files else "unknown")
     result["verify_command"] = verify.get("command", "(none)")
     result["verify_exit_code"] = verify.get("exit_code", 0)
     result["verify_passed"] = bool(verify.get("passed", True))

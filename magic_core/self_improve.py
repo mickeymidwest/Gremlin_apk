@@ -25,9 +25,11 @@ import collections
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -252,6 +254,90 @@ def _run(cmd: list[str], cwd: str) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
 
 
+def is_magic_self_repo(root: str) -> bool:
+    """Return True when `root` looks like Magic's own repo rather than a small throwaway folder."""
+    rp = Path(root)
+    return (rp / "magic_core").is_dir() and (rp / "scripts" / "heavy.sh").is_file()
+
+
+def current_branch(root: str) -> str:
+    """Return current checked-out git branch name in `root`, or '' on error."""
+    r = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"], root)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def create_isolated_self_edit_worktree(
+    root: str,
+    prefix: str = "magic-self-edit",
+) -> tuple[str, str]:
+    """Create a dedicated branch + worktree off HEAD so `main` is never modified directly."""
+    branch = f"{prefix}-{int(time.time())}-{os.getpid()}"
+    wt = tempfile.mkdtemp(prefix=f"{prefix}-")
+    res = subprocess.run(
+        ["git", "-C", str(root), "worktree", "add", "-b", branch, wt, "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if res.returncode != 0:
+        shutil.rmtree(wt, ignore_errors=True)
+        raise RuntimeError(f"failed to create isolated worktree: {res.stderr.strip()}")
+    return wt, branch
+
+
+def cleanup_isolated_worktree(
+    root: str,
+    wt: str,
+    branch: Optional[str] = None,
+    *,
+    delete_branch: bool = False,
+) -> None:
+    """Remove worktree directory, optionally deleting the branch if verification failed."""
+    subprocess.run(
+        ["git", "-C", str(root), "worktree", "remove", "--force", wt],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    shutil.rmtree(wt, ignore_errors=True)
+    if delete_branch and branch:
+        subprocess.run(
+            ["git", "-C", str(root), "branch", "-D", branch],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+
+def run_heavy_verification(root: str, *, timeout: int = 900) -> tuple[bool, str]:
+    """Run `<root>/scripts/heavy.sh` test gate inside `root`."""
+    heavy_sh = Path(root) / "scripts" / "heavy.sh"
+    if not heavy_sh.is_file():
+        return False, "scripts/heavy.sh not found"
+    venv_py = Path(root) / "venv" / "bin" / "pytest"
+    if venv_py.is_file():
+        cmd = [
+            "bash",
+            str(heavy_sh),
+            "venv/bin/pytest",
+            "-n",
+            "4",
+            "-q",
+            "--tb=short",
+            "--ignore=tests/test_private_features.py",
+        ]
+    else:
+        cmd = ["bash", str(heavy_sh), sys.executable, "-m", "pytest", "-q"]
+    try:
+        proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        return False, f"scripts/heavy.sh timed out after {timeout}s\n{out}\n{err}".strip()
+    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    return proc.returncode == 0, combined
+
+
 def check_patch_applies(patch_text: str, root: str) -> tuple[bool, str]:
     """`git apply --check` only, no actual apply -- lets a caller catch a
     STRUCTURALLY broken diff (most often a wrong line count in an `@@`
@@ -263,6 +349,12 @@ def check_patch_applies(patch_text: str, root: str) -> tuple[bool, str]:
     Git-inits root first if needed, same as apply_patch, since the check
     itself needs a git context to run at all."""
     root = str(Path(root).resolve())
+
+    if is_magic_self_repo(root) and current_branch(root) == "main":
+        return {
+            "applied": False,
+            "reason": "refusing to modify Magic repo directly on branch 'main' -- use an isolated git branch or worktree",
+        }
     if not (Path(root) / ".git").exists():
         _run(["git", "init"], root)
         _run(["git", "config", "user.email", "magic@localhost"], root)
@@ -314,6 +406,12 @@ async def apply_patch(
     the original failure result. Off by default, same as run_tests.
     """
     root = str(Path(root).resolve())
+
+    if is_magic_self_repo(root) and current_branch(root) == "main":
+        return {
+            "applied": False,
+            "reason": "refusing to modify Magic repo directly on branch 'main' -- use an isolated git branch or worktree",
+        }
 
     # Unconditional immutable safety lock: no caller (including consult-override
     # or direct apply_patch) may ever modify protected paths, weaken safety rails,
@@ -459,6 +557,17 @@ async def apply_patch(
             checks["tests"] = "none" if test_run.exit_code == 5 else "passed"
             checks["test_summary"] = pytest_summary(test_run.stdout)
 
+        if is_magic_self_repo(root):
+            heavy_ok, heavy_out = await asyncio.to_thread(run_heavy_verification, root)
+            if not heavy_ok:
+                _revert()
+                await _maybe_teach(f"scripts/heavy.sh failed:\n{heavy_out[-2000:]}")
+                return {
+                    "applied": False,
+                    "reason": f"reverted -- scripts/heavy.sh verification failed:\n{heavy_out[-2000:]}",
+                }
+            checks["heavy"] = "passed"
+
         revert_on_cancel = None
         commit_msg = f"self-improve ({applied_by}): {goal}"
         commit = _run(["git", "commit", "-m", commit_msg], root)
@@ -532,6 +641,39 @@ async def run_self_edit(
     proposal, not two separate model calls) skip proposing again here."""
     from . import build_loop
     loop_on = build_loop.enabled() if use_build_loop is None else bool(use_build_loop)
+
+    if is_magic_self_repo(root) and current_branch(root) == "main":
+        try:
+            with git_mutation_lock(root):
+                wt, branch = create_isolated_self_edit_worktree(root)
+                keep_branch = False
+                try:
+                    res = await run_self_edit(
+                        router,
+                        wt,
+                        goal,
+                        model_names,
+                        reviewer_a=reviewer_a,
+                        reviewer_b=reviewer_b,
+                        run_tests=run_tests,
+                        allow_consult_override=allow_consult_override,
+                        consult_models=consult_models,
+                        teach_on_failure=teach_on_failure,
+                        teacher_model=teacher_model,
+                        patch=patch,
+                        used_teacher=used_teacher,
+                        use_build_loop=use_build_loop,
+                    )
+                    keep_branch = bool(res.get("applied") and res.get("committed", True))
+                    res["branch"] = branch
+                    res["isolated_worktree"] = True
+                    res["main_untouched"] = True
+                    return res
+                finally:
+                    cleanup_isolated_worktree(root, wt, branch, delete_branch=not keep_branch)
+        except AlreadyRunning as e:
+            return {"applied": False, "reason": str(e)}
+
     if loop_on and patch is None:
         return await build_loop.run_self_improve_loop(
             router,

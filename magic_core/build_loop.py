@@ -1871,8 +1871,50 @@ async def run_self_improve_loop(
     use_battle: bool = False,
 ) -> dict:
     """Drop-in disciplined loop for `self_improve.run_self_edit`."""
+    from . import self_improve
+
     try:
         with git_mutation_lock(root):
+            if self_improve.is_magic_self_repo(root) and self_improve.current_branch(root) == "main":
+                wt, branch = self_improve.create_isolated_self_edit_worktree(root, prefix="magic-self-loop")
+                keep_branch = False
+                try:
+                    res = await run_build_loop(
+                        router,
+                        wt,
+                        goal,
+                        model_names,
+                        mode="self_improve",
+                        steps=steps,
+                        step_proposer=step_proposer,
+                        step_fixer=step_fixer,
+                        reviewer_a=reviewer_a,
+                        reviewer_b=reviewer_b,
+                        teacher_model=teacher_model,
+                        run_tests=run_tests,
+                        teach_on_failure=teach_on_failure,
+                        skip_review=False,
+                        max_step_retries=max_step_retries,
+                        on_event=on_event,
+                        use_battle=use_battle,
+                    )
+                    out_dict = res.to_dict()
+                    if out_dict.get("applied"):
+                        heavy_ok, heavy_out = await asyncio.to_thread(self_improve.run_heavy_verification, wt)
+                        if not heavy_ok:
+                            out_dict["applied"] = False
+                            out_dict["ok"] = False
+                            out_dict["reason"] = f"scripts/heavy.sh verification failed:\n{heavy_out[-2000:]}"
+                        else:
+                            keep_branch = True
+                            out_dict["heavy_verified"] = True
+                    out_dict["branch"] = branch
+                    out_dict["isolated_worktree"] = True
+                    out_dict["main_untouched"] = True
+                    return out_dict
+                finally:
+                    self_improve.cleanup_isolated_worktree(root, wt, branch, delete_branch=not keep_branch)
+
             res = await run_build_loop(
                 router,
                 root,
@@ -1892,6 +1934,14 @@ async def run_self_improve_loop(
                 on_event=on_event,
                 use_battle=use_battle,
             )
+            if self_improve.is_magic_self_repo(root) and res.ok:
+                heavy_ok, heavy_out = await asyncio.to_thread(self_improve.run_heavy_verification, root)
+                if not heavy_ok:
+                    d = res.to_dict()
+                    d["ok"] = False
+                    d["applied"] = False
+                    d["reason"] = f"scripts/heavy.sh verification failed:\n{heavy_out[-2000:]}"
+                    return d
             return res.to_dict()
     except AlreadyRunning as e:
         return {"ok": False, "applied": False, "reason": str(e)}

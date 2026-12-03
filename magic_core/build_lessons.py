@@ -28,6 +28,15 @@ def detect_stacks(goal: str = "", root: Optional[str] = None) -> list[str]:
         _add("dotnet")
     if any(k in hay for k in ("docker", "compose", "container", "dockerfile", "unarr", "robofuse")):
         _add("docker")
+    if any(k in hay for k in ("python", "pytest", "pyproject", "fastapi", "flask")):
+        _add("python")
+    if any(k in hay for k in ("golang", "go.mod", "go test", "go build")):
+        _add("go")
+    if any(k in hay for k in ("rust", "cargo", "crate")):
+        _add("rust")
+    if any(k in hay for k in ("cmake", "makefile", "gcc", "g++", "clang", "c++", "cpp")):
+        _add("c")
+        _add("cpp")
 
     if root:
         rp = Path(root)
@@ -36,7 +45,7 @@ def detect_stacks(goal: str = "", root: Optional[str] = None) -> list[str]:
                 if not p.is_file():
                     continue
                 parts_low = {part.lower() for part in p.parts}
-                if parts_low & {".git", "bin", "obj", "node_modules", "venv", ".venv"}:
+                if parts_low & {".git", "bin", "obj", "node_modules", "venv", ".venv", "target", "build"}:
                     continue
                 name_low = p.name.lower()
                 if name_low.endswith(".csproj") or name_low.endswith(".cs") or name_low.endswith(".sln"):
@@ -47,6 +56,17 @@ def detect_stacks(goal: str = "", root: Optional[str] = None) -> list[str]:
                             _add("jellyfin")
                     except OSError:
                         pass
+                elif name_low == "go.mod" or name_low.endswith(".go"):
+                    _add("go")
+                elif name_low == "cargo.toml" or name_low.endswith(".rs"):
+                    _add("rust")
+                elif name_low in ("cmakelists.txt", "makefile") or name_low.endswith((".c", ".h")):
+                    _add("c")
+                elif name_low.endswith((".cpp", ".cc", ".cxx", ".hpp")):
+                    _add("cpp")
+                    _add("c")
+                elif name_low in ("pyproject.toml", "requirements.txt") or name_low.endswith(".py"):
+                    _add("python")
                 elif name_low == "dockerfile" or name_low.startswith("docker-compose") or name_low == "compose.yaml":
                     _add("docker")
 
