@@ -14,9 +14,15 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Optional
+from typing import Any, Optional
 
-from .base import ModelBackend, ModelInfo, GenerationResult
+from .base import (
+    GenerationResult,
+    ModelBackend,
+    ModelInfo,
+    normalize_tool_calls,
+    sanitize_openai_messages,
+)
 from . import grammars
 from . import chatfmt  # noqa: F401  registers chatml-nothink & gemma4
 from .. import control_vectors
@@ -747,6 +753,18 @@ class LlamaCppBackend(ModelBackend):
             return choice["text"]
         return ((choice.get("message") or {}).get("content")) or ""
 
+    @staticmethod
+    def _extract_choice_message(result: dict) -> tuple[str, list[dict[str, Any]], str]:
+        choice = (result.get("choices") or [{}])[0]
+        finish_reason = str(choice.get("finish_reason") or "")
+        msg = choice.get("message") or {}
+        if "text" in choice and choice["text"] is not None and not msg:
+            return str(choice["text"]), [], finish_reason
+        raw_content = msg.get("content")
+        text = str(raw_content) if raw_content is not None else ""
+        tool_calls = normalize_tool_calls(msg.get("tool_calls"))
+        return text, tool_calls, finish_reason
+
     def _live_reuse_len(self, llm, full_prompt: str, prefix_tokens: int) -> int:
         """Tokens of `full_prompt` already in the LIVE KV cache, when the live
         context starts with the cached static prefix and the model supports
@@ -965,7 +983,7 @@ class LlamaCppBackend(ModelBackend):
             try:
                 await asyncio.wait_for(
                     self._lock.acquire(),
-                    timeout=(_COLD_LOAD_WAIT if (self._llm is None or self._loading) else 5.0),
+                    timeout=(_COLD_LOAD_WAIT if (self._llm is None or self._loading) else 180.0),
                 )
             except asyncio.TimeoutError:
                 return GenerationResult(
@@ -1043,6 +1061,308 @@ class LlamaCppBackend(ModelBackend):
         except Exception as e:
             return GenerationResult(model=self.info.name, text="", error=str(e))
 
+    async def generate_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        max_tokens: int = 1536,
+        temperature: Optional[float] = None,
+        tool_choice: Any = "auto",
+        **_kw,
+    ) -> GenerationResult:
+        """Tool calling over `create_chat_completion` with prompt-level schema injection
+        and `<tool_call>` / Gemma-4 `<|tool_call>` extraction fallback."""
+        import json as _json
+        import re as _re
+
+        def _prep_tool_messages(msgs: list[dict[str, Any]], tool_defs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            if not tool_defs:
+                return msgs
+            compact_tools = []
+            for t in tool_defs:
+                fn = t.get("function") if isinstance(t, dict) else None
+                if isinstance(fn, dict) and fn.get("name"):
+                    compact_tools.append({
+                        "name": fn["name"],
+                        "description": fn.get("description", ""),
+                        "parameters": fn.get("parameters", {}),
+                    })
+            tool_block = (
+                "You have access to the following tools. Whenever you need to call a tool, "
+                "respond with exactly ONE block in this format, then stop immediately (no second block, no repeats):\n"
+                '<tool_call>{"name": "TOOL_NAME", "arguments": {"arg": "value"}}</tool_call>\n'
+                "Available tools:\n" + _json.dumps(compact_tools, ensure_ascii=False)
+            )
+            sys_parts: list[str] = []
+            convo: list[dict[str, str]] = []
+            for m in msgs:
+                role = str(m.get("role") or "user").strip().lower()
+                content = "" if m.get("content") is None else str(m.get("content"))
+                if role == "system":
+                    if content.strip():
+                        sys_parts.append(content.strip())
+                elif role == "assistant":
+                    parts = [content.strip()] if content.strip() else []
+                    for tc in (m.get("tool_calls") or []):
+                        fn = tc.get("function") or {}
+                        args = fn.get("arguments", "{}")
+                        if isinstance(args, str):
+                            try:
+                                args = _json.loads(args)
+                            except Exception:
+                                pass
+                        parts.append(
+                            "<tool_call>"
+                            + _json.dumps({"name": fn.get("name", ""), "arguments": args}, ensure_ascii=False)
+                            + "</tool_call>"
+                        )
+                    body = "\n".join(parts)
+                    if convo and convo[-1]["role"] == "assistant":
+                        convo[-1]["content"] += "\n" + body
+                    else:
+                        convo.append({"role": "assistant", "content": body})
+                elif role == "tool":
+                    tname = m.get("name") or m.get("tool_call_id") or "tool"
+                    body = f"[Tool result ({tname})]:\n{content}"
+                    if convo and convo[-1]["role"] == "user":
+                        convo[-1]["content"] += "\n\n" + body
+                    else:
+                        convo.append({"role": "user", "content": body})
+                else:
+                    if convo and convo[-1]["role"] == "user":
+                        convo[-1]["content"] += "\n\n" + content
+                    else:
+                        convo.append({"role": "user", "content": content})
+            sys_parts.append(tool_block)
+            out: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(sys_parts)}]
+            out.extend(convo)
+            return out
+
+        def _extract_text_tool_calls(raw_text: str, tool_defs: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+            allowed = {
+                (t.get("function") or {}).get("name")
+                for t in (tool_defs or [])
+                if isinstance(t, dict)
+            }
+            calls: list[dict[str, Any]] = []
+            cleaned = raw_text
+
+            def _add_call(name: str, args: Any) -> None:
+                if not name or (allowed and name not in allowed):
+                    return
+                if not isinstance(args, str):
+                    args_str = _json.dumps(args if args is not None else {}, ensure_ascii=False)
+                else:
+                    args_str = args
+                calls.append({
+                    "id": f"call_{int(time.time() * 1000)}_{len(calls)}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": args_str},
+                })
+
+            def _norm_args(obj: dict) -> Any:
+                # Accept both {"name":..,"arguments":{..}} and flat {"name":..,"path":..,"content":..}.
+                if "arguments" in obj:
+                    return obj["arguments"]
+                if "parameters" in obj:
+                    return obj["parameters"]
+                return {k: v for k, v in obj.items() if k not in ("name", "type", "id")}
+
+            for m in _re.finditer(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", raw_text, _re.DOTALL):
+                try:
+                    obj = _json.loads(m.group(1))
+                    _add_call(str(obj.get("name") or ""), _norm_args(obj))
+                    cleaned = cleaned.replace(m.group(0), "", 1)
+                except Exception:
+                    pass
+
+            if not calls:
+                for m in _re.finditer(r"<\|tool_call>call:([A-Za-z0-9_.-]+)(\{.*?\})<tool_call\|>", raw_text, _re.DOTALL):
+                    try:
+                        body = m.group(2).replace('<|"|>', '"')
+                        args = _json.loads(body)
+                        _add_call(m.group(1), args)
+                        cleaned = cleaned.replace(m.group(0), "", 1)
+                    except Exception:
+                        pass
+
+            if not calls:
+                for m in _re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", raw_text, _re.DOTALL):
+                    try:
+                        obj = _json.loads(m.group(1))
+                        if isinstance(obj, dict) and obj.get("name") in allowed:
+                            _add_call(str(obj["name"]), _norm_args(obj))
+                            cleaned = cleaned.replace(m.group(0), "", 1)
+                    except Exception:
+                        pass
+
+            if not calls:
+                dec = _json.JSONDecoder(strict=False)
+                fixed_quotes = raw_text.replace(r"\'", "'")
+                fixed_escapes = _re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', fixed_quotes)
+                def _close_braces(s: str) -> str:
+                    # Model sometimes drops trailing '}' (e.g. {"name":..,"arguments":{..} ). Append missing closers.
+                    depth, in_str, esc = 0, False, False
+                    for ch in s:
+                        if in_str:
+                            if esc:
+                                esc = False
+                            elif ch == "\\":
+                                esc = True
+                            elif ch == '"':
+                                in_str = False
+                        elif ch == '"':
+                            in_str = True
+                        elif ch == "{":
+                            depth += 1
+                        elif ch == "}":
+                            depth -= 1
+                    if in_str or depth <= 0 or depth > 3:
+                        return s
+                    return s.rstrip() + "}" * depth
+
+                for candidate in (raw_text, fixed_quotes, fixed_escapes, _close_braces(fixed_escapes)):
+                    idx = 0
+                    spans: list[tuple[int, int]] = []
+                    while idx < len(candidate):
+                        if candidate[idx] in "{[":
+                            try:
+                                obj, end_idx = dec.raw_decode(candidate, idx)
+                            except Exception:
+                                idx += 1
+                                continue
+                            items = obj if isinstance(obj, list) else [obj]
+                            matched = False
+                            for item in items:
+                                if isinstance(item, dict) and item.get("name") in allowed:
+                                    _add_call(str(item["name"]), _norm_args(item))
+                                    matched = True
+                            if matched:
+                                spans.append((idx, end_idx))
+                                idx = end_idx
+                                continue
+                        idx += 1
+                    if calls:
+                        if candidate is raw_text:
+                            for s, e in reversed(spans):
+                                cleaned = cleaned[:s] + cleaned[e:]
+                        else:
+                            cleaned = ""
+                        break
+
+            if not calls and (not allowed or "write" in allowed):
+                m_write = _re.search(
+                    r'"name"\s*:\s*"write".*?"arguments"\s*:\s*\{(.*)\}\s*\}',
+                    raw_text,
+                    _re.DOTALL,
+                )
+                if m_write:
+                    inner = m_write.group(1)
+                    m_path_first = _re.match(
+                        r'\s*"path"\s*:\s*"([^"]+)"\s*,\s*"content"\s*:\s*"(.*)"\s*$',
+                        inner,
+                        _re.DOTALL,
+                    )
+                    m_content_first = _re.match(
+                        r'\s*"content"\s*:\s*"(.*)"\s*,\s*"path"\s*:\s*"([^"]+)"\s*$',
+                        inner,
+                        _re.DOTALL,
+                    )
+                    w_path, w_raw = None, None
+                    if m_path_first:
+                        w_path, w_raw = m_path_first.group(1), m_path_first.group(2)
+                    elif m_content_first:
+                        w_raw, w_path = m_content_first.group(1), m_content_first.group(2)
+                    if w_path and w_raw is not None:
+                        esc_map = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "'": "'", "\\": "\\"}
+                        w_content = _re.sub(
+                            r"\\(.)",
+                            lambda m: esc_map.get(m.group(1), "\\" + m.group(1)),
+                            w_raw,
+                        )
+                        _add_call("write", {"path": w_path, "content": w_content})
+                        cleaned = ""
+
+            # Dedupe identical (name, canonical args) calls and cap per-turn fan-out so
+            # token-repetition loops cannot emit dozens of copies of the same call.
+            _seen: set[tuple[str, str]] = set()
+            _uniq: list[dict[str, Any]] = []
+            for _c in calls:
+                _fn = _c.get("function") or {}
+                try:
+                    _canon = _json.dumps(_json.loads(_fn.get("arguments") or "{}"), sort_keys=True, ensure_ascii=False)
+                except Exception:
+                    _canon = str(_fn.get("arguments"))
+                _key = (str(_fn.get("name")), _canon)
+                if _key in _seen:
+                    continue
+                _seen.add(_key)
+                _uniq.append(_c)
+                if len(_uniq) >= 4:
+                    break
+            calls = _uniq
+
+            return cleaned.strip(), calls
+
+        try:
+            clean_msgs = sanitize_openai_messages(messages)
+            prompt_msgs = _prep_tool_messages(clean_msgs, tools)
+            loop = asyncio.get_event_loop()
+            try:
+                await asyncio.wait_for(
+                    self._lock.acquire(),
+                    timeout=(_COLD_LOAD_WAIT if (self._llm is None or self._loading) else 180.0),
+                )
+            except asyncio.TimeoutError:
+                return GenerationResult(
+                    model=self.info.name,
+                    text="",
+                    error=f"{self.info.name} is still busy with a previous request -- try again shortly",
+                )
+
+            eff_max_tokens, _ = self._effective_max_tokens(prompt_msgs, max(max_tokens, 6144) if tools else max_tokens, None)
+            sample_kw = self._sampling_kwargs(temperature, None)
+            try:
+                await self._ensure_loaded()
+
+                def _run_tools():
+                    kwargs: dict[str, Any] = {
+                        "messages": prompt_msgs,
+                        "max_tokens": eff_max_tokens,
+                        **sample_kw,
+                    }
+                    return self._llm.create_chat_completion(**kwargs)
+
+                fut = loop.run_in_executor(self._executor, _run_tools)
+                await _wait_for_worker(fut)
+                result = fut.result()
+                self._last_used = time.monotonic()
+            finally:
+                self._lock.release()
+
+            text, tool_calls, finish_reason = self._extract_choice_message(result)
+            usage = result.get("usage") or {}
+            meta = {"usage": usage} if usage else {}
+            if not tool_calls and text:
+                if self.strip_reasoning:
+                    text, reasoning = split_reasoning(text)
+                    if reasoning:
+                        meta["reasoning"] = reasoning
+                text, parsed_calls = _extract_text_tool_calls(text, tools)
+                if parsed_calls:
+                    tool_calls = parsed_calls
+                    finish_reason = "tool_calls"
+            return GenerationResult(
+                model=self.info.name,
+                text=text,
+                meta=meta,
+                tool_calls=tool_calls,
+                finish_reason=finish_reason,
+            )
+        except Exception as e:
+            return GenerationResult(model=self.info.name, text="", error=str(e))
+
     async def generate_stream(
         self,
         prompt: str,
@@ -1076,7 +1396,7 @@ class LlamaCppBackend(ModelBackend):
         try:
             await asyncio.wait_for(
                 self._lock.acquire(),
-                timeout=(_COLD_LOAD_WAIT if (self._llm is None or self._loading) else 5.0),
+                timeout=(_COLD_LOAD_WAIT if (self._llm is None or self._loading) else 180.0),
             )
         except asyncio.TimeoutError:
             raise RuntimeError(
@@ -1346,3 +1666,34 @@ class LlamaCppBackend(ModelBackend):
             if isinstance(e, ValueError) and ("mtmd" in str(e) or "Vision is not supported" in str(e)):
                 self._mm_error = msg   # projector unusable: callers fall back to the vision swap
             return GenerationResult(model=self.info.name, text="", error=msg)
+
+
+def build_llama_server_argv(
+    entry: dict[str, Any],
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+) -> list[str]:
+    """Build canonical `llama-server` CLI args with `--jinja` enabled for native tool calling."""
+    argv: list[str] = [
+        "llama-server",
+        "-m", str(entry.get("model_path") or ""),
+        "--host", str(host),
+        "--port", str(int(port)),
+        "-c", str(int(entry.get("n_ctx", 16384))),
+        "-ngl", str(int(entry.get("n_gpu_layers", -1))),
+    ]
+    if entry.get("jinja", True):
+        argv.append("--jinja")
+    if entry.get("flash_attn"):
+        argv.extend(["-fa", "on"])
+    kv = str(entry.get("kv_cache_type") or "").strip()
+    if kv and kv != "f16":
+        argv.extend(["--cache-type-k", kv, "--cache-type-v", kv])
+    if entry.get("mmproj_path"):
+        argv.extend(["--mmproj", str(entry["mmproj_path"])])
+        if not entry.get("mmproj_offload", False):
+            argv.append("--no-mmproj-offload")
+    for pat in (entry.get("cpu_tensor_patterns") or []):
+        argv.extend(["-ot", f"{pat}=CPU"])
+    return argv

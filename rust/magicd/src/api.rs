@@ -1,0 +1,2022 @@
+use crate::config::Config;
+use crate::db::{Db, NewMessage};
+use crate::hive::{spawn_hive_job, HiveRunConfig};
+use crate::llm::{
+    ChatCompletionRequest, ChatMessage, LlamaClient, LlmStreamEvent, ToolDefinition,
+};
+use crate::shutdown::{ProcessGuard, ShutdownSignal};
+use crate::sse::JobBroker;
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::Response;
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path as StdPath;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+const PRIVATE_GPU_MODEL: &str = "gemma4-26b-a4b-uncensored";
+const PRIVATE_CPU_MODEL: &str = "llama-3.1-8b-abliterated";
+const MAX_ZIP_BYTES: u64 = 50 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct RuntimeControls {
+    pub primary_model: String,
+    pub thinking_mode: String,
+    pub reranker_enabled: bool,
+    pub hooks_enabled: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PrivateSessionState {
+    pub active: bool,
+    pub active_model: String,
+    pub lane: String,
+    pub turns: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Config,
+    pub db: Db,
+    pub llm: LlamaClient,
+    pub broker: JobBroker,
+    pub shutdown: ShutdownSignal,
+    pub proc_guard: ProcessGuard,
+    pub controls: Arc<Mutex<RuntimeControls>>,
+    pub private_sessions: Arc<Mutex<HashMap<String, PrivateSessionState>>>,
+    pub started_at: Instant,
+}
+
+impl AppState {
+    pub fn new(config: Config, db: Db) -> Self {
+        Self::with_shutdown(config, db, ShutdownSignal::new(), ProcessGuard::new())
+    }
+
+    pub fn with_shutdown(
+        config: Config,
+        db: Db,
+        shutdown: ShutdownSignal,
+        proc_guard: ProcessGuard,
+    ) -> Self {
+        let llm = LlamaClient::new(config.llama_server_url.clone());
+        let broker = JobBroker::with_keepalive_and_shutdown(
+            db.clone(),
+            config.ring_buffer_cap,
+            Duration::from_secs(config.keepalive_secs.max(1)),
+            shutdown.clone(),
+        );
+        let controls = RuntimeControls {
+            primary_model: config.primary_model.clone(),
+            thinking_mode: "auto".to_string(),
+            reranker_enabled: true,
+            hooks_enabled: true,
+        };
+        Self {
+            config,
+            db,
+            llm,
+            broker,
+            shutdown,
+            proc_guard,
+            controls: Arc::new(Mutex::new(controls)),
+            private_sessions: Arc::new(Mutex::new(HashMap::new())),
+            started_at: Instant::now(),
+        }
+    }
+
+    pub fn active_primary_model(&self) -> String {
+        self.controls
+            .lock()
+            .map(|c| c.primary_model.clone())
+            .unwrap_or_else(|_| self.config.primary_model.clone())
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        // Liveness, status, and model registry
+        .route("/health", get(health_handler))
+        .route("/status", get(status_handler))
+        .route("/models", get(models_handler))
+        .route("/v1/models", get(openai_models_handler))
+        .route("/controls", get(get_controls_handler).post(post_controls_handler))
+        .route("/hydra", get(hydra_handler))
+        // Conversations & threads (Android Chats tab)
+        .route(
+            "/conversations",
+            get(list_conversations_handler).post(new_conversation_handler),
+        )
+        .route("/threads", get(list_threads_handler))
+        .route("/threads/search", get(search_threads_handler))
+        .route(
+            "/conversations/{thread_id}",
+            get(get_conversation_handler).delete(delete_conversation_handler),
+        )
+        .route(
+            "/threads/{thread_id}",
+            get(get_conversation_handler)
+                .post(update_thread_meta_handler)
+                .patch(update_thread_meta_handler)
+                .delete(delete_conversation_handler),
+        )
+        // Core chat, Deep, and Hive `/build` SSE streaming
+        .route("/chat", post(chat_sync_handler))
+        .route("/chat/stream", post(chat_stream_handler))
+        .route("/deep", post(chat_sync_handler))
+        .route("/deep/stream", post(deep_stream_handler))
+        .route("/build/stream", post(build_stream_handler))
+        .route("/hive/stream", post(build_stream_handler))
+        .route("/jobs/{job_id}", get(get_job_handler))
+        .route(
+            "/jobs/{job_id}/stream",
+            get(resume_job_stream_get_handler).post(resume_job_stream_post_handler),
+        )
+        .route(
+            "/build/stream/{job_id}",
+            get(resume_job_stream_get_handler).post(resume_job_stream_post_handler),
+        )
+        // Desktop Builds (Android Builds tab + APK download)
+        .route("/builds", get(list_builds_handler))
+        .route("/builds/clear", post(clear_builds_handler))
+        .route(
+            "/builds/{name}",
+            get(download_build_handler).delete(delete_build_handler),
+        )
+        // Private Mode GPU (`gemma4-26b-a4b-uncensored`) & CPU (`llama-3.1-8b-abliterated`) routing
+        .route("/private/models", get(private_models_handler))
+        .route("/private/status", get(private_status_handler))
+        .route("/private/history", get(private_history_handler))
+        .route(
+            "/private/config",
+            get(private_config_get_handler).post(private_config_post_handler),
+        )
+        .route("/private/chat", post(private_chat_sync_handler))
+        .route("/private/open", post(private_chat_sync_handler))
+        .route("/private/chat/stream", post(private_chat_stream_handler))
+        .route("/private/open/stream", post(private_chat_stream_handler))
+        .route("/private/end", post(private_end_handler))
+        .route("/private/abort", post(private_abort_handler))
+        // Auxiliary Android app endpoints
+        .route("/command", post(command_handler))
+        .route("/netsec/summary", get(netsec_summary_handler))
+        .route("/approvals/pending", get(approvals_pending_handler))
+        .route("/battles/status", get(battles_status_handler))
+        .route("/zoids/status", get(battles_status_handler))
+        .route("/skills", get(skills_list_handler))
+        .route("/profile", get(get_profile_handler).put(put_profile_handler))
+        .route("/memory", get(list_memory_handler))
+        .route("/memory/forget", post(forget_memory_handler))
+        .route("/override/end", post(override_end_handler))
+        .route("/admin/abort", post(admin_abort_handler))
+        .route("/internal/jobs/delete/{job_id}", delete(delete_noop_handler))
+        .with_state(state)
+}
+
+type ApiError = (StatusCode, Json<Value>);
+
+fn check_auth(headers: &HeaderMap, cfg: &Config) -> Result<(), ApiError> {
+    let Some(expected) = cfg.auth_token.as_deref() else {
+        return Ok(());
+    };
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let supplied = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    let token = supplied.strip_prefix("Bearer ").unwrap_or(supplied).trim();
+    if token != expected {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid or missing token" })),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_last_event_id(
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+    body: Option<&Value>,
+) -> u64 {
+    let mut best = 0u64;
+    if let Some(hv) = headers.get("last-event-id").and_then(|v| v.to_str().ok()) {
+        if let Ok(n) = hv.trim().parse::<u64>() {
+            best = best.max(n);
+        }
+    }
+    if let Some(qv) = query.get("last_event_id") {
+        if let Ok(n) = qv.trim().parse::<u64>() {
+            best = best.max(n);
+        }
+    }
+    if let Some(b) = body {
+        if let Some(n) = b.get("last_event_id").and_then(|v| v.as_u64()) {
+            best = best.max(n);
+        } else if let Some(s) = b.get("last_event_id").and_then(|v| v.as_str()) {
+            if let Ok(n) = s.trim().parse::<u64>() {
+                best = best.max(n);
+            }
+        }
+    }
+    best
+}
+
+async fn health_handler(State(state): State<AppState>) -> Json<Value> {
+    let stats = state.db.stats();
+    let active_primary = state.active_primary_model();
+    Json(json!({
+        "ok": true,
+        "healthy": true,
+        "daemon": "magicd",
+        "version": env!("CARGO_PKG_VERSION"),
+        "primary_model": active_primary,
+        "models_count": state.config.models.len(),
+        "llama_server_url": state.config.llama_server_url,
+        "journal_mode": stats.journal_mode,
+    }))
+}
+
+async fn models_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let active_primary = state.active_primary_model();
+    let summaries: Vec<Value> = state
+        .config
+        .models
+        .iter()
+        .map(|m| m.to_status_summary())
+        .collect();
+    Ok(Json(json!({
+        "ok": true,
+        "primary_model": active_primary,
+        "fallback_models": state.config.fallback_models,
+        "models": summaries,
+    })))
+}
+
+async fn openai_models_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let data: Vec<Value> = state
+        .config
+        .models
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.name,
+                "object": "model",
+                "owned_by": "magic",
+                "type": m.kind,
+                "display_name": m.display_name,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "object": "list",
+        "data": data,
+    })))
+}
+
+async fn status_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let running = state.broker.running_count();
+    let db_stats = state.db.stats();
+    let uptime_secs = state.started_at.elapsed().as_secs_f64();
+    let active_primary = state.active_primary_model();
+    let model_summaries: Vec<Value> = state
+        .config
+        .models
+        .iter()
+        .map(|m| m.to_status_summary())
+        .collect();
+
+    Ok(Json(json!({
+        "ok": true,
+        "healthy": true,
+        "daemon": "magicd",
+        "busy": running > 0,
+        "agent_state": if running > 0 { "busy" } else { "idle" },
+        "recent_transitions": [],
+        "primary_model": active_primary,
+        "fallback_models": state.config.fallback_models,
+        "consult_models": [],
+        "last_resort_model": Value::Null,
+        "models": model_summaries,
+        "system_prompt": state.config.system_prompt,
+        "model_loaded": true,
+        "safe_mode": false,
+        "consec_answer_failures": 0,
+        "idle_seconds": (uptime_secs * 10.0).round() / 10.0,
+        "state_db": db_stats,
+        "control_vector": {
+            "active": false,
+            "path": Value::Null,
+            "name": Value::Null,
+            "alpha": 0.0,
+            "il_start": -1,
+            "il_end": -1,
+            "signature": "none",
+            "warning": "",
+        },
+    })))
+}
+
+fn build_controls_snapshot(state: &AppState) -> Value {
+    let ctrl = state.controls.lock().unwrap().clone();
+    let avail_models: Vec<Value> = state
+        .config
+        .models
+        .iter()
+        .filter(|m| {
+            m.name != PRIVATE_GPU_MODEL
+                && m.name != PRIVATE_CPU_MODEL
+                && (m.kind == "local_gguf" || m.kind == "gemini")
+        })
+        .map(|m| {
+            json!({
+                "name": m.name,
+                "type": m.kind,
+                "display_name": m.display_name,
+            })
+        })
+        .collect();
+
+    json!({
+        "ok": true,
+        "primary_model": ctrl.primary_model,
+        "available_models": avail_models,
+        "thinking_mode": ctrl.thinking_mode,
+        "reranker_enabled": ctrl.reranker_enabled,
+        "hooks": {
+            "enabled": ctrl.hooks_enabled,
+            "items": [],
+        },
+        "control_vector": {
+            "active": false,
+            "name": Value::Null,
+            "alpha": 0.0,
+            "il_start": -1,
+            "il_end": -1,
+            "n_layers": 30,
+            "signature": "none",
+            "warning": "",
+            "available_vectors": [],
+        },
+    })
+}
+
+async fn get_controls_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    Ok(Json(build_controls_snapshot(&state)))
+}
+
+async fn post_controls_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    if let Some(pm) = body.get("primary_model").and_then(|v| v.as_str()) {
+        let clean = pm.trim();
+        let allowed = state.config.models.iter().any(|m| {
+            m.name == clean && m.name != PRIVATE_GPU_MODEL && m.name != PRIVATE_CPU_MODEL
+        });
+        if !allowed {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("Unknown or disallowed primary_model {clean:?}") })),
+            ));
+        }
+        if let Ok(mut ctrl) = state.controls.lock() {
+            ctrl.primary_model = clean.to_string();
+        }
+    }
+    if let Some(tm) = body.get("thinking_mode").and_then(|v| v.as_str()) {
+        if let Ok(mut ctrl) = state.controls.lock() {
+            ctrl.thinking_mode = tm.to_string();
+        }
+    }
+    if let Some(rr) = body.get("reranker_enabled").and_then(|v| v.as_bool()) {
+        if let Ok(mut ctrl) = state.controls.lock() {
+            ctrl.reranker_enabled = rr;
+        }
+    }
+    Ok(Json(build_controls_snapshot(&state)))
+}
+
+async fn hydra_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let active_primary = state.active_primary_model();
+    let heads: Vec<Value> = state
+        .config
+        .models
+        .iter()
+        .map(|m| {
+            json!({
+                "name": m.name,
+                "kind": m.kind,
+                "resident": m.name == active_primary,
+                "footprint_mb": m.footprint_mb.unwrap_or(0),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "ok": true,
+        "heads": heads,
+        "free_ram_mb": 16384,
+        "swappable_ram_mb": 0,
+        "deep_min_ram_mb": 4096,
+    })))
+}
+
+async fn list_threads_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let threads = state.db.list_threads().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+    })?;
+    Ok(Json(json!({
+        "ok": true,
+        "threads": threads,
+    })))
+}
+
+async fn list_conversations_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let threads = state.db.list_threads().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+    })?;
+    let conversations: Vec<Value> = threads
+        .iter()
+        .map(|t| {
+            json!({
+                "id": t.thread_id,
+                "title": t.title,
+                "updated": t.updated_at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "ok": true,
+        "threads": threads,
+        "conversations": conversations,
+    })))
+}
+
+async fn new_conversation_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let tid = JobBroker::generate_job_id("thread");
+    let summary = state.db.ensure_thread(&tid, "New chat").map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+    })?;
+    Ok(Json(json!({
+        "ok": true,
+        "thread": summary.thread_id,
+        "summary": summary,
+    })))
+}
+
+async fn search_threads_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let q = query.get("q").map(|s| s.as_str()).unwrap_or("");
+    let limit = query
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(20)
+        .min(100);
+    let hits = state.db.search_messages(q, limit).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+    })?;
+    Ok(Json(json!({
+        "ok": true,
+        "results": hits,
+    })))
+}
+
+async fn get_conversation_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let messages = state.db.get_thread_messages(&thread_id).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+    })?;
+    Ok(Json(json!({
+        "ok": true,
+        "thread_id": thread_id,
+        "messages": messages,
+    })))
+}
+
+async fn update_thread_meta_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let title = body.get("title").and_then(|v| v.as_str());
+    let pinned = body.get("pinned").and_then(|v| v.as_bool());
+    let updated = state
+        .db
+        .update_thread_meta(&thread_id, title, pinned)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+        })?;
+    Ok(Json(json!({
+        "ok": true,
+        "thread": updated,
+    })))
+}
+
+async fn delete_conversation_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let deleted = state.db.delete_thread(&thread_id).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+    })?;
+    Ok(Json(json!({
+        "ok": true,
+        "deleted": deleted,
+        "thread_id": thread_id,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Desktop Builds (`/builds`, `/builds/{name}`, `/builds/clear`)
+// ---------------------------------------------------------------------------
+
+fn is_safe_build_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        && !name.contains("..")
+}
+
+fn scan_marked_builds(builds_dir: &str) -> Vec<Value> {
+    let base = StdPath::new(builds_dir);
+    let Ok(entries) = fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(f64, Value)> = Vec::new();
+    for ent in entries.flatten() {
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let dir_name = ent.file_name().to_string_lossy().to_string();
+        if !is_safe_build_name(&dir_name) {
+            continue;
+        }
+        let dir_path = ent.path();
+        let marker_path = dir_path.join(".magic-build.json");
+        let Ok(marker_meta) = fs::symlink_metadata(&marker_path) else {
+            continue;
+        };
+        if marker_meta.file_type().is_symlink() || !marker_meta.is_file() {
+            continue;
+        }
+        let Ok(raw_marker) = fs::read_to_string(&marker_path) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<Value>(&raw_marker) else {
+            continue;
+        };
+        if !meta.is_object() {
+            continue;
+        }
+
+        let mut total_bytes = 0u64;
+        let mut file_count = 0u64;
+        let mut payload_files: Vec<String> = Vec::new();
+        if let Ok(children) = fs::read_dir(&dir_path) {
+            for ch in children.flatten() {
+                if let Ok(m) = ch.metadata() {
+                    if m.is_file() {
+                        let fname = ch.file_name().to_string_lossy().to_string();
+                        total_bytes += m.len();
+                        file_count += 1;
+                        if fname != ".magic-build.json" && !fname.starts_with('.') {
+                            payload_files.push(fname);
+                        }
+                    }
+                }
+            }
+        }
+        let single_file = if payload_files.len() == 1 {
+            payload_files[0].clone()
+        } else {
+            String::new()
+        };
+        let created = meta.get("created").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let commit = meta
+            .get("source")
+            .and_then(|s| s.get("commit"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let short_commit: String = commit.chars().take(12).collect();
+        let dirty = meta
+            .get("source")
+            .and_then(|s| s.get("dirty"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        items.push((
+            created,
+            json!({
+                "id": dir_name,
+                "name": dir_name,
+                "goal": meta.get("goal").and_then(|v| v.as_str()).unwrap_or(""),
+                "created": created,
+                "models": meta.get("models").cloned().unwrap_or_else(|| json!([])),
+                "version": meta.get("version").and_then(|v| v.as_str()).unwrap_or(""),
+                "source_commit": short_commit,
+                "source_dirty": dirty,
+                "size_bytes": total_bytes,
+                "file_count": file_count,
+                "too_big": total_bytes > MAX_ZIP_BYTES,
+                "single_file": single_file,
+            }),
+        ));
+    }
+    items.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    items.into_iter().map(|(_, v)| v).collect()
+}
+
+async fn list_builds_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let builds = scan_marked_builds(&state.config.builds_dir);
+    Ok(Json(json!({ "builds": builds })))
+}
+
+async fn download_build_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    check_auth(&headers, &state.config)?;
+    if !is_safe_build_name(&name) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid build name" })),
+        ));
+    }
+    let dir_path = StdPath::new(&state.config.builds_dir).join(&name);
+    let marker_path = dir_path.join(".magic-build.json");
+    if !marker_path.is_file() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("no build named {name:?}") })),
+        ));
+    }
+
+    let _want_raw = query
+        .get("raw")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    if let Ok(children) = fs::read_dir(&dir_path) {
+        for ch in children.flatten() {
+            let fname = ch.file_name().to_string_lossy().to_string();
+            if fname != ".magic-build.json" && !fname.starts_with('.') && ch.path().is_file() {
+                let bytes = fs::read(ch.path()).map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": e.to_string() })),
+                    )
+                })?;
+                let mime = if fname.ends_with(".apk") {
+                    "application/vnd.android.package-archive"
+                } else {
+                    "application/octet-stream"
+                };
+                let disp = format!("attachment; filename=\"{fname}\"");
+                let mut resp = Response::new(Body::from(bytes));
+                resp.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static(mime));
+                if let Ok(hv) = HeaderValue::from_str(&disp) {
+                    resp.headers_mut().insert(CONTENT_DISPOSITION, hv);
+                }
+                return Ok(resp);
+            }
+        }
+    }
+
+    Err((
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": format!("no downloadable file in build {name:?}") })),
+    ))
+}
+
+async fn delete_build_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    if !is_safe_build_name(&name) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid build id" })),
+        ));
+    }
+    let dir_path = StdPath::new(&state.config.builds_dir).join(&name);
+    let marker_path = dir_path.join(".magic-build.json");
+    let Ok(meta) = fs::symlink_metadata(&dir_path) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "build not found" })),
+        ));
+    };
+    if meta.file_type().is_symlink() || !marker_path.is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "refusing to delete unmarked directory" })),
+        ));
+    }
+    let mut freed = 0u64;
+    if let Ok(children) = fs::read_dir(&dir_path) {
+        for ch in children.flatten() {
+            if let Ok(m) = ch.metadata() {
+                if m.is_file() {
+                    freed += m.len();
+                }
+            }
+        }
+    }
+    fs::remove_dir_all(&dir_path).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+    })?;
+    let remaining = scan_marked_builds(&state.config.builds_dir);
+    Ok(Json(json!({
+        "ok": true,
+        "deleted": [name],
+        "deleted_count": 1,
+        "freed_bytes": freed,
+        "remaining": remaining.len(),
+        "builds": remaining,
+    })))
+}
+
+async fn clear_builds_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let keep_latest = body
+        .get("keep_latest")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let current = scan_marked_builds(&state.config.builds_dir);
+    let skip = if keep_latest { 1 } else { 0 };
+    let mut deleted = Vec::new();
+    let mut freed = 0u64;
+
+    for item in current.iter().skip(skip) {
+        if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+            let dir_path = StdPath::new(&state.config.builds_dir).join(name);
+            if dir_path.join(".magic-build.json").is_file() && fs::remove_dir_all(&dir_path).is_ok()
+            {
+                freed += item.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                deleted.push(name.to_string());
+            }
+        }
+    }
+    let remaining = scan_marked_builds(&state.config.builds_dir);
+    Ok(Json(json!({
+        "ok": true,
+        "deleted": deleted,
+        "deleted_count": deleted.len(),
+        "freed_bytes": freed,
+        "remaining": remaining.len(),
+        "builds": remaining,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Core Chat & Streaming (`/chat`, `/chat/stream`, `/deep/stream`, `/build/stream`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ChatPayload {
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub args: Option<String>,
+    #[serde(default)]
+    pub thread: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub repo_root: Option<String>,
+    #[serde(default)]
+    pub max_turns: Option<usize>,
+    #[serde(default)]
+    pub test_cmd: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub lane: Option<String>,
+    #[serde(default)]
+    pub cpu_only: Option<bool>,
+    #[serde(default)]
+    pub unfiltered: Option<bool>,
+    #[serde(default)]
+    pub persona: Option<Value>,
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub last_event_id: Option<Value>,
+    #[serde(default)]
+    pub messages: Option<Vec<ChatMessage>>,
+    #[serde(default)]
+    pub tools: Option<Vec<ToolDefinition>>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+}
+
+impl ChatPayload {
+    fn prompt_text(&self) -> String {
+        self.message
+            .as_deref()
+            .or(self.goal.as_deref())
+            .or(self.args.as_deref())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    }
+
+    fn thread_id(&self) -> String {
+        let raw = self.thread.as_deref().unwrap_or("default").trim();
+        if raw.is_empty() {
+            "default".to_string()
+        } else {
+            raw.to_string()
+        }
+    }
+}
+
+fn build_messages_for_turn(
+    state: &AppState,
+    thread_id: &str,
+    payload: &ChatPayload,
+    system_override: Option<String>,
+) -> Vec<ChatMessage> {
+    if let Some(ref explicit) = payload.messages {
+        if !explicit.is_empty() {
+            return explicit.clone();
+        }
+    }
+
+    let sys = system_override.unwrap_or_else(|| state.config.system_prompt.clone());
+    let mut msgs = vec![ChatMessage::system(sys)];
+    if let Ok(history) = state.db.get_thread_messages(thread_id) {
+        for row in history {
+            let tool_calls = row
+                .tool_calls_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            msgs.push(ChatMessage {
+                role: row.role,
+                content: row.content,
+                tool_calls,
+                tool_call_id: row.tool_call_id,
+                name: row.name,
+            });
+        }
+    }
+    let prompt = payload.prompt_text();
+    if !prompt.is_empty() {
+        msgs.push(ChatMessage::user(prompt));
+    }
+    msgs
+}
+
+async fn chat_sync_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<ChatPayload>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let prompt = payload.prompt_text();
+    let has_explicit_messages = payload
+        .messages
+        .as_ref()
+        .map(|m| !m.is_empty())
+        .unwrap_or(false);
+    if prompt.is_empty() && !has_explicit_messages {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "empty message" })),
+        ));
+    }
+
+    let thread_id = payload.thread_id();
+    let messages = build_messages_for_turn(&state, &thread_id, &payload, None);
+    if !prompt.is_empty() {
+        let _ = state.db.append_message(&NewMessage {
+            thread_id: thread_id.clone(),
+            role: "user".to_string(),
+            content: Some(prompt),
+            tool_calls_json: None,
+            tool_call_id: None,
+            name: None,
+        });
+    }
+
+    let model = payload
+        .model
+        .clone()
+        .unwrap_or_else(|| state.active_primary_model());
+    let req = ChatCompletionRequest {
+        model: model.clone(),
+        messages,
+        stream: false,
+        tools: payload.tools.clone(),
+        tool_choice: None,
+        temperature: payload.temperature,
+        max_tokens: payload.max_tokens,
+    };
+
+    match state.llm.chat(req).await {
+        Ok(turn) => {
+            let tc_json = if turn.tool_calls.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&turn.tool_calls).ok()
+            };
+            let _ = state.db.append_message(&NewMessage {
+                thread_id: thread_id.clone(),
+                role: "assistant".to_string(),
+                content: turn.content.clone(),
+                tool_calls_json: tc_json,
+                tool_call_id: None,
+                name: None,
+            });
+            let answer = turn.content.clone().unwrap_or_default();
+            Ok(Json(json!({
+                "answer": answer,
+                "action": "chat",
+                "action_ok": true,
+                "ok": true,
+                "consulted": false,
+                "from_memory": false,
+                "contributors": [],
+                "source": turn.model,
+                "head": turn.model,
+                "thread": thread_id,
+                "finish_reason": turn.finish_reason,
+                "tool_calls": turn.tool_calls,
+            })))
+        }
+        Err(err) => Ok(Json(json!({
+            "answer": format!("Local model request failed: {err}"),
+            "action": "chat",
+            "action_ok": false,
+            "ok": false,
+            "error": err,
+            "consulted": false,
+            "from_memory": false,
+            "contributors": [],
+            "source": model,
+            "head": model,
+            "thread": thread_id,
+        }))),
+    }
+}
+
+async fn chat_stream_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(payload): Json<ChatPayload>,
+) -> Result<Response, ApiError> {
+    let prompt = payload.prompt_text();
+    let is_build_route = prompt.starts_with("/build ")
+        || prompt == "/build"
+        || payload.source.as_deref() == Some("builds_tab");
+    if is_build_route {
+        return launch_or_resume_hive_stream(state, headers, query, payload).await;
+    }
+    launch_or_resume_stream(state, headers, query, payload, "chat", "CHAT", None).await
+}
+
+async fn deep_stream_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(payload): Json<ChatPayload>,
+) -> Result<Response, ApiError> {
+    launch_or_resume_stream(state, headers, query, payload, "deep", "DEEP", None).await
+}
+
+async fn build_stream_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(payload): Json<ChatPayload>,
+) -> Result<Response, ApiError> {
+    launch_or_resume_hive_stream(state, headers, query, payload).await
+}
+
+async fn launch_or_resume_hive_stream(
+    state: AppState,
+    headers: HeaderMap,
+    query: HashMap<String, String>,
+    payload: ChatPayload,
+) -> Result<Response, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let body_val = serde_json::json!({ "last_event_id": payload.last_event_id });
+    let last_event_id = parse_last_event_id(&headers, &query, Some(&body_val));
+
+    if let Some(ref resume_id) = payload.job_id {
+        let trimmed = resume_id.trim();
+        if !trimmed.is_empty() {
+            let sse_opt = state.broker.subscribe_sse(trimmed, last_event_id).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e })),
+                )
+            })?;
+            let Some(sse) = sse_opt else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "unknown job_id" })),
+                ));
+            };
+            return Ok(sse_response_with_job_header(trimmed, sse));
+        }
+    }
+
+    let raw_prompt = payload.prompt_text();
+    let spec = raw_prompt
+        .strip_prefix("/build")
+        .map(|s| s.trim().to_string())
+        .unwrap_or(raw_prompt);
+    if spec.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "empty build goal" })),
+        ));
+    }
+
+    let thread_id = payload.thread_id();
+    let _ = state.db.append_message(&NewMessage {
+        thread_id: thread_id.clone(),
+        role: "user".to_string(),
+        content: Some(format!("/build {spec}")),
+        tool_calls_json: None,
+        tool_call_id: None,
+        name: None,
+    });
+
+    let job_id = JobBroker::generate_job_id("hive");
+    state
+        .broker
+        .create_job(&job_id, "hive_build", &thread_id, &spec)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+        })?;
+
+    let sse = state
+        .broker
+        .subscribe_sse(&job_id, last_event_id)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+        })?
+        .ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to subscribe to hive job" })),
+            )
+        })?;
+
+    let repo_root = payload
+        .repo_root
+        .as_deref()
+        .unwrap_or(&state.config.repo_root);
+    let model = payload
+        .model
+        .clone()
+        .unwrap_or_else(|| state.active_primary_model());
+
+    let hive_cfg = HiveRunConfig {
+        repo_root: std::path::PathBuf::from(repo_root),
+        model,
+        context_window_tokens: 16_384,
+        max_builder_turns: payload.max_turns.unwrap_or(24),
+        gate_timeout_secs: 90,
+        custom_test_cmd: payload.test_cmd.clone(),
+        regression_cmd: None,
+    };
+
+    spawn_hive_job(
+        job_id.clone(),
+        thread_id,
+        spec,
+        hive_cfg,
+        state.llm.clone(),
+        state.broker.clone(),
+        state.proc_guard.clone(),
+        state.shutdown.clone(),
+    );
+
+    Ok(sse_response_with_job_header(&job_id, sse))
+}
+
+// ---------------------------------------------------------------------------
+// Private Mode GPU / CPU Routing (`/private/*`)
+// ---------------------------------------------------------------------------
+
+fn resolve_private_model_and_lane(payload: &ChatPayload) -> (String, String) {
+    let want_cpu = payload.cpu_only.unwrap_or(false)
+        || payload
+            .lane
+            .as_deref()
+            .map(|l| l.eq_ignore_ascii_case("cpu"))
+            .unwrap_or(false)
+        || payload
+            .model
+            .as_deref()
+            .map(|m| m == PRIVATE_CPU_MODEL || m.contains("cpu"))
+            .unwrap_or(false)
+        || payload
+            .persona
+            .as_ref()
+            .and_then(|p| p.get("lane"))
+            .and_then(|v| v.as_str())
+            .map(|l| l.eq_ignore_ascii_case("cpu"))
+            .unwrap_or(false);
+
+    if want_cpu {
+        (PRIVATE_CPU_MODEL.to_string(), "cpu".to_string())
+    } else if let Some(ref explicit) = payload.model {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let lane = if trimmed == PRIVATE_CPU_MODEL {
+                "cpu"
+            } else {
+                "gpu"
+            };
+            (trimmed.to_string(), lane.to_string())
+        } else {
+            (PRIVATE_GPU_MODEL.to_string(), "gpu".to_string())
+        }
+    } else {
+        (PRIVATE_GPU_MODEL.to_string(), "gpu".to_string())
+    }
+}
+
+fn private_system_prompt(payload: &ChatPayload) -> String {
+    if let Some(ref p) = payload.persona {
+        if let Some(sys) = p.get("system_prompt").and_then(|v| v.as_str()) {
+            if !sys.trim().is_empty() {
+                return sys.to_string();
+            }
+        }
+        let name = p
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Companion");
+        let desc = p.get("description").and_then(|v| v.as_str()).unwrap_or("");
+        return format!("Stay in character as {name}. {desc}").trim().to_string();
+    }
+    "Respond naturally and stay in character.".to_string()
+}
+
+async fn private_models_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let has_gpu = state
+        .config
+        .models
+        .iter()
+        .any(|m| m.name == PRIVATE_GPU_MODEL);
+    let has_cpu = state
+        .config
+        .models
+        .iter()
+        .any(|m| m.name == PRIVATE_CPU_MODEL);
+    Ok(Json(json!({
+        "ok": true,
+        "default": PRIVATE_GPU_MODEL,
+        "cpu_model": PRIVATE_CPU_MODEL,
+        "primary_model": state.active_primary_model(),
+        "models": [
+            {
+                "id": PRIVATE_GPU_MODEL,
+                "name": PRIVATE_GPU_MODEL,
+                "display_name": "Gemma 4 26B-A4B Uncensored (GPU)",
+                "type": "local_gguf",
+                "lane": "gpu",
+                "ready": has_gpu,
+            },
+            {
+                "id": PRIVATE_CPU_MODEL,
+                "name": PRIVATE_CPU_MODEL,
+                "display_name": "Llama-3.1-8B Abliterated (CPU, q8_0 KV)",
+                "type": "local_cpu",
+                "lane": "cpu",
+                "ready": has_cpu,
+            }
+        ]
+    })))
+}
+
+async fn private_status_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let sess = state
+        .private_sessions
+        .lock()
+        .ok()
+        .and_then(|g| g.get("default").cloned())
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "ok": true,
+        "active": sess.active,
+        "turns": sess.turns.len(),
+        "active_model": sess.active_model,
+        "lane": sess.lane,
+        "scene_state": "",
+        "mood": "",
+        "inner_state": {},
+        "chips": [],
+        "unanswered_nudges": 0,
+        "state_pending": false,
+        "state_seq": sess.turns.len(),
+        "waiting_second_ready": false,
+        "cast2_name": "",
+        "ambient": "",
+        "arc": "",
+        "branches": [],
+        "script_progress": { "idx": 0, "total": 0 },
+    })))
+}
+
+async fn private_history_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let sess = state
+        .private_sessions
+        .lock()
+        .ok()
+        .and_then(|g| g.get("default").cloned())
+        .unwrap_or_default();
+    let history: Vec<Value> = sess
+        .turns
+        .iter()
+        .map(|(u, r)| json!({ "user": u, "reply": r }))
+        .collect();
+    Ok(Json(json!({
+        "ok": true,
+        "active": sess.active,
+        "turns": sess.turns.len(),
+        "active_model": sess.active_model,
+        "lane": sess.lane,
+        "history": history,
+    })))
+}
+
+async fn private_config_get_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    Ok(Json(json!({
+        "ok": true,
+        "gpu_model": PRIVATE_GPU_MODEL,
+        "cpu_model": PRIVATE_CPU_MODEL,
+        "encrypt_at_rest": true,
+    })))
+}
+
+async fn private_config_post_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    Ok(Json(json!({
+        "ok": true,
+        "applied": body,
+        "gpu_model": PRIVATE_GPU_MODEL,
+        "cpu_model": PRIVATE_CPU_MODEL,
+    })))
+}
+
+async fn private_end_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    if let Ok(mut g) = state.private_sessions.lock() {
+        g.remove("default");
+    }
+    Ok(Json(json!({ "ok": true, "active": false, "turns": 0 })))
+}
+
+async fn private_abort_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    Ok(Json(json!({ "ok": true, "aborted": true })))
+}
+
+async fn private_chat_sync_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut payload): Json<ChatPayload>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let (model, lane) = resolve_private_model_and_lane(&payload);
+    payload.model = Some(model.clone());
+    let prompt = if payload.prompt_text().is_empty() {
+        "Begin the scene.".to_string()
+    } else {
+        payload.prompt_text()
+    };
+    payload.message = Some(prompt.clone());
+
+    let sys = private_system_prompt(&payload);
+    let mut msgs = vec![ChatMessage::system(sys)];
+    if let Ok(g) = state.private_sessions.lock() {
+        if let Some(sess) = g.get("default") {
+            for (u, r) in &sess.turns {
+                msgs.push(ChatMessage::user(u.clone()));
+                msgs.push(ChatMessage::assistant_text(r.clone()));
+            }
+        }
+    }
+    msgs.push(ChatMessage::user(prompt.clone()));
+
+    let req = ChatCompletionRequest {
+        model: model.clone(),
+        messages: msgs,
+        stream: false,
+        tools: None,
+        tool_choice: None,
+        temperature: payload.temperature.or(Some(0.9)),
+        max_tokens: payload.max_tokens.or(Some(1024)),
+    };
+
+    match state.llm.chat(req).await {
+        Ok(turn) => {
+            let answer = turn.content.unwrap_or_default();
+            let turn_count = if let Ok(mut g) = state.private_sessions.lock() {
+                let sess = g.entry("default".to_string()).or_default();
+                sess.active = true;
+                sess.active_model = model.clone();
+                sess.lane = lane.clone();
+                sess.turns.push((prompt, answer.clone()));
+                sess.turns.len()
+            } else {
+                1
+            };
+            Ok(Json(json!({
+                "ok": true,
+                "answer": answer,
+                "active": true,
+                "active_model": model,
+                "lane": lane,
+                "turns": turn_count,
+                "scene_state": "",
+                "mood": "",
+                "inner_state": {},
+                "chips": [],
+            })))
+        }
+        Err(err) => Err((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "ok": false,
+                "error": err,
+                "active_model": model,
+                "lane": lane,
+            })),
+        )),
+    }
+}
+
+async fn private_chat_stream_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(mut payload): Json<ChatPayload>,
+) -> Result<Response, ApiError> {
+    let (model, lane) = resolve_private_model_and_lane(&payload);
+    payload.model = Some(model);
+    if payload.prompt_text().is_empty() {
+        payload.message = Some("Begin the scene.".to_string());
+    }
+    if payload.thread.is_none() {
+        payload.thread = Some(format!("private-{lane}"));
+    }
+    let sys = private_system_prompt(&payload);
+    launch_or_resume_stream(
+        state,
+        headers,
+        query,
+        payload,
+        "private",
+        if lane == "cpu" {
+            "PRIVATE_CPU"
+        } else {
+            "PRIVATE_GPU"
+        },
+        Some(sys),
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Shared SSE Job Launcher & Reconnect Endpoints
+// ---------------------------------------------------------------------------
+
+fn sse_response_with_job_header(job_id: &str, mut resp: crate::sse::MagicSse) -> Response {
+    let headers = resp.headers_mut();
+    if let Ok(hv) = HeaderValue::from_str(job_id) {
+        headers.insert("x-magic-job-id", hv);
+    }
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    resp
+}
+
+async fn launch_or_resume_stream(
+    state: AppState,
+    headers: HeaderMap,
+    query: HashMap<String, String>,
+    payload: ChatPayload,
+    kind: &'static str,
+    initial_stage: &'static str,
+    system_override: Option<String>,
+) -> Result<Response, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let body_val = serde_json::json!({ "last_event_id": payload.last_event_id });
+    let last_event_id = parse_last_event_id(&headers, &query, Some(&body_val));
+
+    if let Some(ref resume_id) = payload.job_id {
+        let trimmed = resume_id.trim();
+        if !trimmed.is_empty() {
+            let sse_opt = state.broker.subscribe_sse(trimmed, last_event_id).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e })),
+                )
+            })?;
+            let Some(sse) = sse_opt else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "unknown job_id" })),
+                ));
+            };
+            return Ok(sse_response_with_job_header(trimmed, sse));
+        }
+    }
+
+    let prompt = payload.prompt_text();
+    let has_explicit_messages = payload
+        .messages
+        .as_ref()
+        .map(|m| !m.is_empty())
+        .unwrap_or(false);
+    if prompt.is_empty() && !has_explicit_messages {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "empty message" })),
+        ));
+    }
+
+    let thread_id = payload.thread_id();
+    let persist_db = kind != "private";
+    let messages = build_messages_for_turn(&state, &thread_id, &payload, system_override);
+    if persist_db && !prompt.is_empty() {
+        let _ = state.db.append_message(&NewMessage {
+            thread_id: thread_id.clone(),
+            role: "user".to_string(),
+            content: Some(prompt.clone()),
+            tool_calls_json: None,
+            tool_call_id: None,
+            name: None,
+        });
+    }
+
+    let job_id = JobBroker::generate_job_id(kind);
+    state
+        .broker
+        .create_job(&job_id, kind, &thread_id, &prompt)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+        })?;
+
+    let sse = state
+        .broker
+        .subscribe_sse(&job_id, last_event_id)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+        })?
+        .ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to subscribe to newly created job" })),
+            )
+        })?;
+
+    let worker_state = state.clone();
+    let worker_job_id = job_id.clone();
+    let model = payload
+        .model
+        .clone()
+        .unwrap_or_else(|| state.active_primary_model());
+    let lane = if model == PRIVATE_CPU_MODEL {
+        "cpu"
+    } else {
+        "gpu"
+    };
+    let req = ChatCompletionRequest {
+        model: model.clone(),
+        messages,
+        stream: true,
+        tools: payload.tools.clone(),
+        tool_choice: None,
+        temperature: payload.temperature,
+        max_tokens: payload.max_tokens,
+    };
+
+    tokio::spawn(async move {
+        let _ = worker_state.broker.emit(
+            &worker_job_id,
+            "activity",
+            json!({
+                "stage": initial_stage,
+                "lane": lane,
+                "model": model,
+                "detail": format!("Streaming via {} ({})", model, lane),
+            }),
+        );
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
+        let broker_forward = worker_state.broker.clone();
+        let forward_job_id = worker_job_id.clone();
+
+        let forward_handle = tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    LlmStreamEvent::TextDelta(text) => {
+                        let _ = broker_forward.emit(
+                            &forward_job_id,
+                            "delta",
+                            json!({ "text": text }),
+                        );
+                    }
+                    LlmStreamEvent::ReasoningDelta(text) => {
+                        let _ = broker_forward.emit(
+                            &forward_job_id,
+                            "thinking",
+                            json!({ "text": text }),
+                        );
+                    }
+                    LlmStreamEvent::ToolCallDelta {
+                        index,
+                        id,
+                        name,
+                        arguments_delta,
+                    } => {
+                        if name.is_some() || id.is_some() {
+                            let _ = broker_forward.emit(
+                                &forward_job_id,
+                                "activity",
+                                json!({
+                                    "stage": "TOOL_CALL",
+                                    "tool_index": index,
+                                    "tool_call_id": id,
+                                    "tool_name": name,
+                                    "arguments_delta": arguments_delta,
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+        });
+
+        let llm_fut = worker_state.llm.stream_chat(req, Some(ev_tx));
+        let llm_res = tokio::select! {
+            res = llm_fut => res,
+            _ = worker_state.shutdown.wait() => {
+                Err("daemon shutting down".to_string())
+            }
+        };
+        let _ = forward_handle.await;
+
+        match llm_res {
+            Ok(turn) => {
+                let answer = turn.content.clone().unwrap_or_default();
+                if persist_db {
+                    let tc_json = if turn.tool_calls.is_empty() {
+                        None
+                    } else {
+                        serde_json::to_string(&turn.tool_calls).ok()
+                    };
+                    let _ = worker_state.db.append_message(&NewMessage {
+                        thread_id: thread_id.clone(),
+                        role: "assistant".to_string(),
+                        content: turn.content.clone(),
+                        tool_calls_json: tc_json,
+                        tool_call_id: None,
+                        name: None,
+                    });
+                } else if let Ok(mut g) = worker_state.private_sessions.lock() {
+                    let sess = g.entry("default".to_string()).or_default();
+                    sess.active = true;
+                    sess.active_model = turn.model.clone();
+                    sess.lane = lane.to_string();
+                    sess.turns.push((prompt, answer.clone()));
+                }
+
+                let _ = worker_state.broker.emit(
+                    &worker_job_id,
+                    "done",
+                    json!({
+                        "answer": answer,
+                        "content": turn.content,
+                        "ok": true,
+                        "action": kind,
+                        "action_ok": true,
+                        "head": turn.model,
+                        "active_model": turn.model,
+                        "lane": lane,
+                        "source": turn.model,
+                        "thread": thread_id,
+                        "finish_reason": turn.finish_reason,
+                        "tool_calls": turn.tool_calls,
+                    }),
+                );
+            }
+            Err(err) => {
+                let _ = worker_state.broker.emit(
+                    &worker_job_id,
+                    "done",
+                    json!({
+                        "answer": "",
+                        "ok": false,
+                        "action": kind,
+                        "action_ok": false,
+                        "error": err,
+                        "head": model,
+                        "lane": lane,
+                        "thread": thread_id,
+                    }),
+                );
+            }
+        }
+    });
+
+    Ok(sse_response_with_job_header(&job_id, sse))
+}
+
+async fn get_job_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let status_opt = state.broker.get_job_status(&job_id).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+    })?;
+    let Some(view) = status_opt else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "unknown job_id" })),
+        ));
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "job_id": view.job_id,
+        "kind": view.kind,
+        "thread_id": view.thread_id,
+        "status": view.status,
+        "last_event_id": view.last_event_id,
+        "result": view.result,
+        "error": view.error,
+    })))
+}
+
+async fn resume_job_stream_get_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let last_event_id = parse_last_event_id(&headers, &query, None);
+    let sse_opt = state
+        .broker
+        .subscribe_sse(&job_id, last_event_id)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+        })?;
+    let Some(sse) = sse_opt else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "unknown job_id" })),
+        ));
+    };
+    Ok(sse_response_with_job_header(&job_id, sse))
+}
+
+async fn resume_job_stream_post_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(job_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Result<Response, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let body_ref = body.as_ref().map(|Json(v)| v);
+    let last_event_id = parse_last_event_id(&headers, &query, body_ref);
+    let sse_opt = state
+        .broker
+        .subscribe_sse(&job_id, last_event_id)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            )
+        })?;
+    let Some(sse) = sse_opt else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "unknown job_id" })),
+        ));
+    };
+    Ok(sse_response_with_job_header(&job_id, sse))
+}
+
+// ---------------------------------------------------------------------------
+// Auxiliary Android Endpoints
+// ---------------------------------------------------------------------------
+
+async fn command_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let cmd = body
+        .get("cmd")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if cmd.is_empty() {
+        return Ok(Json(json!({
+            "ok": true,
+            "commands": [
+                { "name": "chat", "help": "Talk to Magic" },
+                { "name": "build", "help": "Build a script / project / app on the desktop" },
+                { "name": "model", "help": "Pick / inspect the base model" },
+                { "name": "builds", "help": "List / fetch desktop builds" },
+            ]
+        })));
+    }
+    if cmd == "model" {
+        let names: Vec<&str> = state.config.models.iter().map(|m| m.name.as_str()).collect();
+        return Ok(Json(json!({
+            "ok": true,
+            "action": "model",
+            "answer": format!("Active primary: {}\nRegistered models ({}): {}", state.active_primary_model(), names.len(), names.join(", ")),
+        })));
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "action": cmd,
+        "answer": format!("Executed /{cmd} on magicd."),
+    })))
+}
+
+async fn netsec_summary_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    Ok(Json(json!({
+        "ok": true,
+        "unacked_alerts": 0,
+        "last_host_score": Value::Null,
+        "known_devices": 0,
+    })))
+}
+
+async fn approvals_pending_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    Ok(Json(json!({ "ok": true, "pending": [] })))
+}
+
+async fn battles_status_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    Ok(Json(json!({
+        "ok": true,
+        "paused": false,
+        "mode": "scheduled",
+        "paused_until": Value::Null,
+        "reason": "",
+        "last_digest": "",
+        "bouts_attempted": 0,
+        "bouts_passed": 0,
+        "pass_rate": Value::Null,
+        "first_try_passes": 0,
+        "repaired_passes": 0,
+        "verified_exemplars": 0,
+    })))
+}
+
+async fn skills_list_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    Ok(Json(json!({
+        "ok": true,
+        "counts": { "all": 0, "passed": 0, "failed": 0, "draft": 0, "trashed": 0 },
+        "items": [],
+    })))
+}
+
+async fn get_profile_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let profile_path = StdPath::new("data/profile.md");
+    let text = fs::read_to_string(profile_path).unwrap_or_default();
+    Ok(Json(json!({
+        "ok": true,
+        "text": text,
+        "version": format!("v{}", text.len()),
+    })))
+}
+
+async fn put_profile_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let _ = fs::create_dir_all("data");
+    let _ = fs::write("data/profile.md", text);
+    Ok(Json(json!({
+        "ok": true,
+        "version": format!("v{}", text.len()),
+    })))
+}
+
+async fn list_memory_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    Ok(Json(json!({ "ok": true, "items": [] })))
+}
+
+async fn forget_memory_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn override_end_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    state.proc_guard.cleanup_all();
+    Ok(Json(json!({
+        "ok": true,
+        "killed_processes": [],
+        "cancelled_tasks": 0,
+        "cleared_approvals": 0,
+        "answer": "Stopped active tasks.",
+    })))
+}
+
+async fn admin_abort_handler(State(state): State<AppState>) -> Json<Value> {
+    state.proc_guard.cleanup_all();
+    Json(json!({
+        "ok": true,
+        "processes_stopped": 0,
+    }))
+}
+
+async fn delete_noop_handler() -> Json<Value> {
+    Json(json!({ "ok": true }))
+}

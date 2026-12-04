@@ -132,3 +132,4 @@ data/magic/lora_export/
 data/magic/rea/
 # REA sha256 result cache (vision/OCR scans, decompiles, strings)
 data/magic/rea_cache/
+rust/magicd/target/
