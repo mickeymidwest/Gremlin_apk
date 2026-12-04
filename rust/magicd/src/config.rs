@@ -14,6 +14,8 @@ pub struct ModelEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mmproj_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub mmproj_offload: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_format: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub n_gpu_layers: Option<i64>,
@@ -314,6 +316,7 @@ pub fn parse_models_yaml(text: &str) -> ModelsManifest {
                             "display_name" => entry.display_name = val,
                             "model_path" => entry.model_path = Some(val),
                             "mmproj_path" => entry.mmproj_path = Some(val),
+                            "mmproj_offload" => entry.mmproj_offload = val.parse::<bool>().ok(),
                             "chat_format" => entry.chat_format = Some(val),
                             "n_gpu_layers" => entry.n_gpu_layers = val.parse::<i64>().ok(),
                             "n_ctx" => entry.n_ctx = val.parse::<u64>().ok(),

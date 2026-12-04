@@ -161,6 +161,7 @@ pub fn build_router(state: AppState) -> Router {
         // Private Mode GPU (`gemma4-26b-a4b-uncensored`) & CPU (`llama-3.1-8b-abliterated`) routing
         .route("/private/models", get(private_models_handler))
         .route("/private/status", get(private_status_handler))
+        .route("/private/describe", post(describe_image_handler))
         .route("/private/history", get(private_history_handler))
         .route(
             "/private/config",
@@ -1455,6 +1456,72 @@ async fn private_models_handler(
             }
         ]
     })))
+}
+
+#[derive(serde::Deserialize)]
+struct DescribeImageRequest {
+    image_b64: String,
+    #[serde(default)]
+    image_mime: String,
+}
+
+/// Describe a persona photo with the local vision model, for the editor's
+/// "Describe from pic" helper. Runs on the private default (mmproj) model.
+async fn describe_image_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DescribeImageRequest>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let b64 = req.image_b64.trim();
+    if b64.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "image_b64 required" }))));
+    }
+    let mime = if req.image_mime.trim().is_empty() { "image/jpeg".to_string() } else { req.image_mime.trim().to_string() };
+    let rules = state.rules.current();
+    let wanted = rules.default_unfiltered.clone();
+    let registry = state
+        .llm
+        .backends()
+        .cloned()
+        .ok_or((StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "native backends not configured" }))))?;
+    let backend = registry
+        .resolve(&wanted)
+        .or_else(|| registry.resolve(&state.config.primary_model))
+        .ok_or((StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "no vision model available" }))))?;
+    backend
+        .warm()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))))?;
+    let base = backend
+        .base_url()
+        .ok_or((StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "backend has no HTTP url" }))))?;
+    let body = json!({
+        "model": backend.name(),
+        "temperature": 0.3,
+        "max_tokens": 220,
+        "chat_template_kwargs": { "enable_thinking": false },
+        "messages": [
+            { "role": "system", "content": "You describe the woman in one photo so a roleplay persona can be filled in. Output ONLY compact JSON: {\"hair\":\"...\",\"eyes\":\"...\",\"skin\":\"...\",\"build\":\"...\",\"looks\":\"one concrete sentence\"}. hair/eyes/skin/build are 2-4 words each; if unsure give the most likely read. No markdown, no prose outside the JSON." },
+            { "role": "user", "content": [
+                { "type": "text", "text": "Describe her appearance." },
+                { "type": "image_url", "image_url": { "url": format!("data:{mime};base64,{b64}") } }
+            ] }
+        ]
+    });
+    let resp = state
+        .llm
+        .post_url_json(&format!("{base}/v1/chat/completions"), &body, 300)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))))?;
+    let raw = resp["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string();
+    let json_slice = raw
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let fields = serde_json::from_str::<Value>(json_slice).unwrap_or_else(|_| json!({ "looks": raw }));
+    Ok(Json(json!({ "ok": true, "fields": fields, "raw": raw })))
 }
 
 async fn private_status_handler(

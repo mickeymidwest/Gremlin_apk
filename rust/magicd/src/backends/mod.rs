@@ -55,6 +55,11 @@ pub trait ModelBackend: Send + Sync {
     fn warm<'a>(&'a self) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// Local base URL when the backend exposes an OpenAI-ish HTTP server.
+    fn base_url(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Where native backends find their binaries / ports / logs.

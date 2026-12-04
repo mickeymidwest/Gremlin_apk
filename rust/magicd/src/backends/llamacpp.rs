@@ -43,6 +43,8 @@ pub enum ToolMode {
 pub struct ServerSpec {
     pub bin: PathBuf,
     pub model_path: String,
+    pub mmproj_path: Option<String>,
+    pub mmproj_offload: bool,
     pub host: String,
     pub port: u16,
     pub n_ctx: u64,
@@ -68,6 +70,8 @@ impl ServerSpec {
         Self {
             bin: bin.to_path_buf(),
             model_path: entry.model_path.clone().unwrap_or_default(),
+            mmproj_path: entry.mmproj_path.clone().filter(|p| !p.trim().is_empty()),
+            mmproj_offload: entry.mmproj_offload.unwrap_or(true),
             host: "127.0.0.1".into(),
             port,
             n_ctx: entry.n_ctx.unwrap_or(8192),
@@ -114,6 +118,12 @@ impl ServerSpec {
             if self.flash_attn { "on".into() } else { "off".into() },
             "--no-webui".into(),
         ];
+        if let Some(mmproj) = &self.mmproj_path {
+            a.extend(["--mmproj".into(), mmproj.clone()]);
+            if !self.mmproj_offload {
+                a.push("--no-mmproj-offload".into());
+            }
+        }
         if let Some(kv) = &self.kv_cache_type {
             a.extend(["-ctk".into(), kv.clone(), "-ctv".into(), kv.clone()]);
         }
@@ -665,6 +675,10 @@ impl ModelBackend for LlamaCppBackend {
         })
     }
 
+    fn base_url(&self) -> Option<String> {
+        Some(format!("http://127.0.0.1:{}", self.port()))
+    }
+
     fn status(&self) -> Value {
         let running = self
             .proc
@@ -719,6 +733,20 @@ mod tests {
         assert!(a.contains("--load-mode mmap"));
         assert!(a.contains("--jinja"));
         assert!(spec.is_gpu());
+    }
+
+    #[test]
+    fn mmproj_is_passed_for_vision_models() {
+        let mut e = gemma_entry();
+        e.mmproj_path = Some("/m/mmproj.gguf".into());
+        e.mmproj_offload = Some(false);
+        let spec = ServerSpec::from_entry(&e, Path::new("/bin/llama-server"), 8180, Path::new("/tmp"));
+        let a = spec.args().join(" ");
+        assert!(a.contains("--mmproj /m/mmproj.gguf"));
+        assert!(a.contains("--no-mmproj-offload"), "projector stays off the GPU");
+        // Without a projector the flag is absent.
+        let plain = ServerSpec::from_entry(&gemma_entry(), Path::new("/bin/llama-server"), 8180, Path::new("/tmp"));
+        assert!(!plain.args().join(" ").contains("--mmproj"));
     }
 
     #[test]
