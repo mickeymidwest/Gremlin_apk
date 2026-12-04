@@ -1,4 +1,5 @@
 pub mod api;
+pub mod backends;
 pub mod compactor;
 pub mod config;
 pub mod db;

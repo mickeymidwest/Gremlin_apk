@@ -3,7 +3,7 @@ use std::env;
 use std::fs;
 use std::path::Path;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ModelEntry {
     pub name: String,
     #[serde(rename = "type")]
@@ -29,6 +29,28 @@ pub struct ModelEntry {
     pub model_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flash_attn: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_mmap: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_mlock: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jinja: Option<bool>,
+    /// `native` (default) or `prompt` (schema injected into the system prompt).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calling: Option<String>,
+    /// Tensor-name regexes kept in host RAM (`llama-server -ot PATTERN=CPU`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpu_tensor_patterns: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat_penalty: Option<f64>,
 }
 
 impl ModelEntry {
@@ -85,6 +107,12 @@ pub struct Config {
     pub keepalive_secs: u64,
     pub ring_buffer_cap: usize,
     pub manage_inference: bool,
+    /// `native` (Rust backends + llama-server) or `python` (legacy :8080 worker).
+    pub inference_mode: String,
+    /// Explicit `llama-server` binary; otherwise `$PATH` and known build dirs.
+    pub llama_server_bin: Option<String>,
+    /// First localhost port for per-model llama-server processes.
+    pub native_base_port: u16,
 }
 
 impl Default for Config {
@@ -107,6 +135,9 @@ impl Default for Config {
             keepalive_secs: 10,
             ring_buffer_cap: 512,
             manage_inference: false,
+            inference_mode: "native".to_string(),
+            llama_server_bin: None,
+            native_base_port: 8180,
         }
     }
 }
@@ -166,6 +197,14 @@ pub fn default_four_model_roster() -> Vec<ModelEntry> {
     ]
 }
 
+fn parse_yaml_bool(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 fn unquote_yaml_scalar(raw: &str) -> String {
     let mut s = raw.trim();
     if !(s.starts_with('"') || s.starts_with('\'')) {
@@ -188,6 +227,7 @@ pub fn parse_models_yaml(text: &str) -> ModelsManifest {
     let mut manifest = ModelsManifest::default();
     let mut section = "";
     let mut current: Option<ModelEntry> = None;
+    let mut list_key: Option<String> = None;
     let mut in_system_prompt = false;
     let mut sys_prompt_indent: usize = 0;
     let mut sys_lines: Vec<String> = Vec::new();
@@ -236,6 +276,20 @@ pub fn parse_models_yaml(text: &str) -> ModelsManifest {
         }
 
         if section == "models" {
+            if indent >= 6 && list_key.is_some() {
+                if let Some(item) = trimmed.strip_prefix("- ") {
+                    if let (Some(entry), Some("cpu_tensor_patterns")) = (current.as_mut(), list_key.as_deref()) {
+                        let v = unquote_yaml_scalar(item);
+                        if !v.is_empty() {
+                            entry.cpu_tensor_patterns.push(v);
+                        }
+                    }
+                    continue;
+                }
+            }
+            if indent <= 4 {
+                list_key = None;
+            }
             if let Some(rest) = trimmed.strip_prefix("- name:") {
                 if let Some(m) = current.take() {
                     if !m.name.is_empty() {
@@ -268,6 +322,28 @@ pub fn parse_models_yaml(text: &str) -> ModelsManifest {
                             "n_threads" => entry.n_threads = val.parse::<u32>().ok(),
                             "model_id" => entry.model_id = Some(val),
                             "api_key_env" => entry.api_key_env = Some(val),
+                            "flash_attn" => entry.flash_attn = parse_yaml_bool(&val),
+                            "use_mmap" => entry.use_mmap = parse_yaml_bool(&val),
+                            "use_mlock" => entry.use_mlock = parse_yaml_bool(&val),
+                            "jinja" => entry.jinja = parse_yaml_bool(&val),
+                            "tool_calling" => entry.tool_calling = Some(val),
+                            "temperature" => entry.temperature = val.parse::<f64>().ok(),
+                            "top_p" => entry.top_p = val.parse::<f64>().ok(),
+                            "top_k" => entry.top_k = val.parse::<i64>().ok(),
+                            "repeat_penalty" => entry.repeat_penalty = val.parse::<f64>().ok(),
+                            "cpu_tensor_patterns" => {
+                                if val.is_empty() {
+                                    list_key = Some(key.to_string());
+                                } else {
+                                    entry.cpu_tensor_patterns = val
+                                        .trim_start_matches('[')
+                                        .trim_end_matches(']')
+                                        .split(',')
+                                        .map(unquote_yaml_scalar)
+                                        .filter(|p| !p.is_empty())
+                                        .collect();
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -439,6 +515,22 @@ impl Config {
                 }
             }
         }
+        if let Ok(v) = env::var("MAGICD_INFERENCE") {
+            let v = v.trim().to_ascii_lowercase();
+            if v == "native" || v == "python" {
+                cfg.inference_mode = v;
+            }
+        }
+        if let Ok(v) = env::var("MAGICD_LLAMA_SERVER") {
+            if !v.trim().is_empty() {
+                cfg.llama_server_bin = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = env::var("MAGICD_NATIVE_PORT_BASE") {
+            if let Ok(p) = v.trim().parse::<u16>() {
+                cfg.native_base_port = p;
+            }
+        }
         if let Ok(v) = env::var("MAGIC_MANAGE_INFERENCE") {
             if v == "1" || v.eq_ignore_ascii_case("true") {
                 cfg.manage_inference = true;
@@ -527,6 +619,19 @@ impl Config {
             if arg == "--manage-inference" {
                 cfg.manage_inference = true;
                 i += 1;
+                continue;
+            }
+            if arg == "--inference" && i + 1 < collected.len() {
+                let v = collected[i + 1].trim().to_ascii_lowercase();
+                if v == "native" || v == "python" {
+                    cfg.inference_mode = v;
+                }
+                i += 2;
+                continue;
+            }
+            if arg == "--llama-server-bin" && i + 1 < collected.len() {
+                cfg.llama_server_bin = Some(collected[i + 1].clone());
+                i += 2;
                 continue;
             }
             if arg == "--repo-root" && i + 1 < collected.len() {

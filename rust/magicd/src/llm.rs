@@ -2,6 +2,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 
@@ -277,6 +278,13 @@ struct SyncMessageWire {
 pub struct LlamaClient {
     http: Client,
     base_url: String,
+    /// Path appended to `base_url` for chat completions.
+    endpoint_path: String,
+    /// Optional bearer token (OpenAI-compatible remote endpoints).
+    api_key: Option<String>,
+    /// Native per-model backends. When set, `chat` / `stream_chat` route by
+    /// model name and never touch `base_url`.
+    backends: Option<Arc<crate::backends::BackendRegistry>>,
 }
 
 impl LlamaClient {
@@ -288,22 +296,74 @@ impl LlamaClient {
         Self {
             http,
             base_url: base_url.into().trim_end_matches('/').to_string(),
+            endpoint_path: "/v1/chat/completions".to_string(),
+            api_key: None,
+            backends: None,
         }
+    }
+
+    /// Client for an OpenAI-compatible endpoint whose chat-completions URL is
+    /// `base_url + endpoint_path` (e.g. Gemini's `/v1beta/openai` + `/chat/completions`).
+    pub fn openai_compatible(
+        base_url: impl Into<String>,
+        endpoint_path: impl Into<String>,
+        api_key: Option<String>,
+    ) -> Self {
+        let mut c = Self::new(base_url);
+        c.endpoint_path = endpoint_path.into();
+        c.api_key = api_key;
+        c
+    }
+
+    /// Route requests through native backends instead of `base_url`.
+    pub fn with_backends(mut self, registry: Arc<crate::backends::BackendRegistry>) -> Self {
+        self.backends = Some(registry);
+        self
+    }
+
+    pub fn backends(&self) -> Option<&Arc<crate::backends::BackendRegistry>> {
+        self.backends.as_ref()
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
 
-    pub async fn chat(&self, mut req: ChatCompletionRequest) -> Result<LlmTurnResult, String> {
-        req.stream = false;
-        let url = format!("{}/v1/chat/completions", self.base_url);
+    /// `GET {base_url}/health` returns 2xx within `timeout`.
+    pub async fn health_ok(&self, timeout: std::time::Duration) -> bool {
+        let url = format!("{}/health", self.base_url);
+        matches!(
+            self.http.get(&url).timeout(timeout).send().await,
+            Ok(r) if r.status().is_success()
+        )
+    }
+
+    fn post(&self, url: &str) -> reqwest::RequestBuilder {
+        let rb = self.http.post(url);
+        match self.api_key.as_deref() {
+            Some(k) if !k.is_empty() => rb.bearer_auth(k),
+            _ => rb,
+        }
+    }
+
+    pub async fn chat(&self, req: ChatCompletionRequest) -> Result<LlmTurnResult, String> {
+        if let Some(be) = self.backends.as_ref().and_then(|r| r.resolve(&req.model)) {
+            return be.generate_with_tools(req).await;
+        }
         let fallback_model = req.model.clone();
+        let body = serde_json::to_value(&req).map_err(|e| format!("request encode error: {e}"))?;
+        self.http_chat(body, &fallback_model).await
+    }
+
+    /// Non-streaming POST of a raw JSON body (lets backends add server-specific fields).
+    pub async fn http_chat(&self, mut body: Value, fallback_model: &str) -> Result<LlmTurnResult, String> {
+        body["stream"] = Value::Bool(false);
+        let url = format!("{}{}", self.base_url, self.endpoint_path);
+        let fallback_model = fallback_model.to_string();
 
         let resp = self
-            .http
             .post(&url)
-            .json(&req)
+            .json(&body)
             .send()
             .await
             .map_err(|e| format!("llama-server POST {url} failed: {e}"))?;
@@ -354,17 +414,31 @@ impl LlamaClient {
 
     pub async fn stream_chat(
         &self,
-        mut req: ChatCompletionRequest,
+        req: ChatCompletionRequest,
         event_tx: Option<mpsc::UnboundedSender<LlmStreamEvent>>,
     ) -> Result<LlmTurnResult, String> {
-        req.stream = true;
-        let url = format!("{}/v1/chat/completions", self.base_url);
+        if let Some(be) = self.backends.as_ref().and_then(|r| r.resolve(&req.model)) {
+            return be.generate_stream(req, event_tx).await;
+        }
         let fallback_model = req.model.clone();
+        let body = serde_json::to_value(&req).map_err(|e| format!("request encode error: {e}"))?;
+        self.http_stream_chat(body, &fallback_model, event_tx).await
+    }
+
+    /// Streaming POST of a raw JSON body.
+    pub async fn http_stream_chat(
+        &self,
+        mut body: Value,
+        fallback_model: &str,
+        event_tx: Option<mpsc::UnboundedSender<LlmStreamEvent>>,
+    ) -> Result<LlmTurnResult, String> {
+        body["stream"] = Value::Bool(true);
+        let url = format!("{}{}", self.base_url, self.endpoint_path);
+        let fallback_model = fallback_model.to_string();
 
         let resp = self
-            .http
             .post(&url)
-            .json(&req)
+            .json(&body)
             .send()
             .await
             .map_err(|e| format!("llama-server stream POST {url} failed: {e}"))?;

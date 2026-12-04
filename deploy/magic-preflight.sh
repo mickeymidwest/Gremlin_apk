@@ -6,6 +6,12 @@
 #   existing Tailscale endpoint `100.122.58.85:8765` and `data/server_token.txt`
 #   pairing token used by the Android app).
 #
+# Inference (Phase 1 native backends): magicd supervises one `llama-server` per
+# local GGUF itself -- no Python `:8080` worker. Roll back to the Python worker
+# without touching code:
+#   MAGICD_INFERENCE=python systemctl --user restart magic.service
+#   (or edit ~/.config/systemd/user/magic.service.d/native-inference.conf)
+#
 # Instant 1-command rollback to legacy Python `magic_core`:
 #   ./deploy/magic-preflight.sh --legacy-python
 #   # or: MAGIC_LEGACY_PYTHON=1 systemctl --user restart magic.service
@@ -60,10 +66,11 @@ if [ ! -x "$MAGICD_BIN" ]; then
     exec "$ROOT/venv/bin/python" "$ROOT/main.py" serve "$PORT" "${PASSTHROUGH_ARGS[@]}"
 fi
 
-echo "[preflight] launching native Rust daemon: $MAGICD_BIN on ${HOST}:${PORT}"
+echo "[preflight] launching native Rust daemon: $MAGICD_BIN on ${HOST}:${PORT} (inference: ${MAGICD_INFERENCE:-native})"
 exec "$MAGICD_BIN" \
     --host "$HOST" \
     --port "$PORT" \
     --models-yaml "$ROOT/config/models.yaml" \
     --manage-inference \
+    --inference "${MAGICD_INFERENCE:-native}" \
     "${PASSTHROUGH_ARGS[@]}"

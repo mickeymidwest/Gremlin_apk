@@ -244,6 +244,7 @@ async fn health_handler(State(state): State<AppState>) -> Json<Value> {
         "models_count": state.config.models.len(),
         "llama_server_url": state.config.llama_server_url,
         "journal_mode": stats.journal_mode,
+        "inference": state.llm.backends().map(|r| r.status()),
     }))
 }
 
