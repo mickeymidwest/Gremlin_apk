@@ -1253,6 +1253,10 @@ pub fn private_system_prompt(rules: &PrivateRules, persona: Option<&Value>, guid
     if let Some(register) = register_note(pstr(persona, "register")) {
         parts.push(register);
     }
+    let era = pstr(persona, "era_note");
+    if !era.is_empty() {
+        parts.push(format!("ERA: {era} -- body and vocabulary match this age, not her profile's main age."));
+    }
     let hair_now = match pstr(persona, "hair_state") {
         "loose" => "loose and falling forward",
         "tied" => "tied up, coming down",
@@ -1822,6 +1826,8 @@ mod tests {
         assert!(styled_sp.contains("PROSE: terse"));
         assert!(styled_sp.contains("POV: told from Mickey"));
         assert!(styled_sp.contains("DIALOGUE FORWARD"));
+        let eras = serde_json::json!({"name": "Naomi", "age": "7", "era_note": "seven, missing teeth, in the pink room"});
+        assert!(private_system_prompt(&r, Some(&eras), "").contains("ERA: seven, missing teeth"));
 
         // Resumed scenes carry arc, bookmark, recap, canon and a continuity rule.
         let resumed = serde_json::json!({
