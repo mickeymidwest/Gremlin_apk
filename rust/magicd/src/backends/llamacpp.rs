@@ -788,6 +788,26 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_block_before_tool_call_is_split_off() {
+        let allowed: HashSet<String> = ["read".to_string()].into_iter().collect();
+        let text = "<|channel>thought\nI should look at the file first.<channel|><tool_call>{\"name\": \"read\", \"arguments\": {\"path\": \"README.md\"}}</tool_call>";
+        let out = normalize_turn(turn(Some(text), vec![]), "gemma", true, &allowed);
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].function.name, "read");
+        assert!(out.reasoning.unwrap().contains("look at the file"));
+        assert!(out.content.is_none());
+    }
+
+    #[test]
+    fn tool_turn_budget_survives_reasoning() {
+        // Turn-10 regression: a reasoning block must not be able to eat the
+        // whole tool-turn budget, whatever the caller asked for.
+        for asked in [None, Some(256), Some(1536)] {
+            assert!(toolparse::effective_max_tokens(asked, true, true) >= toolparse::TOOL_MAX_TOKENS_FLOOR);
+        }
+    }
+
+    #[test]
     fn parses_overflow_error() {
         let e = r#"llama-server HTTP 400 Bad Request: {"error":{"code":400,"message":"request (17981 tokens) exceeds the available context size (16384 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":17981,"n_ctx":16384}}"#;
         assert_eq!(parse_n_prompt_tokens(e), Some(17981));

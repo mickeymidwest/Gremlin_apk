@@ -676,6 +676,26 @@ mod tests {
     }
 
     #[test]
+    fn flat_read_call_exact_shape() {
+        let text = r#"{"name": "read", "path": "src/main.rs"}"#;
+        let (cleaned, calls) = extract_text_tool_calls(text, &allowed(&["read"]));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "read");
+        assert_eq!(args_of(&calls[0]), serde_json::json!({"path": "src/main.rs"}));
+        assert!(cleaned.is_empty());
+    }
+
+    #[test]
+    fn nested_arguments_json() {
+        let text = r#"{"name": "edit", "arguments": {"path": "a.py", "opts": {"replace_all": true, "lines": [1, 2]}}}"#;
+        let (_, calls) = extract_text_tool_calls(text, &allowed(&["edit"]));
+        assert_eq!(calls.len(), 1);
+        let a = args_of(&calls[0]);
+        assert_eq!(a["opts"]["replace_all"], true);
+        assert_eq!(a["opts"]["lines"], serde_json::json!([1, 2]));
+    }
+
+    #[test]
     fn unclosed_call_with_missing_brace_and_raw_newlines() {
         let text = "<tool_call>{\"name\": \"write\", \"arguments\": {\"path\": \"a.py\", \"content\": \"def f():\n    return 1\n\"}";
         let (_, calls) = extract_text_tool_calls(text, &allowed(&["write"]));
