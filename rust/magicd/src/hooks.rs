@@ -1118,6 +1118,9 @@ fn pstr<'a>(p: Option<&'a Value>, k: &str) -> &'a str {
 /// Server-side Private system prompt. The adult framing is always appended
 /// here, so a client-supplied `system_prompt` can add character detail but
 /// can never remove the age-floor rules.
+/// Who Mickey is, used whenever a persona leaves its "about you" box blank.
+pub const USER_DEFAULT: &str = "Mickey -- 5'7\", 170 lbs, mixed black and white, bald with a beard, hung like a horse (8 inches).";
+
 pub fn private_system_prompt(rules: &PrivateRules, persona: Option<&Value>, guide: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     let custom = pstr(persona, "system_prompt");
@@ -1127,9 +1130,7 @@ pub fn private_system_prompt(rules: &PrivateRules, persona: Option<&Value>, guid
         let name = Some(pstr(persona, "name")).filter(|s| !s.is_empty()).unwrap_or("Companion");
         parts.push(format!("You are {name}."));
         let desc = pstr(persona, "description");
-        if !desc.is_empty() {
-            parts.push(desc.to_string());
-        }
+        parts.push(if desc.is_empty() { USER_DEFAULT.to_string() } else { desc.to_string() });
     } else {
         parts.push("Respond naturally and stay in character.".to_string());
     }
@@ -1702,6 +1703,11 @@ mod tests {
         assert!(scene_sp.contains("REGISTER -- a child"));
         assert!(scene_sp.contains("WEARING RIGHT NOW: sleep clothes"));
         assert!(pace_stage(Some(&scene), 0).contains("HIGH RISK"));
+        // Blank "about you" falls back to the hard-coded Mickey profile.
+        assert!(scene_sp.contains(USER_DEFAULT));
+        let with_desc = serde_json::json!({"name": "X", "description": "a tall stranger"});
+        assert!(private_system_prompt(&r, Some(&with_desc), "").contains("a tall stranger"));
+        assert!(!private_system_prompt(&r, Some(&with_desc), "").contains(USER_DEFAULT));
     }
 
     #[test]
