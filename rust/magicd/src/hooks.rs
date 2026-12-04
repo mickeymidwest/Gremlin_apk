@@ -1213,6 +1213,35 @@ pub fn private_system_prompt(rules: &PrivateRules, persona: Option<&Value>, guid
     for line in kinship(persona.unwrap_or(&Value::Null), pstr(persona, "name")) {
         parts.push(line);
     }
+
+    let home = pstr(persona, "scene_home");
+    if !home.is_empty() {
+        parts.push(format!("THE HOUSE: {home}"));
+    }
+    let knows = pstr(persona, "who_knows");
+    if !knows.is_empty() {
+        parts.push(format!("WHO KNOWS WHAT: {knows}"));
+    }
+    if let Some(outfit) = outfit_note(pstr(persona, "outfit_set")) {
+        parts.push(outfit);
+    }
+    if let Some(register) = register_note(pstr(persona, "register")) {
+        parts.push(register);
+    }
+    if let Some(risk) = slider(persona, "risk") {
+        if risk != 50 {
+            let band = if risk >= 80 {
+                "high -- the house is one bad second from catching you; use it constantly"
+            } else if risk >= 60 {
+                "raised -- someone could walk in at any moment; let one near-miss land"
+            } else if risk <= 20 {
+                "low -- nobody is coming, take the time"
+            } else {
+                "normal"
+            };
+            parts.push(format!("RISK OF BEING CAUGHT ({risk}): {band}."));
+        }
+    }
     parts.push(rules.adult_framing_instruction.trim().to_string());
     let style = pstr(persona, "style");
     if !style.is_empty() && !rules.tone_rule_prefix.is_empty() {
@@ -1235,6 +1264,31 @@ pub fn private_system_prompt(rules: &PrivateRules, persona: Option<&Value>, guid
         parts.push(rules.writing_quality_lock.trim().to_string());
     }
     parts.join("\n\n")
+}
+
+fn outfit_note(set: &str) -> Option<String> {
+    let text = match set.trim().to_ascii_lowercase().as_str() {
+        "" => return None,
+        "school" => "school uniform -- skirt, white shirt, socks".to_string(),
+        "sleep" => "sleep clothes -- big shirt, bare legs".to_string(),
+        "prom" | "party" => "dressed up -- party dress and heels".to_string(),
+        "swim" => "swimsuit".to_string(),
+        "shirt" => "nothing but Mickey's shirt".to_string(),
+        "nothing" => "nothing at all".to_string(),
+        other => other.to_string(),
+    };
+    Some(format!("WEARING RIGHT NOW: {text}."))
+}
+
+fn register_note(register: &str) -> Option<String> {
+    let text = match register.trim().to_ascii_lowercase().as_str() {
+        "" => return None,
+        "kid" => "REGISTER -- a child: simple words, short sentences, 'cos', gets distracted mid-point, calls things 'gross' and then keeps staring.",
+        "teen" => "REGISTER -- a teenager: casual, clipped, 'whatever', half-laughs, embarrassed then bold.",
+        "mom" => "REGISTER -- the mother: measured, warm, drops her voice instead of raising it, says 'sweetheart' like a verdict.",
+        other => return Some(format!("REGISTER: {other}")),
+    };
+    Some(text.to_string())
 }
 
 fn slider(persona: Option<&Value>, key: &str) -> Option<u32> {
@@ -1292,7 +1346,13 @@ pub fn pace_stage(persona: Option<&Value>, turns: usize) -> String {
         pace = Some(33);
     }
     let lead = pstr(Some(p), "lead_mode") == "her";
-    match pace {
+    let risk = slider(Some(p), "risk");
+    let near_miss = match risk {
+        Some(r) if r >= 80 => Some("\n\n[DIRECTOR: HIGH RISK -- work in TWO near-catch beats this reply: a door, footsteps, a voice too close, a blanket snatched up.]"),
+        Some(r) if r >= 60 => Some("\n\n[DIRECTOR: RISK -- land ONE near-catch beat this reply even if the scene is calm: a floorboard, a door handle, someone calling a name.]"),
+        _ => None,
+    };
+    let mut stage = match pace {
         Some(p) if p >= 67 => "\n\n[DIRECTOR: fast pace -- you're driving; don't stall or pad, take the lead and get to the explicit action in this reply.]".to_string(),
         Some(p) if p > 33 && (lead || p != 50 || turns > 0) => {
             "\n\n[DIRECTOR: take initiative -- don't just react or echo; make your own move or suggest what happens next.]".to_string()
@@ -1314,7 +1374,11 @@ pub fn pace_stage(persona: Option<&Value>, turns: usize) -> String {
                 String::new()
             }
         }
+    };
+    if let Some(nm) = near_miss {
+        stage.push_str(nm);
     }
+    stage
 }
 
 /// Keep the newest `max_turns` turns, then drop oldest until under `max_chars`.
@@ -1625,6 +1689,19 @@ mod tests {
         assert!(fam_sp.contains("Jessica is also in the scene. her little sister Age: 12 (a child)."));
         assert!(fam_sp.contains("Jessica's tone right now: Manipulative (steers with pouts)."));
         assert!(!fam_sp.contains("an adult)"));
+
+        // House board, risk, register and outfit all reach the prompt.
+        let scene = serde_json::json!({
+            "name": "Jessica", "age": "7", "scene_home": "Mom: at work until 6; Dad: lounge, door ajar",
+            "who_knows": "Dad suspects", "risk": 80, "register": "kid", "outfit_set": "sleep"
+        });
+        let scene_sp = private_system_prompt(&r, Some(&scene), "");
+        assert!(scene_sp.contains("THE HOUSE: Mom: at work until 6"));
+        assert!(scene_sp.contains("WHO KNOWS WHAT: Dad suspects"));
+        assert!(scene_sp.contains("RISK OF BEING CAUGHT (80)"));
+        assert!(scene_sp.contains("REGISTER -- a child"));
+        assert!(scene_sp.contains("WEARING RIGHT NOW: sleep clothes"));
+        assert!(pace_stage(Some(&scene), 0).contains("HIGH RISK"));
     }
 
     #[test]
