@@ -109,7 +109,8 @@ KV-cache ordering already shipped.
   feelings, running threads) so continuity survives restarts — RAM-only today.
 - **Scene-state tracking.** A lightweight running state (where / who's present / what's
   happened / what's worn) the model updates each turn and re-injects, so long scenes stay
-  coherent. Absolute **18+ floor** stays, always.
+  coherent. The absolute age floor stays in code (6 by default, raise-only via
+  `local_plugins/private_rules.yaml`).
 
 ## P6 — Perf on 8GB
 

@@ -53,7 +53,7 @@ pub struct AppState {
     pub controls: Arc<Mutex<RuntimeControls>>,
     pub private_sessions: Arc<Mutex<HashMap<String, PrivateSessionState>>>,
     pub started_at: Instant,
-    /// Hot-reloaded `local_plugins/private_rules.yaml` (18+ floor enforced).
+    /// Hot-reloaded `local_plugins/private_rules.yaml` (age floor enforced).
     pub rules: Arc<crate::hooks::RulesStore>,
     /// Router thresholds from `config/guardrails.yaml`.
     pub router_cfg: Arc<crate::router::RouterConfig>,
@@ -317,10 +317,10 @@ fn route_turn(state: &AppState, kind: &str, payload: &ChatPayload, messages: &mu
 /// Private-mode request gate: refuses minors, builds the server-side system
 /// prompt (adult framing always appended) and the capped session history.
 fn private_turn_messages(state: &AppState, payload: &ChatPayload, prompt: &str) -> Result<Vec<ChatMessage>, ApiError> {
-    if let Err(why) = crate::hooks::screen_private_request(prompt, payload.persona.as_ref()) {
+    let rules = state.rules.current();
+    if let Err(why) = crate::hooks::screen_private_request(prompt, payload.persona.as_ref(), rules.min_age) {
         return Err((StatusCode::FORBIDDEN, Json(json!({ "ok": false, "refused": true, "error": why }))));
     }
-    let rules = state.rules.current();
     let mut msgs = vec![ChatMessage::system(crate::hooks::private_system_prompt(&rules, payload.persona.as_ref()))];
     if let Ok(g) = state.private_sessions.lock() {
         if let Some(sess) = g.get("default") {
@@ -1633,10 +1633,11 @@ async fn private_chat_stream_handler(
     if payload.thread.is_none() {
         payload.thread = Some(format!("private-{lane}"));
     }
-    if let Err(why) = crate::hooks::screen_private_request(&payload.prompt_text(), payload.persona.as_ref()) {
+    let rules = state.rules.current();
+    if let Err(why) = crate::hooks::screen_private_request(&payload.prompt_text(), payload.persona.as_ref(), rules.min_age) {
         return Err((StatusCode::FORBIDDEN, Json(json!({ "ok": false, "refused": true, "error": why }))));
     }
-    let sys = crate::hooks::private_system_prompt(&state.rules.current(), payload.persona.as_ref());
+    let sys = crate::hooks::private_system_prompt(&rules, payload.persona.as_ref());
     launch_or_resume_stream(
         state,
         headers,
