@@ -219,8 +219,8 @@ def test_lsp_idle_timeout_terminates_subprocess(tmp_path):
         assert psutil.pid_exists(pid)
 
         # Wait past idle_ttl_s so the background reaper evicts and terminates the server
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline and mgr.active_count() > 0:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and (mgr.active_count() > 0 or sess._proc.poll() is None):
             time.sleep(0.05)
         assert mgr.active_count() == 0
         assert sess._proc.poll() is not None

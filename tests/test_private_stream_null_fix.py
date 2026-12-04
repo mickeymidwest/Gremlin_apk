@@ -743,3 +743,355 @@ def test_multi_girl_sse_stream_prefixes_live_deltas_and_chains_girl_turns(monkey
     finally:
         loop.call_soon_threadsafe(loop.stop)
         t.join(timeout=2)
+
+
+def test_long_multi_girl_sse_stream_exceeding_512_deltas_persists_and_shows_in_history(monkeypatch):
+    import threading
+    from flask import Flask
+    from magic_core.backends.base import ModelBackend, ModelInfo, GenerationResult
+
+    pc._sessions.clear()
+    app = Flask(__name__)
+    loop = asyncio.new_event_loop()
+    t = threading.Thread(target=loop.run_forever, daemon=True)
+    t.start()
+
+    class _ManyDeltasTwoGirlBackend(ModelBackend):
+        def __init__(self):
+            super().__init__(ModelInfo(name="fake", kind="local"))
+
+        async def generate(self, prompt, system=None, max_tokens=900, temperature=0.9, history=None):
+            return GenerationResult(model="fake", text="SCENE: Living room")
+
+        async def generate_stream(self, prompt, system=None, max_tokens=900, temperature=0.9, history=None):
+            if "SANDBOXED TURN — Maya Farrell ALONE" in prompt:
+                yield "Maya Farrell: "
+                for idx in range(320):
+                    yield f"m{idx} "
+            elif "SANDBOXED TURN — Cory Chase ALONE" in prompt:
+                yield "Cory Chase: "
+                for idx in range(320):
+                    yield f"c{idx} "
+
+    be = _ManyDeltasTwoGirlBackend()
+
+    class _Reg:
+        def primary_model_name(self):
+            return "fake"
+
+        def get(self, name):
+            return be if name == "fake" else None
+
+        def all(self):
+            return {"fake": be}
+
+    persona = {"name": "Cory Chase", "second": {"name": "Maya Farrell"}}
+    try:
+        monkeypatch.setattr(vram, "ensure_only", lambda reg, keep=None: asyncio.sleep(0))
+        pc.register(app, {"registry": _Reg(), "loop": loop, "check_auth": lambda: None})
+        client = app.test_client()
+        resp = client.post(
+            "/private/chat/stream",
+            json={"message": "Maya and Cory, tell me everything.", "persona": persona},
+        )
+        body = resp.get_data(as_text=True)
+        events = [
+            json.loads(ln[len("data:"):].strip())
+            for ln in body.splitlines()
+            if ln.startswith("data:")
+        ]
+        done_evs = [ev for ev in events if ev.get("type") == "done"]
+        assert len(done_evs) == 1
+        assert done_evs[0]["ok"] is True
+        assert done_evs[0]["turns"] == 1
+        assert "Maya Farrell:" in done_evs[0]["answer"]
+        assert "Cory Chase:" in done_evs[0]["answer"]
+
+        hist = client.get("/private/history").get_json()
+        assert hist["active"] is True
+        assert len(hist["history"]) == 1
+        assert "Maya Farrell:" in hist["history"][0]["reply"]
+        assert "Cory Chase:" in hist["history"][0]["reply"]
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        t.join(timeout=2)
+
+
+def test_summon_triggered_and_cast2_active_in_session_meta():
+    assert pc._summon_triggered("Bring Maya in", "Maya Farrell", name1="Cory Chase") is True
+    assert pc._summon_triggered("call in Maya", "Maya Farrell", name1="Cory Chase") is True
+    assert pc._summon_triggered("let her in now", "Maya Farrell", name1="Cory Chase") is True
+    assert pc._summon_triggered("come inside", "Maya Farrell", name1="Cory Chase") is True
+    assert pc._summon_triggered("don't bring her yet", "Maya Farrell", name1="Cory Chase") is False
+
+    persona = {
+        "name": "Cory Chase",
+        "second_waits": True,
+        "wait_turns": 2,
+        "second": {"name": "Maya Farrell"},
+    }
+    key = "test-summon-meta"
+    pc._sessions[key] = {"turns": [("hi", "Cory Chase: Hey")], "last": 0.0, "persona": persona}
+    try:
+        eff, _ = pc._resolve_cast(persona, key, "Bring Maya in", turn_count=1)
+        assert "second" in eff
+        meta = pc._session_meta(key, persona)
+        assert meta["cast2_active"] is True
+    finally:
+        pc._sessions.pop(key, None)
+
+
+def test_multi_girl_pauses_until_cpu_loads_girl2_and_falls_back_if_cpu_empty(monkeypatch):
+    import threading
+    from flask import Flask
+    from magic_core.backends.base import ModelBackend, ModelInfo, GenerationResult
+
+    pc._sessions.clear()
+    app = Flask(__name__)
+    loop = asyncio.new_event_loop()
+    t = threading.Thread(target=loop.run_forever, daemon=True)
+    t.start()
+    timeline = []
+
+    class _GpuGirl1(ModelBackend):
+        def __init__(self):
+            super().__init__(ModelInfo(name="mn-violet-lotus-12b", kind="local_gguf"))
+
+        async def generate(self, prompt, system=None, max_tokens=900, temperature=0.9, history=None):
+            return GenerationResult(model="mn-violet-lotus-12b", text="SCENE: Living room")
+
+        async def generate_stream(self, prompt, system=None, max_tokens=900, temperature=0.9, history=None):
+            timeline.append("girl1_gen_start")
+            yield "Cory Chase: Hey, come join us!"
+
+    class _CpuGirl2(ModelBackend):
+        is_cpu = True
+
+        def __init__(self):
+            super().__init__(ModelInfo(name="l3-8b-stheno-v3.2-cpu", kind="local_cpu"))
+            self._proc = None
+            self.warmed = False
+
+        async def warmup(self):
+            timeline.append("cpu_warmup_start")
+            await asyncio.sleep(0.02)
+            self.warmed = True
+            self._proc = type("Proc", (), {"poll": staticmethod(lambda: None)})()
+            timeline.append("cpu_warmup_done")
+
+        async def generate(self, prompt, system=None, max_tokens=900, temperature=0.9, history=None):
+            return GenerationResult(model="l3-8b-stheno-v3.2-cpu", text="ok")
+
+        async def generate_stream(self, prompt, system=None, max_tokens=900, temperature=0.9, history=None):
+            assert self.warmed is True
+            timeline.append("girl2_gen_start")
+            yield "Maya Farrell: Right behind you, Cory!"
+
+    gpu_be = _GpuGirl1()
+    cpu_be = _CpuGirl2()
+
+    class _Reg:
+        def primary_model_name(self):
+            return "mn-violet-lotus-12b"
+
+        def get(self, name):
+            if name == "mn-violet-lotus-12b":
+                return gpu_be
+            if name == "l3-8b-stheno-v3.2-cpu":
+                return cpu_be
+            return None
+
+        def all(self):
+            return {"mn-violet-lotus-12b": gpu_be, "l3-8b-stheno-v3.2-cpu": cpu_be}
+
+    persona = {
+        "name": "Cory Chase",
+        "unfiltered": True,
+        "unfiltered_model": "mn-violet-lotus-12b",
+        "second_waits": True,
+        "wait_turns": 2,
+        "second": {"name": "Maya Farrell", "unfiltered_model": "l3-8b-stheno-v3.2-cpu"},
+    }
+    try:
+        monkeypatch.setattr(vram, "ensure_only", lambda reg, keep=None: asyncio.sleep(0))
+        pc.register(app, {"registry": _Reg(), "loop": loop, "check_auth": lambda: None})
+        client = app.test_client()
+        resp = client.post(
+            "/private/chat/stream",
+            json={"message": "Cory, bring Maya in right now.", "persona": persona, "unfiltered": True},
+        )
+        body = resp.get_data(as_text=True)
+        events = [
+            json.loads(ln[len("data:"):].strip())
+            for ln in body.splitlines()
+            if ln.startswith("data:")
+        ]
+        meta_evs = [ev for ev in events if ev.get("type") == "meta"]
+        done_ev = next(ev for ev in events if ev.get("type") == "done")
+        assert any(ev.get("loading_cast_cpu") is True for ev in meta_evs)
+        assert timeline.index("cpu_warmup_done") < timeline.index("girl1_gen_start")
+        assert timeline.index("girl1_gen_start") < timeline.index("girl2_gen_start")
+        assert done_ev["ok"] is True
+        assert done_ev["cast2_active"] is True
+        assert "Cory Chase:" in done_ev["answer"]
+        assert "Maya Farrell:" in done_ev["answer"]
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        t.join(timeout=2)
+
+
+def test_multi_girl_cpu_load_failure_falls_back_so_girl2_still_speaks(monkeypatch):
+    import threading
+    from flask import Flask
+    from magic_core.backends.base import ModelBackend, ModelInfo, GenerationResult
+
+    pc._sessions.clear()
+    app = Flask(__name__)
+    loop = asyncio.new_event_loop()
+    t = threading.Thread(target=loop.run_forever, daemon=True)
+    t.start()
+
+    class _GpuBoth(ModelBackend):
+        def __init__(self):
+            super().__init__(ModelInfo(name="mn-violet-lotus-12b", kind="local_gguf"))
+
+        async def generate(self, prompt, system=None, max_tokens=900, temperature=0.9, history=None):
+            return GenerationResult(model="mn-violet-lotus-12b", text="SCENE: Living room")
+
+        async def generate_stream(self, prompt, system=None, max_tokens=900, temperature=0.9, history=None):
+            if "Maya Farrell ALONE" in prompt:
+                yield "Maya Farrell: I made it in!"
+            else:
+                yield "Cory Chase: Hey Maya!"
+
+    class _BrokenCpu(ModelBackend):
+        is_cpu = True
+
+        def __init__(self):
+            super().__init__(ModelInfo(name="l3-8b-stheno-v3.2-cpu", kind="local_cpu"))
+            self._proc = None
+
+        async def warmup(self):
+            # Remains unloaded (_proc is None) to simulate CPU load failure
+            return None
+
+        async def generate(self, prompt, system=None, max_tokens=900, temperature=0.9, history=None):
+            return GenerationResult(model="l3-8b-stheno-v3.2-cpu", text="", error="cpu worker unavailable")
+
+        async def generate_stream(self, prompt, system=None, max_tokens=900, temperature=0.9, history=None):
+            if False:
+                yield ""
+            raise RuntimeError("cpu worker unavailable")
+
+    gpu_be = _GpuBoth()
+    broken_cpu = _BrokenCpu()
+
+    class _Reg:
+        def primary_model_name(self):
+            return "mn-violet-lotus-12b"
+
+        def get(self, name):
+            if name == "mn-violet-lotus-12b":
+                return gpu_be
+            if name == "l3-8b-stheno-v3.2-cpu":
+                return broken_cpu
+            return None
+
+        def all(self):
+            return {"mn-violet-lotus-12b": gpu_be, "l3-8b-stheno-v3.2-cpu": broken_cpu}
+
+    persona = {
+        "name": "Cory Chase",
+        "unfiltered": True,
+        "unfiltered_model": "mn-violet-lotus-12b",
+        "second": {"name": "Maya Farrell", "unfiltered_model": "l3-8b-stheno-v3.2-cpu"},
+    }
+    try:
+        monkeypatch.setattr(vram, "ensure_only", lambda reg, keep=None: asyncio.sleep(0))
+        pc.register(app, {"registry": _Reg(), "loop": loop, "check_auth": lambda: None})
+        client = app.test_client()
+        resp = client.post(
+            "/private/chat/stream",
+            json={"message": "Hey girls!", "persona": persona, "unfiltered": True},
+        )
+        body = resp.get_data(as_text=True)
+        events = [
+            json.loads(ln[len("data:"):].strip())
+            for ln in body.splitlines()
+            if ln.startswith("data:")
+        ]
+        done_ev = next(ev for ev in events if ev.get("type") == "done")
+        assert done_ev["ok"] is True
+        assert "Cory Chase:" in done_ev["answer"]
+        assert "Maya Farrell: I made it in!" in done_ev["answer"]
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        t.join(timeout=2)
+
+
+def test_private_tempo_tactic_switch_injects_directive_and_persists_in_meta():
+    import threading
+    from flask import Flask
+    from magic_core.backends.base import ModelBackend, ModelInfo, GenerationResult
+
+    pc._sessions.clear()
+    app = Flask(__name__)
+    loop = asyncio.new_event_loop()
+    t = threading.Thread(target=loop.run_forever, daemon=True)
+    t.start()
+    seen_prompts = []
+
+    class _CapBackend(ModelBackend):
+        def __init__(self):
+            super().__init__(ModelInfo(name="fake", kind="local"))
+
+        async def generate(self, prompt, system=None, max_tokens=900, temperature=0.9, history=None):
+            seen_prompts.append(prompt)
+            return GenerationResult(model="fake", text="Cory Chase: Watching you closely.")
+
+    be = _CapBackend()
+
+    class _Reg:
+        def primary_model_name(self):
+            return "fake"
+
+        def get(self, name):
+            return be if name == "fake" else None
+
+        def all(self):
+            return {"fake": be}
+
+    persona = {"name": "Cory Chase", "second": {"name": "Maya Farrell"}}
+    try:
+        pc.register(app, {"registry": _Reg(), "loop": loop, "check_auth": lambda: None})
+        client = app.test_client()
+        r_tempo = client.post(
+            "/private/tempo",
+            json={
+                "tactic": "Manipulative",
+                "tactic_note": "Calculating, subtly steering emotions and choices to get her way.",
+                "mood": "manipulative",
+            },
+        )
+        assert r_tempo.status_code == 200
+        meta = r_tempo.get_json()
+        assert meta["tactic"] == "Manipulative"
+        assert meta["mood"] == "manipulative"
+
+        r_chat = client.post(
+            "/private/chat",
+            json={
+                "message": "What's on your mind?",
+                "persona": {
+                    **persona,
+                    "tactic": "Manipulative",
+                    "tactic_note": "Calculating, subtly steering emotions and choices to get her way.",
+                },
+            },
+        )
+        assert r_chat.status_code == 200
+        assert r_chat.get_json()["tactic"] == "Manipulative"
+        assert any("ACTIVE MODEL TACTIC — MANIPULATIVE" in p for p in seen_prompts)
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        t.join(timeout=2)

@@ -22,11 +22,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import build_lessons, build_project, build_session, builder_guardrails, self_improve
+from . import build_lessons, build_project, build_session, builder_guardrails, hive_harness, self_improve, theme_verify
 
 DEFAULT_RETRY_CAP = 4
 
@@ -68,7 +69,7 @@ def _ensure_git_identity(root: str) -> None:
 def prepare_isolated_workspace(target_root: str, *, prefix: str = "magic-adv") -> IsolatedWorkspace:
     """Create Stage 1 isolated git worktree/snapshot without touching `main` or live dirs."""
     target_abs = str(Path(target_root).resolve())
-    branch = f"{prefix}-{int(time.time())}-{os.getpid()}"
+    branch = f"{prefix}-{int(time.time())}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
     wt = tempfile.mkdtemp(prefix=f"{prefix}-wt-")
 
     if _git_has_head(target_abs):
@@ -228,6 +229,15 @@ def check_locked_test_integrity(
     """Verify every locked test still exists and matches its exact SHA-256 digest."""
     if not locked_hashes:
         return True, []
+    from . import rust_runner
+    if rust_runner.is_available():
+        try:
+            rr = rust_runner.verify_hash(wt_path, locked_hashes)
+            data = rr.get("data") or {}
+            if "valid" in data:
+                return bool(data["valid"]), list(data.get("tampered") or [])
+        except Exception:
+            pass
     wt = Path(wt_path).resolve()
     tampered: list[str] = []
     for rel, expected in sorted(locked_hashes.items()):
@@ -270,15 +280,8 @@ def revert_builder_changes(wt_path: str, pristine_tests: dict[str, bytes]) -> No
 # ---------------------------------------------------------------------- Stage 3: Fast-Fail Funnel
 
 
-def run_gate_1_static(
-    root: str,
-    *,
-    timeout: int = 180,
-) -> dict[str, Any]:
-    """Gate 1: Stack-aware static analysis & compilation (must exit 0 before Gate 2)."""
-    root_path = Path(root).resolve()
-    stack = build_project.detect_project_stack(str(root_path))
-
+def _run_gate_1_primary(root_path: Path, stack: str, timeout: int) -> dict[str, Any]:
+    """Run primary language static/compile checks for Gate 1."""
     if stack == "dotnet":
         csprojs = build_project._walk_project_files(root_path, suffix=".csproj")
         res = build_project._verify_dotnet(root_path, csprojs, timeout)
@@ -440,6 +443,39 @@ def run_gate_1_static(
 
     return {"gate": 1, "gate_name": "static_compile", "stack": stack,
             "command": "(none)", "exit_code": 0, "passed": True, "stdout": "", "stderr": "", "artifact": str(root_path)}
+
+
+def run_gate_1_static(
+    root: str,
+    *,
+    timeout: int = 180,
+) -> dict[str, Any]:
+    """Gate 1: Stack-aware static analysis & compilation (must exit 0 before Gate 2)."""
+    root_path = Path(root).resolve()
+    stack = build_project.detect_project_stack(str(root_path))
+
+    if stack == "css":
+        tres = theme_verify.verify_theme_tree(root_path)
+        return {**tres, "gate": 1, "gate_name": "static_compile"}
+
+    res = _run_gate_1_primary(root_path, stack, timeout)
+    if res.get("passed") and theme_verify.find_theme_files(root_path):
+        tres = theme_verify.verify_theme_tree(root_path)
+        if not tres.get("passed"):
+            return {
+                **res,
+                "passed": False,
+                "exit_code": 1,
+                "command": f"{res.get('command')} && {tres.get('command')}",
+                "stdout": "\n".join(p for p in (res.get("stdout"), tres.get("stdout")) if p),
+                "stderr": "\n".join(p for p in (res.get("stderr"), tres.get("stderr")) if p),
+                "backup_paths": tres.get("backup_paths") or [],
+            }
+        if tres.get("stdout"):
+            res["stdout"] = "\n".join(p for p in (res.get("stdout"), tres.get("stdout")) if p)
+        if tres.get("backup_paths"):
+            res["backup_paths"] = tres["backup_paths"]
+    return res
 
 
 def run_gate_2_logic(
@@ -773,6 +809,8 @@ async def run_adversarial_build(
     builder_fn: Optional[Callable[[int, str, str], str]] = None,
     on_event: Optional[Callable[[str], None]] = None,
     require_red_to_green: bool = True,
+    use_agent_loop: Optional[bool] = None,
+    max_agent_turns: int = 20,
 ) -> dict[str, Any]:
     """Execute the full 5-stage Hive-wired deterministic adversarial build pipeline."""
     def _emit(stage: str, label: str, detail: str = "") -> None:
@@ -787,7 +825,7 @@ async def run_adversarial_build(
     inferred_stack = build_project.detect_project_stack(target_abs)
     if inferred_stack == "unknown":
         tags = build_lessons.detect_stacks(goal, target_abs)
-        for cand in ("dotnet", "go", "rust", "cpp", "c", "python"):
+        for cand in ("dotnet", "go", "rust", "cpp", "c", "css", "python"):
             if cand in tags:
                 inferred_stack = cand
                 break
@@ -798,6 +836,7 @@ async def run_adversarial_build(
     _emit("WORKTREE", "Creating isolated git worktree sandbox", Path(target_abs).name)
     ws = prepare_isolated_workspace(target_abs)
     wt = ws.worktree_path
+    (Path(wt) / ".magic").mkdir(parents=True, exist_ok=True)
     guard = builder_guardrails.BuilderSessionGuard(wt)
     stage_trace = ["WORKTREE"]
 
@@ -868,6 +907,139 @@ async def run_adversarial_build(
         anti_spin_warning = ""
         last_err_context = ""
         final_funnel: dict[str, Any] = {"passed": False, "failed_gate": 1, "command": "(none)", "exit_code": 1}
+
+        def _finalize_verified_release(
+            *,
+            attempts_used: int,
+            files_for_release: list[str],
+            funnel_res: dict[str, Any],
+            extra_fields: Optional[dict[str, Any]] = None,
+        ) -> dict[str, Any]:
+            theme_backups: list[str] = []
+            for rel in sorted(files_for_release):
+                if theme_verify.is_theme_file(rel):
+                    bak = theme_verify.backup_theme_file(Path(target_abs) / rel)
+                    if bak is not None:
+                        theme_backups.append(str(bak))
+                        print(f"[theme_verify] Backup: {bak} (rollback: {theme_verify.format_rollback_command(Path(target_abs) / rel, bak)})")
+            if self_improve.is_magic_self_repo(target_abs):
+                plan_wt = Path(wt) / ".magic" / "PLAN.md"
+                if plan_wt.is_file():
+                    plan_wt.unlink()
+            promo_ok, promo_info = promote_isolated_workspace(ws, goal, applied_by=",".join(model_names or ["hive"]))
+            if not promo_ok:
+                discard_isolated_workspace(ws)
+                return {
+                    "applied": False, "released": False, "baseline_red": baseline_red,
+                    "attempts": attempts_used, "stage_trace": stage_trace, "reason": promo_info,
+                }
+
+            try:
+                from . import builds as builds_mod
+                builds_mod.write_marker(target_abs, goal, model_names or ["hive"], sorted(files_for_release))
+            except Exception:
+                pass
+
+            _emit("PASS", "Release gate passed — promoted verified build", Path(target_abs).name)
+            stage_trace.append("PASS")
+            _persist(
+                extra_deploy="release_gate=PASS",
+                extra_log=str(funnel_res.get("stdout") or ""),
+                artifact=funnel_res.get("artifact"),
+            )
+            out = {
+                "applied": True,
+                "committed": True,
+                "released": True,
+                "baseline_red": baseline_red,
+                "fail_to_pass": bool(baseline_red or not locked_hashes),
+                "attempts": attempts_used,
+                "fix_attempts": max(0, attempts_used - 1),
+                "verify_passed": True,
+                "verify_stack": inferred_stack,
+                "verify_command": funnel_res.get("command"),
+                "verify_exit_code": 0,
+                "artifact_path": funnel_res.get("artifact"),
+                "locked_test_hashes": dict(locked_hashes),
+                "attempt_history": list(attempt_history),
+                "error_signatures": list(error_signatures),
+                "stage_trace": stage_trace,
+                "commit_sha": promo_info,
+                "files_changed": sorted(files_for_release),
+                "backup_paths": theme_backups,
+            }
+            if extra_fields:
+                out.update(extra_fields)
+            return out
+
+        run_agent = (builder_fn is None and router is not None) if use_agent_loop is None else bool(use_agent_loop)
+        if run_agent and router is not None:
+            _emit("BUILDER", "Hive Builder starting multi-turn harness loop", inferred_stack)
+            stage_trace.append("BUILDER")
+            verifier_summary = (
+                f"Gate 2 baseline ({', '.join(sorted(locked_hashes)) or inferred_stack}):\n"
+                + (str(baseline_g2.get("stderr") or "") + "\n" + str(baseline_g2.get("stdout") or "")).strip()[-1800:]
+            )
+            model = model_names[0] if model_names else "magic"
+            loop_res = await hive_harness.run_hive_builder_loop(
+                router,
+                model,
+                wt_path=wt,
+                target_abs=target_abs,
+                goal=goal,
+                lessons_text=lessons_text,
+                locked_hashes=locked_hashes,
+                pristine_tests=pristine_tests,
+                verifier_failure_summary=verifier_summary,
+                baseline_red=baseline_red,
+                require_red_to_green=require_red_to_green,
+                deploy_cfg=effective_deploy,
+                emit_fn=_emit,
+                stage_trace=stage_trace,
+                max_turns=max_agent_turns,
+            )
+            if loop_res.get("accepted"):
+                funnel_ok = loop_res.get("funnel") or {"passed": True, "command": "(none)", "exit_code": 0}
+                inferred_stack = str(funnel_ok.get("stack") or inferred_stack)
+                attempt_history.append({
+                    "attempt": 1,
+                    "turns": loop_res.get("turns", 1),
+                    "passed": True,
+                    "passed_gates": 3,
+                })
+                return _finalize_verified_release(
+                    attempts_used=1,
+                    files_for_release=list(loop_res.get("files_changed") or []),
+                    funnel_res=funnel_ok,
+                    extra_fields={
+                        "answer": loop_res.get("summary") or "",
+                        "plan_state": loop_res.get("plan_state"),
+                        "circuit_breaker_trips": loop_res.get("circuit_breaker_trips", 0),
+                    },
+                )
+            _emit("ROLLBACK", "Hive Builder loop did not pass release gate — discarding worktree", Path(target_abs).name)
+            stage_trace.append("ROLLBACK")
+            discard_isolated_workspace(ws)
+            failed_funnel = loop_res.get("funnel") or final_funnel
+            return {
+                "applied": False,
+                "committed": False,
+                "released": False,
+                "baseline_red": baseline_red,
+                "verify_passed": False,
+                "verify_stack": inferred_stack,
+                "verify_command": failed_funnel.get("command"),
+                "verify_exit_code": failed_funnel.get("exit_code", 1),
+                "attempts": 1,
+                "fix_attempts": 0,
+                "locked_test_hashes": dict(locked_hashes),
+                "attempt_history": attempt_history,
+                "error_signatures": error_signatures,
+                "stage_trace": stage_trace,
+                "plan_state": loop_res.get("plan_state"),
+                "circuit_breaker_trips": loop_res.get("circuit_breaker_trips", 0),
+                "reason": str(loop_res.get("reason") or loop_res.get("summary") or "Builder did not complete finish_task gate"),
+            }
 
         cap = max(1, int(retry_cap))
         all_written_files: set[str] = set()
@@ -1038,47 +1210,11 @@ async def run_adversarial_build(
                         continue
 
                 attempt_history.append({"attempt": attempt, "passed": True, "passed_gates": 3})
-                promo_ok, promo_info = promote_isolated_workspace(ws, goal, applied_by=",".join(model_names or ["hive"]))
-                if not promo_ok:
-                    discard_isolated_workspace(ws)
-                    return {
-                        "applied": False, "released": False, "baseline_red": baseline_red,
-                        "attempts": attempt, "stage_trace": stage_trace, "reason": promo_info,
-                    }
-
-                try:
-                    from . import builds as builds_mod
-                    builds_mod.write_marker(target_abs, goal, model_names or ["hive"], sorted(all_written_files or parsed_files.keys()))
-                except Exception:
-                    pass
-
-                _emit("PASS", "Release gate passed — promoted verified build", Path(target_abs).name)
-                stage_trace.append("PASS")
-                _persist(
-                    extra_deploy="release_gate=PASS",
-                    extra_log=str(funnel.get("stdout") or ""),
-                    artifact=funnel.get("artifact"),
+                return _finalize_verified_release(
+                    attempts_used=attempt,
+                    files_for_release=sorted(all_written_files or parsed_files.keys()),
+                    funnel_res=funnel,
                 )
-                return {
-                    "applied": True,
-                    "committed": True,
-                    "released": True,
-                    "baseline_red": baseline_red,
-                    "fail_to_pass": bool(baseline_red or not locked_hashes),
-                    "attempts": attempt,
-                    "fix_attempts": max(0, attempt - 1),
-                    "verify_passed": True,
-                    "verify_stack": inferred_stack,
-                    "verify_command": funnel.get("command"),
-                    "verify_exit_code": 0,
-                    "artifact_path": funnel.get("artifact"),
-                    "locked_test_hashes": dict(locked_hashes),
-                    "attempt_history": list(attempt_history),
-                    "error_signatures": list(error_signatures),
-                    "stage_trace": stage_trace,
-                    "commit_sha": promo_info,
-                    "files_changed": sorted(all_written_files or parsed_files.keys()),
-                }
 
             # Stage 4 Failure + Anti-Spin Check
             failed_gate = int(funnel.get("failed_gate") or 1)

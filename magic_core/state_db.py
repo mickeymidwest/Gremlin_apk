@@ -296,6 +296,38 @@ class StateDB:
                         ON battle_runs(created_at DESC, id DESC);
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS stream_jobs (
+                        job_id TEXT PRIMARY KEY,
+                        kind TEXT NOT NULL,
+                        prompt TEXT NOT NULL DEFAULT '',
+                        thread_id TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'running',
+                        result_json TEXT,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS stream_job_events (
+                        job_id TEXT NOT NULL,
+                        seq INTEGER NOT NULL,
+                        event_type TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        PRIMARY KEY (job_id, seq)
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_stream_job_events_job_seq
+                        ON stream_job_events(job_id, seq);
+                    """
+                )
                 conn.execute("COMMIT;")
                 _INITIALIZED_PATHS.add(key)
             except Exception:

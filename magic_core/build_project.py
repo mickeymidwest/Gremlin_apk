@@ -47,7 +47,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
-from . import build_lessons, build_session
+from . import build_lessons, build_session, theme_verify
 from . import learning_log as consult_mod
 from . import review as review_mod
 from .router import Router
@@ -585,6 +585,8 @@ async def write_new_files(
         if any(part.lower() == ".git" for part in rel_resolved.parts):
             continue
         full_path.parent.mkdir(parents=True, exist_ok=True)
+        if full_path.is_file() and theme_verify.is_theme_file(full_path):
+            theme_verify.backup_theme_file(full_path)
         full_path.write_text(content)
         # A shebang means this is meant to be run directly (./script),
         # not just sourced/interpreted explicitly -- confirmed by
@@ -664,6 +666,8 @@ def _safe_write_files_to_root(files: dict[str, str], root: str) -> list[str]:
         if any(part.lower() == ".git" for part in rel_resolved.parts):
             continue
         full_path.parent.mkdir(parents=True, exist_ok=True)
+        if full_path.is_file() and theme_verify.is_theme_file(full_path):
+            theme_verify.backup_theme_file(full_path)
         full_path.write_text(content)
         if content.startswith("#!"):
             full_path.chmod(full_path.stat().st_mode | 0o111)
@@ -989,6 +993,8 @@ def detect_project_stack(root: str) -> str:
         or "requirements.txt" in names_low
     ):
         return "python"
+    if ".css" in exts_low or "branding.xml" in names_low:
+        return "css"
     return "unknown"
 
 
@@ -1531,28 +1537,10 @@ def _verify_and_deploy(
     return verify
 
 
-def verify_project(
-    root: str,
-    written: Optional[list[str]] = None,
-    *,
+def _verify_primary_project(
+    root_path: Path,
     timeout: int = 180,
 ) -> dict:
-    """Auto-detect project stack in `root` and run real build + test verification.
-
-    Returns {stack, command, exit_code, passed, stdout, stderr, artifact}.
-    """
-    root_path = Path(root).resolve()
-    if not root_path.is_dir():
-        return {
-            "stack": "unknown",
-            "command": "(none)",
-            "exit_code": 0,
-            "passed": True,
-            "stdout": "",
-            "stderr": "",
-            "artifact": None,
-        }
-
     csprojs = _walk_project_files(root_path, suffix=".csproj")
     if csprojs:
         return _verify_dotnet(root_path, csprojs, timeout)
@@ -1580,7 +1568,7 @@ def verify_project(
         return _verify_python(root_path, py_files, timeout)
 
     return {
-        "stack": "unknown",
+        "stack": stack,
         "command": "(none)",
         "exit_code": 0,
         "passed": True,
@@ -1588,6 +1576,53 @@ def verify_project(
         "stderr": "",
         "artifact": None,
     }
+
+
+def verify_project(
+    root: str,
+    written: Optional[list[str]] = None,
+    *,
+    timeout: int = 180,
+) -> dict:
+    """Auto-detect project stack in `root` and run real build + test verification.
+
+    Returns {stack, command, exit_code, passed, stdout, stderr, artifact}.
+    """
+    root_path = Path(root).resolve()
+    if not root_path.is_dir():
+        return {
+            "stack": "unknown",
+            "command": "(none)",
+            "exit_code": 0,
+            "passed": True,
+            "stdout": "",
+            "stderr": "",
+            "artifact": None,
+        }
+
+    stack = detect_project_stack(str(root_path))
+    theme_files = theme_verify.find_theme_files(root_path, files=written)
+    if stack == "css":
+        return theme_verify.verify_theme_tree(root_path, files=written)
+
+    res = _verify_primary_project(root_path, timeout=timeout)
+    if res.get("passed") and theme_files:
+        tres = theme_verify.verify_theme_tree(root_path, files=written)
+        if not tres.get("passed"):
+            return {
+                **res,
+                "passed": False,
+                "exit_code": 1,
+                "command": f"{res.get('command')} && {tres.get('command')}",
+                "stdout": "\n".join(p for p in (res.get("stdout"), tres.get("stdout")) if p),
+                "stderr": "\n".join(p for p in (res.get("stderr"), tres.get("stderr")) if p),
+                "backup_paths": tres.get("backup_paths") or [],
+            }
+        if tres.get("stdout"):
+            res["stdout"] = "\n".join(p for p in (res.get("stdout"), tres.get("stdout")) if p)
+        if tres.get("backup_paths"):
+            res["backup_paths"] = tres["backup_paths"]
+    return res
 
 
 async def _complete_truncated_patch(

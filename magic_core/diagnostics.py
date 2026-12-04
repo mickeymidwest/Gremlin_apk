@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import ast
 import json
-import shutil
 import os
+import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Protocol
 
 _TIMEOUT = 20
 
@@ -90,12 +92,34 @@ def _yaml(path: str, source: str) -> Optional[list]:
         return [{"line": line, "msg": f"YAML: {getattr(e, 'problem', str(e))}"}]
 
 
+def _xml(path: str, source: str) -> list:
+    if Path(path).name.lower() == "branding.xml" or "<customcss" in source.lower():
+        from . import theme_verify
+        res = theme_verify.verify_branding_xml_text(source, base_dir=Path(path).parent)
+        return res["diagnostics"]
+    import xml.etree.ElementTree as ET
+    try:
+        ET.fromstring(source)
+        return []
+    except ET.ParseError as e:
+        line = e.position[0] if getattr(e, "position", None) else None
+        return [{"line": line, "msg": f"XML: {e}"}]
+
+
+def _css(path: str, source: str) -> list:
+    from . import theme_verify
+    res = theme_verify.verify_css_text(source, base_dir=Path(path).parent)
+    return res["diagnostics"]
+
+
 _BY_EXT = {
     ".py": _py,
     ".js": _node, ".mjs": _node, ".cjs": _node,
     ".sh": _bash, ".bash": _bash,
     ".json": _json,
     ".yaml": _yaml, ".yml": _yaml,
+    ".xml": _xml, ".csproj": _xml, ".props": _xml, ".targets": _xml,
+    ".css": _css,
 }
 
 
@@ -184,3 +208,223 @@ def summary(result: dict, *, max_lines: int = 12) -> str:
     if len(diags) > max_lines:
         rows.append(f"  ... ({len(diags) - max_lines} more)")
     return "problems found:\n" + "\n".join(rows)
+
+
+# ---------------------------------------------------------------------------
+# Workspace-scoped post-edit diagnostic providers (LSP + fast checkers)
+# ---------------------------------------------------------------------------
+
+class DiagnosticProvider(Protocol):
+    """Interface for pluggable post-edit diagnostic checkers (LSP or CLI)."""
+
+    def check(self, workspace: Path, rel_path: str) -> str:
+        ...
+
+
+def _resolve_in_workspace(workspace: str | Path, path: str | Path) -> Optional[tuple[Path, Path, str]]:
+    try:
+        ws = Path(workspace).resolve()
+        raw = str(path or "").strip()
+        if not raw:
+            return None
+        p = Path(raw)
+        cand = (p if p.is_absolute() else (ws / p)).resolve()
+        if cand != ws and ws not in cand.parents:
+            return None
+        if not cand.is_file():
+            return None
+        return ws, cand, cand.relative_to(ws).as_posix()
+    except (OSError, ValueError):
+        return None
+
+
+def _line_belongs_to_workspace_target(line: str, ws: Path, target: Path, rel: str) -> bool:
+    """Strictly keep only diagnostic lines targeting `rel` inside `ws` (never outside paths)."""
+    stripped = (line or "").strip()
+    if not stripped:
+        return False
+    # Reject explicit absolute paths outside workspace
+    abs_m = re.match(r"^(/[^\s:(]+)", stripped)
+    if abs_m:
+        try:
+            p = Path(abs_m.group(1)).resolve()
+            if p != ws and ws not in p.parents:
+                return False
+            return p == target
+        except OSError:
+            return False
+    norm_rel = rel.lstrip("./")
+    if norm_rel in stripped or target.name in stripped:
+        return True
+    return False
+
+
+def _filter_scoped_lines(raw_text: str, ws: Path, target: Path, rel: str, *, max_lines: int = 10) -> list[str]:
+    hits: list[str] = []
+    for raw_ln in (raw_text or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if _line_belongs_to_workspace_target(ln, ws, target, rel):
+            hits.append(ln)
+        if len(hits) >= max_lines:
+            break
+    return hits
+
+
+class LspDiagnosticProvider:
+    """Delegates to the persistent on-demand LspManager session if available."""
+
+    def check(self, workspace: Path, rel_path: str) -> str:
+        try:
+            from . import lsp_client
+            return lsp_client.get_lsp_manager().post_edit_diagnostics(workspace, rel_path)
+        except Exception:
+            return ""
+
+
+class WorkspaceFastCheckerProvider:
+    """Fast single-file / worktree-scoped checker fallback (pyright/ruff/py_compile, go vet, tsc, cargo)."""
+
+    def _run_scoped(self, cmd: list[str], cwd: Path, timeout: int = 12) -> tuple[int, str]:
+        try:
+            r = subprocess.run(
+                cmd, cwd=str(cwd), capture_output=True, text=True,
+                timeout=timeout, stdin=subprocess.DEVNULL,
+            )
+            return r.returncode, ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+        except (OSError, subprocess.SubprocessError):
+            return 0, ""
+
+    def _check_python(self, ws: Path, target: Path, rel: str) -> list[str]:
+        lines_out: list[str] = []
+        source = target.read_text(encoding="utf-8", errors="replace")
+        try:
+            compile(source, rel, "exec")
+        except SyntaxError as e:
+            lines_out.append(f"  line {e.lineno or 1}: SyntaxError: {e.msg}")
+            return lines_out
+
+        if shutil.which("pyright"):
+            rc, raw = self._run_scoped(["pyright", "--outputjson", rel], ws, timeout=15)
+            if raw:
+                try:
+                    data = json.loads(raw)
+                    for d in data.get("generalDiagnostics") or []:
+                        f_str = str(d.get("file") or "")
+                        resolved = _resolve_in_workspace(ws, f_str)
+                        if resolved is None or resolved[2] != rel:
+                            continue
+                        sev = str(d.get("severity") or "error").lower()
+                        if sev not in ("error", "warning"):
+                            continue
+                        ln = int(((d.get("range") or {}).get("start") or {}).get("line") or 0) + 1
+                        msg = " ".join(str(d.get("message") or "").split())
+                        lines_out.append(f"  line {ln} [{sev}]: {msg}")
+                        if len(lines_out) >= 10:
+                            return lines_out
+                    return lines_out
+                except ValueError:
+                    pass
+
+        for linter_cmd in (
+            (["ruff", "check", "--output-format", "concise", rel] if shutil.which("ruff") else None),
+            (["flake8", rel] if shutil.which("flake8") else None),
+        ):
+            if not linter_cmd:
+                continue
+            rc, raw = self._run_scoped(linter_cmd, ws, timeout=10)
+            if rc != 0 and raw:
+                for hit in _filter_scoped_lines(raw, ws, target, rel):
+                    lines_out.append(f"  {hit}")
+                return lines_out
+            return lines_out
+
+        # Fallback: py_compile check cleanly
+        rc, raw = self._run_scoped([sys.executable, "-m", "py_compile", rel], ws, timeout=10)
+        if rc != 0 and raw:
+            for ln in raw.splitlines()[:6]:
+                if ln.strip():
+                    lines_out.append(f"  {ln.strip()}")
+        return lines_out
+
+    def _check_go(self, ws: Path, target: Path, rel: str) -> list[str]:
+        if not shutil.which("go"):
+            return []
+        pkg_dir = target.parent if (ws / "go.mod").is_file() else target.parent
+        rc, raw = self._run_scoped(["go", "vet", "."], pkg_dir, timeout=15)
+        if rc == 0 or not raw:
+            return []
+        return [f"  {h}" for h in _filter_scoped_lines(raw, ws, target, rel)]
+
+    def _check_ts(self, ws: Path, target: Path, rel: str) -> list[str]:
+        if shutil.which("tsc") and (ws / "tsconfig.json").is_file():
+            rc, raw = self._run_scoped(["tsc", "--noEmit", "--pretty", "false"], ws, timeout=18)
+            if rc != 0 and raw:
+                return [f"  {h}" for h in _filter_scoped_lines(raw, ws, target, rel)]
+            return []
+        if target.suffix.lower() in (".js", ".mjs", ".cjs") and shutil.which("node"):
+            rc, raw = self._run_scoped(["node", "--check", rel], ws, timeout=10)
+            if rc != 0 and raw:
+                return [f"  {h}" for h in raw.splitlines()[:6] if h.strip()]
+        return []
+
+    def _check_rust(self, ws: Path, target: Path, rel: str) -> list[str]:
+        if not shutil.which("cargo") or not (ws / "Cargo.toml").is_file():
+            return []
+        rc, raw = self._run_scoped(["cargo", "check", "--message-format=short"], ws, timeout=25)
+        if rc == 0 or not raw:
+            return []
+        return [f"  {h}" for h in _filter_scoped_lines(raw, ws, target, rel)]
+
+    def check(self, workspace: Path, rel_path: str) -> str:
+        resolved = _resolve_in_workspace(workspace, rel_path)
+        if resolved is None:
+            return ""
+        ws, target, rel = resolved
+        ext = target.suffix.lower()
+        items: list[str] = []
+        if ext in (".py", ".pyi"):
+            items = self._check_python(ws, target, rel)
+        elif ext == ".go":
+            items = self._check_go(ws, target, rel)
+        elif ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+            items = self._check_ts(ws, target, rel)
+        elif ext == ".rs":
+            items = self._check_rust(ws, target, rel)
+        else:
+            cf = check_file(str(target))
+            if not cf.get("ok") and cf.get("diagnostics"):
+                items = [
+                    f"  line {d['line'] or '?'}: {d['msg']}"
+                    for d in cf["diagnostics"][:8]
+                ]
+        if not items:
+            return ""
+        return f"[diagnostics {rel}]\n" + "\n".join(items[:10])
+
+
+def post_edit_diagnostics(
+    workspace: str | Path,
+    path: str | Path,
+    *,
+    providers: Optional[list[DiagnosticProvider]] = None,
+) -> str:
+    """Run workspace-scoped post-edit diagnostics on `path` via LSP first, then fast checkers."""
+    resolved = _resolve_in_workspace(workspace, path)
+    if resolved is None:
+        return ""
+    ws, _target, rel = resolved
+    chain: list[DiagnosticProvider] = (
+        list(providers)
+        if providers is not None
+        else [LspDiagnosticProvider(), WorkspaceFastCheckerProvider()]
+    )
+    for prov in chain:
+        try:
+            out = (prov.check(ws, rel) or "").strip()
+            if out:
+                return out
+        except Exception:
+            continue
+    return ""

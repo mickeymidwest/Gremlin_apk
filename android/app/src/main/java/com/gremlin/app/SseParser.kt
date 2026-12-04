@@ -14,6 +14,24 @@ object SseParser {
         data class RawJson(val type: String, val payload: String) : Frame()
     }
 
+    data class StreamFrameMeta(val eventId: Int, val jobId: String)
+
+    fun parseEventIdLine(line: String): Int? {
+        val trimmed = line.trim()
+        if (!trimmed.startsWith("id:")) return null
+        val idVal = trimmed.substring(3).trim().toIntOrNull() ?: return null
+        return idVal.takeIf { it > 0 }
+    }
+
+    fun isKeepaliveComment(line: String): Boolean = line.trimStart().startsWith(":")
+
+    fun parseFrameMeta(payload: String): StreamFrameMeta {
+        val fields = parseFlatObject(payload)
+        val evId = fields["event_id"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+        val jobId = fields["job_id"] ?: ""
+        return StreamFrameMeta(eventId = evId, jobId = jobId)
+    }
+
     fun parseLine(line: String): Frame? {
         val trimmed = line.trim()
         if (!trimmed.startsWith("data:")) return null

@@ -23,8 +23,8 @@ _SECRET_RES = [
 ]
 # key=VALUE / key: VALUE with a long literal (12+ chars) -- not token=get_token()
 _SECRET_KV = re.compile(
-    r"(?i)\b(token|secret|password|passwd|api[_-]?key|access[_-]?key|auth)\b"
-    r"(\s*[=:]\s*)['\"]?([A-Za-z0-9_+=/.\-]{12,})")
+    r"(?i)\b([A-Za-z0-9_-]*(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|auth))\b"
+    r"(['\"]?\s*[=:]\s*)['\"]?([A-Za-z0-9_+=/.\-]{12,})")
 
 
 def _scrub_str(x: str) -> str:

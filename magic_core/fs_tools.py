@@ -43,7 +43,7 @@ _DENY_NAME = re.compile(
     r"\.(key|pem|p12|pfx)$|\.env($|\.)|(secret|token|password|credential)",
     re.I,
 )
-_SKIP_DIRS = {".git", "node_modules", "__pycache__", "venv", ".venv", "data/conversations"}
+_SKIP_DIRS = {".git", "node_modules", "__pycache__", "venv", ".venv", "data/conversations", "obj"}
 
 
 def _denied(p) -> bool:
@@ -54,11 +54,44 @@ def _denied(p) -> bool:
         return True  # fail closed -- if we can't tell, don't read it
 
 
+def load_workspace_roots(project_root: str) -> "list[Path]":
+    """Configured external workspace roots from `<project_root>/data/workspace_roots.json`."""
+    import json
+    cfg_path = Path(project_root) / "data" / "workspace_roots.json"
+    if not cfg_path.is_file():
+        return []
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    entries = raw.get("roots") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    if not isinstance(entries, list):
+        return []
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for item in entries:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        try:
+            p = Path(item.strip()).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if _denied(p) or not p.is_dir() or p in seen:
+            continue
+        seen.add(p)
+        out.append(p)
+    return out
+
+
 def allowed_roots(project_root: str, *, allow_home: bool = False) -> "list[Path]":
     roots = [Path(project_root).resolve()]
+    for extra in load_workspace_roots(project_root):
+        if extra not in roots:
+            roots.append(extra)
     if allow_home:
         home = Path(os.path.expanduser("~")).resolve()
-        roots.append(home)
+        if home not in roots:
+            roots.append(home)
     return roots
 
 

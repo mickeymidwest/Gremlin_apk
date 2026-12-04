@@ -1,6 +1,12 @@
 {
-  "battle_count": 44,
+  "battle_count": 50,
   "accepted_history": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
     0,
     0,
     0,
@@ -53,6 +59,6 @@
     }
   ],
   "best_by_task": {
-    "convert": 0.5
+    "convert": 0.8333333333333334
   }
 }

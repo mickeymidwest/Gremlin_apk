@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+
+import psutil
 import threading
 
 import pytest
@@ -131,6 +133,10 @@ def test_admin_abort_reports_still_running_and_stop_clarity(tmp_path, loop, monk
 
     monkeypatch.setattr(job_control, "PROTECTED", {"sleep"})
     proc = subprocess.Popen(["sleep", "30"])
+    # Only ever show abort() our own sleep child: never enumerate (or kill)
+    # other descendants of the pytest process / live host workers.
+    own = psutil.Process(proc.pid)
+    monkeypatch.setattr(job_control, "_children", lambda: [own])
     try:
         abort_r = client.post("/admin/abort", headers={"X-Admin-Token": "adm"}).get_json()
         assert abort_r["ok"] is True

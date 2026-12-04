@@ -1,114 +1,5 @@
 models:
-  # Magic's brain. Picked 2026-09-06 off the harder 19-task bench
-  # (15/19, top score, ~64 tok/s) -- a strong generalist (code + math +
-  # reasoning), not just a code model. Chat + /build + /fix all share
-  # this one warm model. The 2026-09-05 shortlist that also ran here
-  # (plain qwen2.5-7b, qwen3-8b, granite-3.1-8b) was pruned 2026-09-07 --
-  # unused menu options, and the box has no room to run two 7Bs anyway.
-  - name: qwen2.5-14b
-    type: local_gguf
-    display_name: "Qwen2.5-14B-Instruct (IQ3_XS)"
-    model_path: "/home/mickey/Downloads/gremlin/models/Qwen2.5-14B-Instruct-IQ3_XS.gguf"
-    n_ctx: 8192          # tested ceiling with q4_0 KV on this 8GB card; f16 KV OOMs
-    n_gpu_layers: -1
-    flash_attn: true
-    kv_cache_type: q4_0  # keep q4_0 on 8GB VRAM / 7.5GB RAM box (q8_0/f16 risks OOM); revisit after hardware upgrade
-    chat_format: chatml
-    footprint_mb: 7600
-
-  # Code-specialised 14B, same size/footprint as qwen2.5-14b. Used as the
-  # LOCAL reviewer for /fix and /build patches (see tools.py _review_models),
-  # so the second opinion on Magic's own code gets better as we move off
-  # Gemini. Not a chat model.
-  - name: qwen2.5-coder-14b
-    type: local_gguf
-    display_name: "Qwen2.5-Coder-14B-Instruct (IQ3_XS)"
-    model_path: "/home/mickey/Downloads/gremlin/models/Qwen2.5-Coder-14B-Instruct-IQ3_XS.gguf"
-    n_ctx: 8192
-    n_gpu_layers: -1
-    flash_attn: true
-    kv_cache_type: q4_0  # keep q4_0 on 8GB VRAM / 7.5GB RAM box (q8_0 risks OOM); revisit after hardware upgrade
-    chat_format: chatml
-    footprint_mb: 7600
-
-  # The one uncensored option, for the rare case a base model balks at
-  # something legitimate. Not the voice -- addressable by name only.
-  - name: llama-3.1-8b-abliterated
-    type: local_gguf
-    display_name: "Llama-3.1-8B (abliterated)"
-    model_path: "/home/mickey/Downloads/gremlin/models/meta-llama-3.1-8b-instruct-abliterated.Q4_K_M.gguf"
-    footprint_mb: 6400   # 4.6 GiB weights + q8_0 KV at 16k (~1.1 GiB) + CUDA overhead
-    n_ctx: 16384
-    n_gpu_layers: -1
-    flash_attn: true
-    kv_cache_type: q8_0
-    chat_format: llama-3
-
-  # Qwen3.5-9B (Feb 2026), benched 2026-11-07: thinking is switched off by
-  # the chatml-nothink format (an empty <think></think> prefill); Qwen3.5
-  # ignores the /no_think soft switch under Magic's system prompt.
-  - name: qwen3.5-9b
-    type: local_gguf
-    display_name: "Qwen3.5-9B"
-    model_path: "/home/mickey/Downloads/gremlin/models/Qwen3.5-9B-Q4_K_M.gguf"
-    footprint_mb: 6600   # 5.4 GiB weights + q8_0 KV at 16k + CUDA overhead
-    n_ctx: 16384
-    n_gpu_layers: -1
-    flash_attn: true
-    kv_cache_type: q8_0
-    chat_format: chatml-nothink
-
-  - name: qwen3.5-9b-abliterated
-    type: local_gguf
-    display_name: "Qwen3.5-9B (abliterated, Huihui)"
-    model_path: "/home/mickey/Downloads/gremlin/models/Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf"
-    footprint_mb: 6600
-    n_ctx: 16384
-    n_gpu_layers: -1
-    flash_attn: true
-    kv_cache_type: q8_0
-    chat_format: chatml-nothink
-
-  - name: l3-8b-stheno-v3.2
-    type: local_gguf
-    display_name: "L3-8B-Stheno-v3.2 (Q4_K_M)"
-    model_path: "/home/mickey/Downloads/gremlin/models/L3-8B-Stheno-v3.2-Q4_K_M.gguf"
-    footprint_mb: 6350   # 4.6 GiB weights + q8_0 KV at 8k (~0.5 GiB) + CUDA overhead
-    n_ctx: 8192
-    n_gpu_layers: -1
-    flash_attn: true
-    kv_cache_type: q8_0
-    chat_format: llama-3
-
-  - name: mn-violet-lotus-12b
-    type: local_gguf
-    display_name: "MN-Violet-Lotus-12B (i1-IQ3_M)"
-    model_path: "/home/mickey/Downloads/gremlin/models/MN-Violet-Lotus-12B.i1-IQ3_M.gguf"
-    footprint_mb: 7200
-    n_ctx: 8192
-    n_gpu_layers: -1
-    flash_attn: true
-    kv_cache_type: q4_0  # keep q4_0 on 8GB VRAM / 7.5GB RAM box (q8_0 pushes ~7.5GB near OOM); revisit after hardware upgrade
-    chat_format: mistral-instruct
-
-  # MoE "deep" brain -- the Hydra's summon-on-demand head (Magic 3.0). 30B total
-  # / ~3B active, uncensored (huihui abliterated), IQ3_XXS. On 8GB it loads as the
-  # SOLE resident model (the 9B swaps out first via vram.ensure_only), with about
-  # half its layers offloaded to system RAM. n_gpu_layers is tuned to this box.
-  - name: qwen3-30b-a3b
-    type: local_gguf
-    display_name: "Qwen3-30B-A3B (MoE deep brain, abliterated)"
-    model_path: "/home/mickey/Downloads/gremlin/models/Qwen3-30B-A3B-abliterated.i1-IQ3_XXS.gguf"
-    footprint_mb: 7800
-    n_ctx: 8192
-    n_gpu_layers: 24
-    override_tensor: ".ffn_.*_exps.=CPU"
-    use_mmap: true
-    use_mlock: false
-    flash_attn: true
-    kv_cache_type: q8_0
-    chat_format: chatml-nothink
-
+  # Primary brain + Hive coding/verification head (Gemma 4 26B-A4B MoE).
   - name: gemma4-26b-a4b
     type: local_gguf
     display_name: "Gemma 4 26B-A4B MoE (QAT UD-Q4_K_XL)"
@@ -121,6 +12,8 @@ models:
     use_mlock: false
     kv_cache_type: q8_0
     chat_format: gemma4
+    jinja: true
+    tool_calling: native
     # Native vision (REA scans + chat images): Gemma 4's own projector from the
     # same Unsloth repo (unsloth/gemma-4-26B-A4B-it-qat-GGUF, mmproj-F16.gguf,
     # sha256 d00f211a7d4f7fb1...). mmproj_offload: false == llama-server's
@@ -134,12 +27,8 @@ models:
     top_k: 64
     repeat_penalty: 1.0
 
-  # Private Mode's default model: the same Gemma 4 26B-A4B MoE, uncensored --
-  # HauhauCS "Balanced" built from the official QAT weights
-  # (HauhauCS/Gemma4-26B-A4B-QAT-Uncensored-HauhauCS-Balanced-MTP, Q4_K_M,
-  # sha256 3c131334...; mmproj BF16 sha256 b5346e5b...). Same split and context
-  # as the primary; only ever loaded by Private Mode (one GPU model at a time,
-  # so entering Private Mode swaps it in for the primary).
+  # Private Mode's default GPU model: Gemma 4 26B-A4B MoE uncensored
+  # (HauhauCS "Balanced" QAT Q4_K_M + BF16 mmproj).
   - name: gemma4-26b-a4b-uncensored
     type: local_gguf
     display_name: "Gemma 4 26B-A4B Uncensored (HauhauCS QAT Balanced Q4_K_M)"
@@ -161,46 +50,18 @@ models:
     top_k: 64
     repeat_penalty: 1.0
 
-  # Fallback when the local model errors outright. export GEMINI_API_KEY=...
-  # CPU offload helper (Mickey's GPU-primary + CPU-helper design): runs on the
-  # CPU in a CUDA-isolated subprocess (zero VRAM) so it is CONCURRENT with the
-  # GPU primary. Used for cheap calls (a 2nd plan draft, etc.), never swapped.
-  # Vision head -- Magic's eyes (Qwen2.5-VL-7B). Weights + mmproj projector.
-  # Swapped onto the GPU (fits 8GB) when a photo/screenshot is attached.
-  - name: qwen2.5-vl-7b
-    type: local_vlm
-    display_name: "Qwen2.5-VL-7B (vision)"
-    model_path: "/home/mickey/Downloads/gremlin/models/Qwen2.5-VL-7B-Q4_K_M.gguf"
-    mmproj_path: "/home/mickey/Downloads/gremlin/models/Qwen2.5-VL-7B-mmproj-f16.gguf"
-    handler: mtmd
-    n_ctx: 8192
-    n_gpu_layers: -1
-
-  - name: qwen3.5-4b-cpu
+  # Private Mode CPU lane (zero VRAM, concurrent with GPU primary; capped ctx with q8_0 KV cache).
+  - name: llama-3.1-8b-abliterated
     type: local_cpu
-    display_name: "Qwen3.5-4B (CPU helper)"
-    model_path: "/home/mickey/Downloads/gremlin/models/Qwen3.5-4B-Q4_K_M.gguf"
-    n_ctx: 4096
-    # Runs watchdog / summarizer / critic / web_fact_checker: soft-pinned on
-    # >=24GB boxes so it stops reloading (the low-RAM floor can still evict it).
-    pin_min_ram_gb: 24
+    display_name: "Llama-3.1-8B (abliterated, CPU)"
+    model_path: "/home/mickey/Downloads/gremlin/models/meta-llama-3.1-8b-instruct-abliterated.Q4_K_M.gguf"
+    footprint_mb: 5800   # ~4.6 GiB weights + q8_0 KV at 16k in host RAM (zero VRAM)
+    n_ctx: 16384
+    kv_cache_type: q8_0
+    chat_format: llama-3
+    n_threads: 4
 
-  # Hive specialists (CPU lane, zero VRAM). Loaded on demand under the CPU
-  # resident cap (MAGIC_CPU_MAX_RESIDENT: 3 on >=24GB RAM, 2 below); the tiny
-  # classifier is pinned.
-  - name: qwen2.5-1.5b-cpu
-    type: local_cpu
-    display_name: "Qwen2.5-1.5B (CPU classifier)"
-    model_path: "/home/mickey/Downloads/gremlin/models/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf"
-    n_ctx: 4096
-    pin: true
-
-  - name: qwen2.5-coder-3b-cpu
-    type: local_cpu
-    display_name: "Qwen2.5-Coder-3B (CPU coder)"
-    model_path: "/home/mickey/Downloads/gremlin/models/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf"
-    n_ctx: 4096
-
+  # Cloud fallback when the local model errors outright (export GEMINI_API_KEY=...).
   - name: gemini
     type: gemini
     display_name: "Gemini"

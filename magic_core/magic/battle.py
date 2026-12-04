@@ -1121,6 +1121,15 @@ def run_battle(task: Task, repo_path: str, model: Model,
         opening += ("\n\nLESSONS from past attempts at tasks like this "
                     "(avoid repeating these):\n" + "\n".join(f"- {x}" for x in lessons[:4]))
     try:
+        from .. import build_lessons as _bl_mod
+        _task_prompt = task.prompt or ""
+        if "css" in _bl_mod.detect_stacks(_task_prompt, repo_path):
+            _stack_lessons = _bl_mod.load_stack_lessons(forged_root or repo_path, goal=_task_prompt, root=repo_path)
+            if _stack_lessons and _stack_lessons not in opening:
+                opening += f"\n\n{_stack_lessons}"
+    except Exception:
+        pass
+    try:
         from .. import error_ledger as _el
         _pf = _el.preflight_note(repo_path, task.prompt or "")
         _rec = _el.top_recurring(repo_path, limit=3)

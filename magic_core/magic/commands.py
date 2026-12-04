@@ -222,8 +222,10 @@ async def _build(args: str, ctx: CommandContext) -> dict:
             if ":" in clean_args:
                 name, goal = (p.strip() for p in clean_args.split(":", 1))
             else:
-                name, goal = build_project.sanitize_folder_name(clean_args[:40]) or "magic-build", clean_args
-            target = str(Path(ctx.project_root).resolve().parent / (build_project.sanitize_folder_name(name) or "magic-build"))
+                goal = clean_args
+                name = build_project.sanitize_folder_name(clean_args[:40]) or build_project.derive_folder_name(clean_args)
+            folder_slug = build_project.normalize_folder_name(name) or build_project.derive_folder_name(goal)
+            target = str(Path(ctx.project_root).resolve().parent / folder_slug)
 
             coder = _coding_model_name(ctx)
             await desktop_heavy.async_wait_for_foreground_idle()
@@ -272,10 +274,37 @@ async def _build(args: str, ctx: CommandContext) -> dict:
                 conversation_key=ctx.conversation_key,
                 adversarial=True,
             )
-            return {"ok": bool(result.get("applied") or result.get("ok", True)),
-                    "answer": (result.get("answer") or result.get("summary")
-                               or (f"Built at {target}" if result.get("applied") else result.get("reason", "build finished"))),
-                    "build": Path(target).name, "action": "build"}
+            ok = bool(result.get("applied") or result.get("ok", False))
+            files_changed = list(result.get("files_changed") or [])
+            trace = list(result.get("stage_trace") or [])
+            ans = result.get("answer") or result.get("summary")
+            if not ans:
+                if result.get("applied"):
+                    parts_msg = [f"Built it at {target}"]
+                    if files_changed:
+                        parts_msg.append(f"Files: {', '.join(files_changed)}")
+                    if trace:
+                        parts_msg.append(f"Stages: {' -> '.join(trace)}")
+                    if result.get("verify_command") and result.get("verify_command") != "(none)":
+                        parts_msg.append(f"Verified: `{result['verify_command']}`")
+                    ans = "\n".join(parts_msg)
+                else:
+                    ans = result.get("reason", "build finished")
+            return {
+                "ok": ok,
+                "applied": bool(result.get("applied")),
+                "released": bool(result.get("released", ok)),
+                "answer": ans,
+                "build": Path(target).name,
+                "target": target,
+                "action": "build",
+                "files_changed": files_changed,
+                "stage_trace": trace,
+                "verify_stack": result.get("verify_stack"),
+                "verify_command": result.get("verify_command"),
+                "commit_sha": result.get("commit_sha"),
+                "artifact_path": result.get("artifact_path"),
+            }
         finally:
             if ctx.loop is not None:
                 desktop_heavy.get_manager().release()

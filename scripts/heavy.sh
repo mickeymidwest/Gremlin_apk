@@ -11,7 +11,7 @@ LOCK="$ROOT/.magic/heavy.lock"
 
 usage() {
   cat <<'EOF'
-Usage: scripts/heavy.sh [--gpu | --live] [--dry-run] <command> [args...]
+Usage: scripts/heavy.sh [--gpu | --live] [--dry-run] [--verify-all] <command> [args...]
 
 Modes:
   live (default when MemAvailable >= HEAVY_MIN_FREE_MB and not a GPU job):
@@ -19,6 +19,11 @@ Modes:
     and applies a soft MemoryHigh=10G scope limit via systemd-run when available.
   gpu (--gpu, HEAVY_STOP_SERVICE=1, GPU script match, or low MemAvailable):
     Pauses daemon timers, stops magic.service during execution, and restarts on exit.
+  --verify-all:
+    Verify all three runtimes in sequence:
+      1) Rust: cargo build --release && cargo test (rust/hive-runner + rust/magicd)
+      2) Go:   go build && go test ./... (go/magic-gateway)
+      3) Python: venv/bin/pytest -n 4 -q --tb=short --ignore=tests/test_private_features.py
 
 Environment:
   HEAVY_MIN_FREE_MB=4096   Minimum MemAvailable MiB required for live mode
@@ -29,6 +34,7 @@ EOF
 FORCE_GPU=0
 FORCE_LIVE=0
 DRY_RUN=0
+VERIFY_ALL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help)
@@ -47,6 +53,10 @@ while [ $# -gt 0 ]; do
       DRY_RUN=1
       shift
       ;;
+    --verify-all)
+      VERIFY_ALL=1
+      shift
+      ;;
     --)
       shift
       break
@@ -56,6 +66,22 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "$VERIFY_ALL" = "1" ] && [ $# -eq 0 ]; then
+  set -- bash -c '
+    set -euo pipefail
+    [ -f "$HOME/.cargo/env" ] && source "$HOME/.cargo/env"
+    export PATH="$HOME/.cargo/bin:$HOME/go/bin:/usr/local/go/bin:$PATH"
+    export GOPATH="${GOPATH:-$HOME/go-pkg}"
+    echo "[verify-all] 1/3 Rust (rust/hive-runner + rust/magicd)"
+    (cd "'"$ROOT"'/rust/hive-runner" && cargo build --release && cargo test)
+    (cd "'"$ROOT"'/rust/magicd" && cargo build --release && cargo test)
+    echo "[verify-all] 2/3 Go (go/magic-gateway)"
+    (cd "'"$ROOT"'/go/magic-gateway" && go build . && go test -v ./...)
+    echo "[verify-all] 3/3 Python (pytest)"
+    "'"$ROOT"'/venv/bin/pytest" -n 4 -q --tb=short --ignore=tests/test_private_features.py
+  '
+fi
 
 [ $# -gt 0 ] || { usage >&2; exit 64; }
 [ -f "$ENV_FILE" ] || { echo "heavy.sh: missing $ENV_FILE" >&2; exit 78; }

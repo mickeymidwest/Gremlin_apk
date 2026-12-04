@@ -10,7 +10,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.EditText
 import android.widget.ImageButton
+import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
@@ -27,6 +29,11 @@ import com.google.android.material.snackbar.Snackbar
  * on the desktop (plus cached phone APKs on bulk cleanup).
  */
 class BuildsActivity : AppCompatActivity() {
+
+    companion object {
+        const val EXTRA_HIVE_BUILD_NAME = "hive_build_name"
+        const val EXTRA_HIVE_BUILD_GOAL = "hive_build_goal"
+    }
 
     private lateinit var rootView: View
     private lateinit var client: MagicClient
@@ -71,6 +78,10 @@ class BuildsActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.builds_back_btn).setOnClickListener {
             finish()
+        }
+
+        findViewById<Button>(R.id.builds_new_build_btn).setOnClickListener {
+            if (!mutating) showNewHiveBuildDialog()
         }
 
         keepLatestBtn.setOnClickListener {
@@ -283,6 +294,45 @@ class BuildsActivity : AppCompatActivity() {
                 return row
             }
         }
+    }
+
+    private fun showNewHiveBuildDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (resources.displayMetrics.density * 16).toInt()
+            setPadding(pad, pad / 2, pad, 0)
+        }
+        val nameInput = EditText(this).apply {
+            hint = "Folder name (optional, e.g. my-tool)"
+            setSingleLine(true)
+        }
+        val goalInput = EditText(this).apply {
+            hint = "What should Hive build and verify?"
+            minLines = 3
+        }
+        container.addView(nameInput)
+        container.addView(goalInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("New Hive Build")
+            .setMessage("Runs directly through the 5-stage adversarial verification harness in an isolated worktree.")
+            .setView(container)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Start Build") { _, _ ->
+                val name = nameInput.text.toString().trim()
+                val goal = goalInput.text.toString().trim()
+                if (goal.isEmpty()) {
+                    Toast.makeText(this, "Enter a build goal first.", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val resultIntent = Intent().apply {
+                    putExtra(EXTRA_HIVE_BUILD_NAME, name)
+                    putExtra(EXTRA_HIVE_BUILD_GOAL, goal)
+                }
+                setResult(RESULT_OK, resultIntent)
+                finish()
+            }
+            .show()
     }
 
     private fun refresh() {

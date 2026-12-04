@@ -139,8 +139,13 @@ def test_models_yaml_primary_is_gemma4():
     from pathlib import Path
     cfg = yaml.safe_load((Path(__file__).resolve().parent.parent / "config" / "models.yaml").read_text())
     assert cfg["persona"]["primary_model"] == "gemma4-26b-a4b"
-    four_b = next(m for m in cfg["models"] if m["name"] == "qwen3.5-4b-cpu")
-    assert four_b.get("pin_min_ram_gb") == 24
+    names = {m["name"]: m["type"] for m in cfg["models"]}
+    assert names == {
+        "gemma4-26b-a4b": "local_gguf",
+        "gemma4-26b-a4b-uncensored": "local_gguf",
+        "llama-3.1-8b-abliterated": "local_cpu",
+        "gemini": "gemini",
+    }
 
 
 # --- CPU Hive: soft-pinned 4B --------------------------------------------------

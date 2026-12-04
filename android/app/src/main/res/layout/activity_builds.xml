@@ -35,6 +35,17 @@
             android:textSize="18sp"
             android:textStyle="bold"
             android:textColor="@color/magic_text_primary" />
+
+        <Button
+            android:id="@+id/builds_new_build_btn"
+            style="@style/Widget.Magic.Button.Primary"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:minHeight="36dp"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:textSize="12sp"
+            android:text="New Build" />
     </LinearLayout>
 
     <LinearLayout

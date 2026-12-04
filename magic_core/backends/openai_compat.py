@@ -14,7 +14,13 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .base import GenerationResult, ModelBackend, ModelInfo
+from .base import (
+    GenerationResult,
+    ModelBackend,
+    ModelInfo,
+    normalize_tool_calls,
+    sanitize_openai_messages,
+)
 
 DEFAULT_TIMEOUT_S = 120.0
 
@@ -71,27 +77,46 @@ class OpenAICompatBackend(ModelBackend):
         msgs.append({"role": "user", "content": red(prompt)})
         return msgs
 
-    def _request(self, prompt, system, max_tokens, temperature, history, grammar, stream):
+    def _request(self, prompt, system, max_tokens, temperature, history, grammar, stream,
+                 *, messages_override: Optional[list[dict]] = None,
+                 tools: Optional[list[dict]] = None,
+                 tool_choice: Any = "auto"):
         from .. import provider_keys
         p = provider_keys.provider(self.provider)
         key = provider_keys.get_provider_key(self.provider, root=self.root)
-        if not key:
+        base_url = p.base_url.rstrip("/")
+        is_loopback = base_url.startswith(("http://127.0.0.1", "http://localhost"))
+        if not key and not is_loopback:
             raise RuntimeError(f"no {p.label} key configured")
-        url = p.base_url.rstrip("/") + "/chat/completions"
-        if not url.startswith("https://"):
+        url = base_url + "/chat/completions"
+        if not url.startswith("https://") and not is_loopback:
             raise RuntimeError("refusing a non-HTTPS provider URL")
+        if messages_override is not None:
+            def _red_msg(m: dict) -> dict:
+                item = dict(m)
+                if isinstance(item.get("content"), str):
+                    item["content"] = provider_keys.redact_outbound_secrets(item["content"], root=self.root)
+                return item
+            req_msgs = [_red_msg(m) for m in sanitize_openai_messages(messages_override)]
+        else:
+            req_msgs = self._messages(prompt, system, history, grammar)
         body: dict[str, Any] = {
             "model": self.model_id,
-            "messages": self._messages(prompt, system, history, grammar),
+            "messages": req_msgs,
             "max_tokens": int(max_tokens),
             "temperature": float(0.7 if temperature is None else temperature),
             "stream": bool(stream),
         }
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = tool_choice or "auto"
         if p.name == "venice":
             # Coding head: no Venice persona system prompt layered on top of ours.
             body["venice_parameters"] = {"include_venice_system_prompt": False}
-        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+        headers = {"Content-Type": "application/json",
                    "Accept": "text/event-stream" if stream else "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
         return url, headers, body, p, key
 
     def _client(self):
@@ -119,37 +144,80 @@ class OpenAICompatBackend(ModelBackend):
             pass
 
     # -- generation ------------------------------------------------------------
+    async def _post_completion(self, url: str, headers: dict, body: dict, p, key: str) -> GenerationResult:
+        t0 = time.perf_counter()
+        async with self._client() as client:
+            resp = await client.post(url, headers=headers, json=body)
+        self._note_balance(getattr(resp, "headers", {}), p)
+        try:
+            payload = resp.json()
+        except Exception:
+            payload = None
+        status = int(resp.status_code)
+        if status >= 400:
+            return GenerationResult(model=self.info.name, text="",
+                                    error=self._error_text(status, payload, key))
+        choice = ((payload or {}).get("choices") or [{}])[0]
+        msg = choice.get("message") or {}
+        raw_content = msg.get("content")
+        text = str(raw_content) if raw_content is not None else ""
+        finish_reason = str(choice.get("finish_reason") or "")
+        tool_calls = normalize_tool_calls(msg.get("tool_calls"))
+        usage = (payload or {}).get("usage") or {}
+        self.last_usage = dict(usage) if isinstance(usage, dict) else {}
+        meta = {"usage": self.last_usage, "provider": p.name, "cloud": True,
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 1)}
+        if self.last_balance_usd is not None:
+            meta["balance_usd"] = self.last_balance_usd
+        if not text.strip() and not tool_calls:
+            return GenerationResult(model=self.info.name, text="", meta=meta,
+                                    finish_reason=finish_reason,
+                                    error=f"{self.info.name}: empty response")
+        return GenerationResult(
+            model=self.info.name,
+            text=text,
+            meta=meta,
+            tool_calls=tool_calls,
+            finish_reason=finish_reason,
+        )
+
     async def generate(self, prompt: str, system: Optional[str] = None, max_tokens: int = 1536,
                        temperature: float = 0.7, history: Optional[list] = None,
-                       grammar=None, **_kw) -> GenerationResult:
+                       grammar=None, **kw) -> GenerationResult:
         key = ""
         try:
-            url, headers, body, p, key = self._request(prompt, system, max_tokens, temperature,
-                                                       history, grammar, stream=False)
-            t0 = time.perf_counter()
-            async with self._client() as client:
-                resp = await client.post(url, headers=headers, json=body)
-            self._note_balance(getattr(resp, "headers", {}), p)
-            try:
-                payload = resp.json()
-            except Exception:
-                payload = None
-            status = int(resp.status_code)
-            if status >= 400:
-                return GenerationResult(model=self.info.name, text="",
-                                        error=self._error_text(status, payload, key))
-            choice = ((payload or {}).get("choices") or [{}])[0]
-            text = ((choice.get("message") or {}).get("content")) or ""
-            usage = (payload or {}).get("usage") or {}
-            self.last_usage = dict(usage) if isinstance(usage, dict) else {}
-            meta = {"usage": self.last_usage, "provider": p.name, "cloud": True,
-                    "latency_ms": round((time.perf_counter() - t0) * 1000, 1)}
-            if self.last_balance_usd is not None:
-                meta["balance_usd"] = self.last_balance_usd
-            if not text.strip():
-                return GenerationResult(model=self.info.name, text="", meta=meta,
-                                        error=f"{self.info.name}: empty response")
-            return GenerationResult(model=self.info.name, text=text, meta=meta)
+            url, headers, body, p, key = self._request(
+                prompt, system, max_tokens, temperature,
+                history, grammar, stream=False,
+                messages_override=kw.get("messages"),
+                tools=kw.get("tools"),
+                tool_choice=kw.get("tool_choice", "auto"),
+            )
+            return await self._post_completion(url, headers, body, p, key)
+        except Exception as e:
+            from .. import provider_keys
+            return GenerationResult(model=self.info.name, text="", error=provider_keys.redact_outbound_secrets(
+                f"{self.info.name}: {type(e).__name__}: {e}", root=self.root, extra=[key] if key else None))
+
+    async def generate_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        max_tokens: int = 1536,
+        temperature: float = 0.2,
+        tool_choice: Any = "auto",
+        **_kw,
+    ) -> GenerationResult:
+        key = ""
+        try:
+            url, headers, body, p, key = self._request(
+                "", None, max_tokens, temperature, None, None, stream=False,
+                messages_override=messages,
+                tools=tools,
+                tool_choice=tool_choice,
+            )
+            return await self._post_completion(url, headers, body, p, key)
         except Exception as e:
             from .. import provider_keys
             return GenerationResult(model=self.info.name, text="", error=provider_keys.redact_outbound_secrets(

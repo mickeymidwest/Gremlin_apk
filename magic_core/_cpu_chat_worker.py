@@ -50,10 +50,21 @@ def main() -> None:
     model_path = sys.argv[1]
     n_ctx = int(sys.argv[2]) if len(sys.argv) > 2 else 8192
     try:
+        arg_threads = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+    except ValueError:
+        arg_threads = 0
+    try:
         from llama_cpp import Llama
-        _nthreads = int(os.environ.get("MAGIC_CPU_THREADS", "2"))  # 4C/8T i3: leave cores for GPU + parallel specialists
+        _nthreads = arg_threads if arg_threads > 0 else int(os.environ.get("MAGIC_CPU_THREADS", "2"))  # 4C/8T i3: leave cores for GPU + parallel specialists
         model = Llama(model_path=model_path, n_gpu_layers=0, n_ctx=n_ctx,
                       n_threads=_nthreads, verbose=False)
+        try:
+            from llama_cpp import LlamaRAMCache
+            _cache_mb = int(os.environ.get("MAGIC_CPU_CACHE_MB", "512"))
+            if _cache_mb > 0:
+                model.set_cache(LlamaRAMCache(capacity_bytes=_cache_mb * 1024 * 1024))
+        except Exception:
+            pass
     except Exception as e:  # llama_cpp missing / model unreadable -> no READY
         sys.stderr.write(f"cpu chat worker failed to load: {e}\n")
         sys.exit(1)
@@ -76,13 +87,24 @@ def main() -> None:
             msgs.append({"role": "user", "content": req.get("prompt", "")})
             _grammar = _compile_grammar(req)
             _kw = {"grammar": _grammar} if _grammar is not None else {}
-            out = model.create_chat_completion(
-                messages=msgs,
-                max_tokens=int(req.get("max_tokens", 512)),
-                temperature=float(req.get("temperature", 0.3)),
-                **_kw)
-            text = (out["choices"][0]["message"]["content"] or "").strip()
-            sys.stdout.write(json.dumps({"text": text}) + "\n")
+            max_tok = int(req.get("max_tokens", 512))
+            temp = float(req.get("temperature", 0.3))
+            if req.get("stream"):
+                for chunk in model.create_chat_completion(
+                    messages=msgs, max_tokens=max_tok, temperature=temp, stream=True, **_kw
+                ):
+                    choices = chunk.get("choices") or [{}]
+                    delta = (choices[0].get("delta") or {}).get("content")
+                    if delta:
+                        sys.stdout.write(json.dumps({"delta": delta}) + "\n")
+                        sys.stdout.flush()
+                sys.stdout.write(json.dumps({"done": True}) + "\n")
+            else:
+                out = model.create_chat_completion(
+                    messages=msgs, max_tokens=max_tok, temperature=temp, **_kw
+                )
+                text = (out["choices"][0]["message"]["content"] or "").strip()
+                sys.stdout.write(json.dumps({"text": text}) + "\n")
         except Exception as e:
             sys.stdout.write(json.dumps({"error": str(e)}) + "\n")
         sys.stdout.flush()

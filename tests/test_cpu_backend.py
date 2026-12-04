@@ -36,3 +36,42 @@ def test_grammar_does_not_break_the_error_path():
     schema = {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}
     r = asyncio.run(be.generate("hi", max_tokens=4, grammar=schema))
     assert r.error is not None and r.text == ""
+
+
+def test_cpu_backend_generate_stream_emits_deltas(monkeypatch):
+    """CpuChatBackend.generate_stream reads delta JSON lines live from stdout."""
+    import io
+    import json
+
+    class _FakeProc:
+        def __init__(self):
+            self.stdin = io.StringIO()
+            self.lines = [
+                json.dumps({"delta": "Hello "}) + "\n",
+                json.dumps({"delta": "world!"}) + "\n",
+                json.dumps({"done": True}) + "\n",
+            ]
+            self.stdout = self
+            self._idx = 0
+
+        def poll(self):
+            return None
+
+        def readline(self):
+            if self._idx < len(self.lines):
+                val = self.lines[self._idx]
+                self._idx += 1
+                return val
+            return ""
+
+    be = CpuChatBackend(ModelInfo(name="stheno-cpu", kind="local_cpu", n_threads=4), "/x.gguf")
+    proc = _FakeProc()
+    monkeypatch.setattr(be, "_ensure", lambda ready_timeout=1.0: setattr(be, "_proc", proc) or True)
+
+    async def _collect():
+        return [d async for d in be.generate_stream("hi", system="sys", history=[])]
+
+    chunks = asyncio.run(_collect())
+    assert chunks == ["Hello ", "world!"]
+    sent = json.loads(proc.stdin.getvalue().strip())
+    assert sent["stream"] is True and sent["prompt"] == "hi"

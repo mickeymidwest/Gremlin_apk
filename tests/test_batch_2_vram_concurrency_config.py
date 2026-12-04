@@ -582,18 +582,24 @@ def test_36_config_and_guardrail_drift_centralized(tmp_path, monkeypatch):
     diag = self_correct.diagnose("not on the allow-list")
     assert diag is not None and all("magic-zoid" not in step for step in diag[1])
 
-    # 7) config/models.yaml kv_cache_type: safe 8B models on q8_0, tight 12B/14B models kept on q4_0
+    # 7) config/models.yaml pruned to the 4 active models + q8_0 KV cache on local entries
     models_yaml = yaml.safe_load(
         (Path(__file__).resolve().parent.parent / "config" / "models.yaml").read_text(encoding="utf-8")
     )
     by_name = {m["name"]: m for m in models_yaml["models"]}
+    assert set(by_name.keys()) == {
+        "gemma4-26b-a4b",
+        "gemma4-26b-a4b-uncensored",
+        "llama-3.1-8b-abliterated",
+        "gemini",
+    }
     # 31 GiB alignment: models.yaml primary matches the live MAGIC_PRIMARY_MODEL drop-in
     assert models_yaml["persona"]["primary_model"] == "gemma4-26b-a4b"
+    assert by_name["gemma4-26b-a4b"]["kv_cache_type"] == "q8_0"
+    assert by_name["gemma4-26b-a4b-uncensored"]["kv_cache_type"] == "q8_0"
+    assert by_name["llama-3.1-8b-abliterated"]["type"] == "local_cpu"
     assert by_name["llama-3.1-8b-abliterated"]["kv_cache_type"] == "q8_0"
-    assert by_name["l3-8b-stheno-v3.2"]["kv_cache_type"] == "q8_0"
-    assert by_name["qwen2.5-14b"]["kv_cache_type"] == "q4_0"
-    assert by_name["qwen2.5-coder-14b"]["kv_cache_type"] == "q4_0"
-    assert by_name["mn-violet-lotus-12b"]["kv_cache_type"] == "q4_0"
+    assert 16384 <= by_name["llama-3.1-8b-abliterated"]["n_ctx"] <= 32768
 
 
 # ---------------------------------------------------------------------------

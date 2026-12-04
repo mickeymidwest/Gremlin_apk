@@ -305,6 +305,15 @@ def test_controls_primary_model_switcher(tmp_path: Path, monkeypatch):
     reg.set_primary_model = _set_primary
 
     models_yaml_path = tmp_path / "config" / "models.yaml"
+    import yaml as _yaml
+    _cfg_doc = _yaml.safe_load(models_yaml_path.read_text(encoding="utf-8"))
+    _cfg_doc.setdefault("models", []).append({
+        "name": "qwen2.5-coder-14b",
+        "type": "local_gguf",
+        "display_name": "Qwen Coder",
+        "model_path": str(tmp_path / "coder.gguf"),
+    })
+    models_yaml_path.write_text(_yaml.safe_dump(_cfg_doc, sort_keys=False), encoding="utf-8")
     yaml_before = models_yaml_path.read_text(encoding="utf-8")
 
     loop = server.start_background_loop()

@@ -116,4 +116,20 @@ class Sprint3UiHelpersTest {
         val idleSummary = SseParser.parseOverrideEndSummary(idleBody)
         assertEquals("Stopped active turn", SseParser.formatOverrideEndToast(idleSummary))
     }
+
+    @Test
+    fun sseParserExtractsKeepalivesEventIdsAndJobMeta() {
+        assertTrue(SseParser.isKeepaliveComment(": keepalive"))
+        assertTrue(SseParser.isKeepaliveComment(" : ping "))
+        assertFalse(SseParser.isKeepaliveComment("data: {\"type\":\"delta\"}"))
+
+        assertEquals(7, SseParser.parseEventIdLine("id: 7"))
+        assertEquals(42, SseParser.parseEventIdLine("id:42"))
+        assertEquals(null, SseParser.parseEventIdLine("data: {}"))
+        assertEquals(null, SseParser.parseEventIdLine("id: 0"))
+
+        val meta = SseParser.parseFrameMeta("""{"type":"activity","job_id":"job-abc123","event_id":9,"stage":"gate_1"}""")
+        assertEquals("job-abc123", meta.jobId)
+        assertEquals(9, meta.eventId)
+    }
 }

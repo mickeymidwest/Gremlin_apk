@@ -12,8 +12,28 @@ from typing import Optional
 _SECTION_RE = re.compile(r"^##\s+\[([^\]]+)\]\s*(.*?)\s*$", re.MULTILINE)
 
 
+_CSS_GOAL_KEYWORDS = (
+    "css",
+    "theme",
+    "themes",
+    "branding",
+    "branding.xml",
+    "customcss",
+    "custom css",
+    "stylesheet",
+    "ui color",
+    "ui colors",
+    "ui colour",
+    "ui colours",
+    "accent color",
+    "accent colour",
+    "jellyfin-web",
+)
+_UI_COLOR_RE = re.compile(r"\bui\b.*\b(?:colou?rs?|themes?|palette)\b|\b(?:colou?rs?|themes?|palette)\b.*\bui\b")
+
+
 def detect_stacks(goal: str = "", root: Optional[str] = None) -> list[str]:
-    """Infer matching stack tags (e.g. `jellyfin`, `dotnet`, `docker`, `python`)."""
+    """Infer matching stack tags (e.g. `jellyfin`, `css`, `dotnet`, `docker`, `python`)."""
     tags: list[str] = []
     hay = (goal or "").lower()
 
@@ -21,9 +41,16 @@ def detect_stacks(goal: str = "", root: Optional[str] = None) -> list[str]:
         if tag not in tags:
             tags.append(tag)
 
-    if any(k in hay for k in ("jellyfin", "emby", "ihaswebpages", "baseplugin", "linkedalternateversions")):
+    has_css_kw = any(k in hay for k in _CSS_GOAL_KEYWORDS) or bool(_UI_COLOR_RE.search(hay))
+    if has_css_kw:
+        _add("css")
+        if any(k in hay for k in ("branding.xml", "customcss", "custom css", "jellyfin-web")):
+            _add("jellyfin")
+
+    if any(k in hay for k in ("jellyfin", "emby", "ihaswebpages", "baseplugin", "linkedalternateversions", "branding.xml", "jellyfin-web")):
         _add("jellyfin")
-        _add("dotnet")
+        if any(k in hay for k in ("ihaswebpages", "baseplugin", "linkedalternateversions", "plugin")) or not has_css_kw:
+            _add("dotnet")
     if any(k in hay for k in ("dotnet", "c#", "csharp", ".csproj", "aspnet", "net9", "net8")):
         _add("dotnet")
     if any(k in hay for k in ("docker", "compose", "container", "dockerfile", "unarr", "robofuse")):
@@ -56,6 +83,16 @@ def detect_stacks(goal: str = "", root: Optional[str] = None) -> list[str]:
                             _add("jellyfin")
                     except OSError:
                         pass
+                elif name_low.endswith(".css"):
+                    _add("css")
+                elif name_low == "branding.xml":
+                    _add("css")
+                    try:
+                        txt = p.read_text(errors="ignore")[:8000].lower()
+                        if "customcss" in txt or "jellyfin" in txt or "brandingoptions" in txt:
+                            _add("jellyfin")
+                    except OSError:
+                        pass
                 elif name_low == "go.mod" or name_low.endswith(".go"):
                     _add("go")
                 elif name_low == "cargo.toml" or name_low.endswith(".rs"):
@@ -78,7 +115,7 @@ def load_stack_lessons(
     goal: str = "",
     root: Optional[str] = None,
     *,
-    max_chars: int = 2600,
+    max_chars: int = 5000,
 ) -> str:
     """Read `<magic_root>/lessons.md` and return matching stack guidance, or ''."""
     stacks = set(detect_stacks(goal, root))
@@ -102,18 +139,20 @@ def load_stack_lessons(
     if not matches:
         return ""
 
-    selected: list[str] = []
+    scored_blocks: list[tuple[int, int, str]] = []
     for idx, m in enumerate(matches):
         sec_tags = {t.strip().lower() for t in m.group(1).split(",") if t.strip()}
-        if not (sec_tags & stacks or "general" in sec_tags):
+        overlap = len(sec_tags & stacks)
+        if not (overlap or "general" in sec_tags):
             continue
         start = m.start()
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
         block = raw[start:end].strip()
         if block:
-            selected.append(block)
+            scored_blocks.append((-overlap, idx, block))
 
-    if not selected:
+    if not scored_blocks:
         return ""
-    combined = "\n\n".join(selected)
+    scored_blocks.sort(key=lambda item: (item[0], item[1]))
+    combined = "\n\n".join(block for _, _, block in scored_blocks)
     return combined[:max_chars].strip()

@@ -37,6 +37,15 @@ def untrack(future: Future) -> None:
         _running.pop(future, None)
 
 
+def _children() -> list:
+    """This process's live descendants. Single enumeration point so tests can
+    stub it and never touch unrelated processes."""
+    try:
+        return psutil.Process().children(recursive=True)
+    except _GONE:
+        return []
+
+
 def _proc_label(proc) -> str:
     try:
         name = proc.name()
@@ -52,10 +61,7 @@ def _residual_children(attempted: list) -> list[str]:
     stoppable children that survived SIGTERM/SIGKILL."""
     residual: list[str] = []
     seen_pids: set[int] = set()
-    try:
-        current = psutil.Process().children(recursive=True)
-    except _GONE:
-        current = []
+    current = _children()
     for proc in current:
         try:
             name = proc.name()
@@ -119,7 +125,7 @@ def abort() -> dict:
 
 def _stoppable_children() -> list:
     stoppable = []
-    for proc in psutil.Process().children(recursive=True):
+    for proc in _children():
         try:
             if proc.name() not in PROTECTED:
                 stoppable.append(proc)

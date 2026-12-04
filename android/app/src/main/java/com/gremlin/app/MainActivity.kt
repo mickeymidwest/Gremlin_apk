@@ -93,6 +93,10 @@ class MainActivity : AppCompatActivity() {
     private var pendingAttachment: UploadedAttachment? = null
     private var attachmentUploading = false
     private var lastRetryReroll = false
+    private var activeStreamJobId = ""
+    private var activeStreamLastEventId = 0
+    private var lastRetryHasPartialBubble = false
+    private var lastRetryPartialText = ""
     private val drawerSearchHandler = Handler(Looper.getMainLooper())
     private var pendingSearchRunnable: Runnable? = null
 
@@ -105,6 +109,17 @@ class MainActivity : AppCompatActivity() {
     // reaches STARTED. Storage Access Framework: writes wherever the
     // user picks via the system file dialog, no manifest permission
     // needed on any Android version.
+    private val buildsLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        if (res.resultCode != RESULT_OK || res.data == null) return@registerForActivityResult
+        val name = res.data?.getStringExtra(BuildsActivity.EXTRA_HIVE_BUILD_NAME)?.trim().orEmpty()
+        val goal = res.data?.getStringExtra(BuildsActivity.EXTRA_HIVE_BUILD_GOAL)?.trim().orEmpty()
+        if (goal.isEmpty()) return@registerForActivityResult
+        val cmdText = if (name.isNotEmpty()) "/build $name: $goal" else "/build $goal"
+        appendUserTurn(cmdText)
+        lastUserMessage = cmdText
+        startBuildStreamTurn(message = cmdText, name = name, goal = goal, source = "builds_tab")
+    }
+
     private val exportLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         if (uri == null) return@registerForActivityResult
         try {
@@ -220,7 +235,7 @@ class MainActivity : AppCompatActivity() {
 
         messageInput.setOnFocusChangeListener { _, focused -> setHologramSmall(focused) }
         findViewById<View>(R.id.builds_button).setOnClickListener {
-            startActivity(Intent(this, BuildsActivity::class.java))
+            buildsLauncher.launch(Intent(this, BuildsActivity::class.java))
         }
         findViewById<View>(R.id.chats_button).setOnClickListener {
             if (drawerLayout.isDrawerOpen(GravityCompat.START)) {
@@ -914,6 +929,29 @@ class MainActivity : AppCompatActivity() {
     private fun retryInterruptedStream() {
         if (busy) return
         retryBanner.visibility = View.GONE
+        val resumeJobId = activeStreamJobId
+        if (resumeJobId.isNotBlank()) {
+            val resumeFromId = activeStreamLastEventId
+            val priorText = lastRetryPartialText
+            if (lastRetryHasPartialBubble) {
+                chat.removeLastAssistant()
+            }
+            lastRetryHasPartialBubble = false
+            executeSseTurn(cont = false, initialStatusText = "Reconnecting stream…", resetResumeState = false) { callbacks ->
+                magicClient.resumeJobStream(
+                    jobId = resumeJobId,
+                    lastEventId = resumeFromId,
+                    priorAnswer = priorText,
+                    onDelta = callbacks.onDelta,
+                    onDone = callbacks.onDone,
+                    onApprovalRequired = callbacks.onApprovalRequired,
+                    onApprovalResolved = callbacks.onApprovalResolved,
+                    onActivity = callbacks.onActivity,
+                    onJobStarted = callbacks.onJobStarted,
+                )
+            }
+            return
+        }
         if (lastRetryReroll) {
             rerollLast()
         } else {
@@ -921,6 +959,60 @@ class MainActivity : AppCompatActivity() {
             runTurn(m, reroll = false, cont = false)
         }
     }
+
+    private fun startBuildStreamTurn(
+        message: String,
+        name: String = "",
+        goal: String = "",
+        source: String = "chat",
+    ) {
+        val reqThread = currentThread
+        lastRetryReroll = false
+        executeSseTurn(cont = false, initialStatusText = "Starting Hive 5-stage build…") { callbacks ->
+            magicClient.buildStream(
+                message = message,
+                name = name,
+                goal = goal,
+                threadId = reqThread,
+                source = source,
+                onDelta = callbacks.onDelta,
+                onDone = callbacks.onDone,
+                onApprovalRequired = callbacks.onApprovalRequired,
+                onApprovalResolved = callbacks.onApprovalResolved,
+                onActivity = callbacks.onActivity,
+                onJobStarted = callbacks.onJobStarted,
+            )
+        }
+    }
+
+    private fun startDeepStreamTurn(question: String) {
+        val reqThread = currentThread
+        lastRetryReroll = false
+        executeSseTurn(
+            cont = false,
+            initialStatusText = "Summoning the deep head… (this takes a few minutes)",
+        ) { callbacks ->
+            magicClient.deepStream(
+                message = question,
+                threadId = reqThread,
+                onDelta = callbacks.onDelta,
+                onDone = callbacks.onDone,
+                onApprovalRequired = callbacks.onApprovalRequired,
+                onApprovalResolved = callbacks.onApprovalResolved,
+                onActivity = callbacks.onActivity,
+                onJobStarted = callbacks.onJobStarted,
+            )
+        }
+    }
+
+    private class SseTurnCallbacks(
+        val onDelta: (String) -> Unit,
+        val onDone: (ChatResult) -> Unit,
+        val onApprovalRequired: (PendingApproval) -> Unit,
+        val onApprovalResolved: (JSONObject) -> Unit,
+        val onActivity: (ChatTranscript.ActivityEvent) -> Unit,
+        val onJobStarted: (String) -> Unit,
+    )
 
     private fun rerollLast(editedMsg: String? = null) {
         if (busy) return
@@ -970,23 +1062,8 @@ class MainActivity : AppCompatActivity() {
         cont: Boolean = false,
         attachmentIds: List<String> = emptyList(),
     ) {
-        voiceOutput.stop() // a new message shouldn't have magic still talking over it
-        retryBanner.visibility = View.GONE
-
-        setHologramState("thinking")
-        thinkingStatus.text = getString(R.string.thinking)
-        thinkingStatus.visibility = View.VISIBLE
-        ThinkingKeepAliveService.start(applicationContext)
-        magicClient.prepareStream()
-        val id = beginTurn()
         val reqThread = currentThread
-
-        fun subStatusFor(source: String): String? = when (source) {
-            "gemini" -> "(standalone, via Gemini)"
-            "stopped" -> "(stopped)"
-            "interrupted" -> "(stream interrupted)"
-            else -> null
-        }
+        lastRetryReroll = reroll
 
         // First message after a service restart: the model is a ~90s cold
         // read off the desktop's HDD. Probe /status in parallel and, if
@@ -1001,15 +1078,58 @@ class MainActivity : AppCompatActivity() {
             }
         }.start()
 
-        Thread {
-            val started = java.util.concurrent.atomic.AtomicBoolean(false)
-            val preActivities = mutableListOf<ChatTranscript.ActivityEvent>()
+        executeSseTurn(cont = cont) { callbacks ->
             magicClient.chatStream(
                 message = message,
                 reroll = reroll,
                 cont = cont,
                 threadId = reqThread,
                 attachmentIds = attachmentIds,
+                onDelta = callbacks.onDelta,
+                onDone = callbacks.onDone,
+                onApprovalRequired = callbacks.onApprovalRequired,
+                onApprovalResolved = callbacks.onApprovalResolved,
+                onActivity = callbacks.onActivity,
+                onJobStarted = callbacks.onJobStarted,
+            )
+        }
+    }
+
+    private fun executeSseTurn(
+        cont: Boolean,
+        initialStatusText: String = getString(R.string.thinking),
+        resetResumeState: Boolean = true,
+        starter: (SseTurnCallbacks) -> Unit,
+    ) {
+        voiceOutput.stop() // a new message shouldn't have magic still talking over it
+        retryBanner.visibility = View.GONE
+        if (resetResumeState) {
+            activeStreamJobId = ""
+            activeStreamLastEventId = 0
+            lastRetryHasPartialBubble = false
+            lastRetryPartialText = ""
+        }
+
+        setBusy(true)
+        setHologramState("thinking")
+        thinkingStatus.text = initialStatusText
+        thinkingStatus.visibility = View.VISIBLE
+        ThinkingKeepAliveService.start(applicationContext)
+        magicClient.prepareStream()
+        val id = beginTurn()
+
+        fun subStatusFor(source: String): String? = when (source) {
+            "gemini" -> "(standalone, via Gemini)"
+            "stopped" -> "(stopped)"
+            "interrupted" -> "(stream interrupted)"
+            "deep brain", "deep brain (qwen3-30b-a3b)" -> "deep brain"
+            else -> null
+        }
+
+        Thread {
+            val started = java.util.concurrent.atomic.AtomicBoolean(false)
+            val preActivities = mutableListOf<ChatTranscript.ActivityEvent>()
+            val callbacks = SseTurnCallbacks(
                 onDelta = { delta ->
                     runOnUiThread {
                         if (id != turnId) return@runOnUiThread
@@ -1040,15 +1160,25 @@ class MainActivity : AppCompatActivity() {
                         val sub = subStatusFor(result.source)
                         val acts = result.activities.ifEmpty { preActivities.toList() }
                         if (result.source == "interrupted") {
-                            lastRetryReroll = started.get()
+                            if (result.jobId.isNotBlank()) {
+                                activeStreamJobId = result.jobId
+                            }
+                            if (result.lastEventId > activeStreamLastEventId) {
+                                activeStreamLastEventId = result.lastEventId
+                            }
+                            lastRetryPartialText = result.answer
                             if (started.get()) {
+                                lastRetryHasPartialBubble = true
                                 finishAssistantStreamTurn(
                                     result.answer, sub, lastUserMessage, result.head, result.source, acts
                                 )
                             } else if (result.answer.isNotBlank()) {
+                                lastRetryHasPartialBubble = true
                                 appendAssistantTurn(
                                     result.answer, sub, lastUserMessage, result.head, result.source, acts
                                 )
+                            } else {
+                                lastRetryHasPartialBubble = false
                             }
                             setBusy(false)
                             thinkingStatus.visibility = View.GONE
@@ -1056,6 +1186,10 @@ class MainActivity : AppCompatActivity() {
                             retryBanner.visibility = View.VISIBLE
                             return@runOnUiThread
                         }
+                        activeStreamJobId = ""
+                        activeStreamLastEventId = 0
+                        lastRetryHasPartialBubble = false
+                        lastRetryPartialText = ""
                         if (isClearServerReply(result.answer)) {
                             lastUserMessage = null
                             chat.clear()
@@ -1104,11 +1238,19 @@ class MainActivity : AppCompatActivity() {
                         val st = ev.optString("status", "resolved")
                         if (aid.isNotEmpty()) markApprovalResolved(aid, st)
                         if (id == turnId && !started.get()) {
-                            thinkingStatus.text = getString(R.string.thinking)
+                            thinkingStatus.text = initialStatusText
+                        }
+                    }
+                },
+                onJobStarted = { jid ->
+                    runOnUiThread {
+                        if (id == turnId && jid.isNotBlank()) {
+                            activeStreamJobId = jid
                         }
                     }
                 },
             )
+            starter(callbacks)
         }.start()
     }
 
@@ -1146,31 +1288,18 @@ class MainActivity : AppCompatActivity() {
                 if (q.isEmpty()) {
                     appendSystemTurn("Usage: $cmd <a hard question> \u2014 runs deep reasoning (or set Reasoning Mode in Settings).", true)
                 } else {
-                    setBusy(true)
-                    setHologramState("thinking")
-                    thinkingStatus.text = "Summoning the deep head\u2026 (this takes a few minutes)"
-                    thinkingStatus.visibility = View.VISIBLE
-                    ThinkingKeepAliveService.start(applicationContext)
-                    val id = beginTurn()
-                    Thread {
-                        val r = magicClient.deep(q)
-                        runOnUiThread {
-                            if (id != turnId) return@runOnUiThread
-                            setBusy(false)
-                            thinkingStatus.visibility = View.GONE
-                            ThinkingKeepAliveService.stop(applicationContext)
-                            val ans = r?.optString("answer").orEmpty()
-                            if (ans.isNotEmpty()) {
-                                appendAssistantTurn(ans, "deep brain")
-                                voiceOutput.speak(ans)
-                                finishHologramResponse()
-                            } else {
-                                appendSystemTurn(r?.optString("error")?.ifEmpty { null }
-                                    ?: "The deep head couldn\u2019t answer.", true)
-                                setHologramState("idle")
-                            }
-                        }
-                    }.start()
+                    lastUserMessage = message
+                    startDeepStreamTurn(q)
+                }
+            }
+
+            "/build" -> {
+                val goal = message.removePrefix(cmd).trim()
+                if (goal.isEmpty()) {
+                    appendSystemTurn("Usage: /build <name>: <goal> — builds and verifies in an isolated Hive worktree.", true)
+                } else {
+                    lastUserMessage = message
+                    startBuildStreamTurn(message = message, source = "chat")
                 }
             }
 
@@ -1219,7 +1348,7 @@ class MainActivity : AppCompatActivity() {
             // while because this list wasn't updated alongside it --
             // exactly the silent-failure trap to not repeat: when
             // adding a command in commands.py, add its name here too.
-            "/chat", "/skill", "/skills", "/build", "/fix", "/model", "/override",
+            "/chat", "/skill", "/skills", "/fix", "/model", "/override",
             "/defense", "/do", "/memory", "/mem", "/good", "/profile", "/inspect", "/re",
             "/forge", "/recipe", "/doctor", "/status", "/health", "/check", "/steer",
             "/act", "/hive", "/help", "/remember", "/reset" -> {

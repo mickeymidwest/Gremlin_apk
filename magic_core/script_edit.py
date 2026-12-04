@@ -170,6 +170,19 @@ async def apply_fix(
                 "reason": f"reverted -- fixed file failed to compile:\n{e}",
                 "backup_path": None,
             }
+    elif path.suffix.lower() in (".json", ".yaml", ".yml", ".sh", ".bash", ".xml", ".csproj", ".props", ".targets", ".js", ".css"):
+        from . import diagnostics, theme_verify
+        diag = diagnostics.check_file(str(path))
+        if diag.get("checker_ran") and not diag.get("ok"):
+            path.write_text(original_content)  # revert
+            backup.unlink(missing_ok=True)
+            return {
+                "applied": False,
+                "reason": f"reverted -- fixed file failed syntax check:\n{diagnostics.summary(diag)}",
+                "backup_path": None,
+            }
+        if theme_verify.is_theme_file(path):
+            print(f"[theme_verify] Backup: {backup} (rollback: {theme_verify.format_rollback_command(path, backup)})")
 
     if verify_command:
         sandbox = SecureExecutionSandbox(str(path.parent), timeout_seconds=60)

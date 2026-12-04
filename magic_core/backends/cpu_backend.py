@@ -267,9 +267,13 @@ class CpuChatBackend(ModelBackend):
                             or os.environ.get("GREMLIN_CPU_MIN_RAM_MB", "2200"))
                 if _av is not None and _av < int(_min_ram):
                     _evict_all_nonpinned(exclude=self)  # CALIBRATION §1: don't swap-thrash
+            cmd = [sys.executable, "-m", "magic_core._cpu_chat_worker",
+                   self._model_path, str(self._n_ctx)]
+            nthreads = getattr(self.info, "n_threads", None)
+            if nthreads:
+                cmd.append(str(int(nthreads)))
             self._proc = subprocess.Popen(
-                [sys.executable, "-m", "magic_core._cpu_chat_worker",
-                 self._model_path, str(self._n_ctx)],
+                cmd,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, text=True, bufsize=1, env=env, cwd=repo_root)
         except Exception:
@@ -380,6 +384,91 @@ class CpuChatBackend(ModelBackend):
             return GenerationResult(model=self.info.name, text="", error=res["error"])
         return GenerationResult(model=self.info.name, text=res.get("text", ""),
                                 meta={"device": "cpu", "secs": round(time.monotonic() - t0, 1)})
+
+    async def generate_stream(self, prompt, system=None, max_tokens=1536,
+                              temperature=0.7, grammar=None, history=None,
+                              timeout: Optional[float] = None):
+        """Stream token deltas from the CUDA-isolated CPU worker live over SSE."""
+        import asyncio
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue = asyncio.Queue()
+        stop_ev = threading.Event()
+        _DONE = object()
+        req = {
+            "prompt": prompt,
+            "system": system,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "history": history or [],
+            "stream": True,
+        }
+        if isinstance(grammar, dict):
+            req["grammar_schema"] = grammar
+        elif isinstance(grammar, str):
+            req["grammar_gbnf"] = grammar
+
+        def _stream_run():
+            deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
+            if deadline is not None:
+                wait_s = max(0.0, deadline - time.monotonic())
+                if not self._lock.acquire(timeout=wait_s):
+                    loop.call_soon_threadsafe(q.put_nowait, RuntimeError("cpu worker timed out (busy)"))
+                    loop.call_soon_threadsafe(q.put_nowait, _DONE)
+                    return
+            else:
+                self._lock.acquire()
+            completed_clean = False
+            try:
+                self._last_used = time.monotonic()
+                rem_ready = min(_READY_TIMEOUT, max(0.1, deadline - time.monotonic())) if deadline else _READY_TIMEOUT
+                if not self._ensure(ready_timeout=rem_ready):
+                    loop.call_soon_threadsafe(q.put_nowait, RuntimeError("cpu worker unavailable"))
+                    return
+                self._proc.stdin.write(json.dumps(req) + "\n")
+                self._proc.stdin.flush()
+                while not stop_ev.is_set():
+                    gen_timeout = max(0.1, deadline - time.monotonic()) if deadline else _GEN_TIMEOUT
+                    line = _readline(self._proc.stdout, gen_timeout)
+                    if line is None:
+                        self._stop()
+                        loop.call_soon_threadsafe(q.put_nowait, RuntimeError("cpu worker timed out"))
+                        return
+                    try:
+                        msg = json.loads(line)
+                    except Exception:
+                        loop.call_soon_threadsafe(q.put_nowait, RuntimeError("bad worker response"))
+                        return
+                    if "error" in msg:
+                        loop.call_soon_threadsafe(q.put_nowait, RuntimeError(msg["error"]))
+                        return
+                    if msg.get("delta"):
+                        loop.call_soon_threadsafe(q.put_nowait, str(msg["delta"]))
+                    if msg.get("done"):
+                        completed_clean = True
+                        return
+            except Exception as e:
+                loop.call_soon_threadsafe(q.put_nowait, e)
+            finally:
+                if not completed_clean and stop_ev.is_set():
+                    self._stop()  # discard remaining unread stream lines if caller aborted mid-turn
+                self._lock.release()
+                loop.call_soon_threadsafe(q.put_nowait, _DONE)
+
+        fut = loop.run_in_executor(None, _stream_run)
+        try:
+            while True:
+                item = await q.get()
+                if item is _DONE:
+                    break
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            stop_ev.set()
+            try:
+                await fut
+            except Exception:
+                pass
 
     def _warmup_locked(self) -> None:
         with self._lock:

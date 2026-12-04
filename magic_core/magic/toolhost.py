@@ -212,6 +212,16 @@ def _precheck(path: str, text: str) -> str:
                 d = s.count(op) - s.count(cl)
                 return (f"unbalanced {nm}: {abs(d)} more '{op if d > 0 else cl}' than "
                         f"'{cl if d > 0 else op}'. Count them in your replacement.")
+    elif Path(path).name.lower() == "branding.xml":
+        from .. import theme_verify as _tv
+        res = _tv.verify_branding_xml_text(text, base_dir=Path(path).parent)
+        if not res["ok"]:
+            return "; ".join(res["errors"])
+    elif path.lower().endswith(".css"):
+        from .. import theme_verify as _tv
+        res = _tv.verify_css_text(text, base_dir=Path(path).parent)
+        if not res["ok"]:
+            return "; ".join(res["errors"])
     return ""
 
 
@@ -494,7 +504,12 @@ class ShellToolHost:
             if idx + 1 < len(seg):
                 pair = (base, seg[idx + 1].lower())
                 if pair in two_word_verbs:
-                    return " ".join(pair)
+                    if pair == ("docker", "exec"):
+                        from .. import theme_verify as _tv
+                        if _tv.is_safe_jellyfin_web_grep_tokens(seg[idx:]):
+                            pair = None
+                    if pair is not None:
+                        return " ".join(pair)
                 if base == "docker" and seg[idx + 1].lower() == "compose" and idx + 2 < len(seg):
                     sub = seg[idx + 2].lower()
                     if sub in ("up", "down", "restart", "start", "stop", "rm", "exec", "run", "build", "pull", "push", "kill"):
@@ -783,14 +798,26 @@ class ShellToolHost:
         if dec.feedback:
             msg = f"{msg}\n{dec.feedback}"
         if (tool_name in ("write_file", "edit_file") and not self.readonly
-                and p.suffix.lower() == ".py" and os.environ.get("MAGIC_LSP") != "0"):
+                and p.is_file() and os.environ.get("MAGIC_LSP") != "0"):
             try:
-                from .. import lsp_client
-                lsp_msg = lsp_client.get_lsp_manager().post_edit_diagnostics(self.root, rel)
-                if lsp_msg:
-                    msg = f"{msg}\n\n{lsp_msg}"
+                from .. import diagnostics as _diag_mod
+                diag_msg = _diag_mod.post_edit_diagnostics(self.root, rel)
+                if diag_msg:
+                    msg = f"{msg}\n\n{diag_msg}"
             except Exception:
                 pass
+        if not self.readonly and p.is_file():
+            from .. import theme_verify as _tv
+            if _tv.is_theme_file(p):
+                tv_res = _tv.verify_theme_file(p)
+                if tv_res.get("backup_path"):
+                    bak = tv_res["backup_path"]
+                    rb_cmd = tv_res.get("rollback_command") or _tv.format_rollback_command(p, bak)
+                    bak_line = f"Backup: {bak} (rollback: {rb_cmd})"
+                    print(f"[theme_verify] {bak_line}")
+                    msg = f"{msg}\n{bak_line}"
+                if not tv_res.get("ok"):
+                    return ToolResult(False, f"{msg}\nTheme verification failed: {'; '.join(tv_res['errors'])}")
         return ToolResult(True, msg)
 
     def _t_multi_edit(self, args: dict) -> ToolResult:
@@ -861,6 +888,15 @@ class ShellToolHost:
             )
             if not chk.ok:
                 return ToolResult(False, chk.reason)
+        else:
+            from .. import theme_verify as _tv
+            if _tv.is_theme_file(p):
+                rb = self._guard.check_read_before_write(rel)
+                if not rb.ok:
+                    return ToolResult(False, rb.reason)
+        from .. import theme_verify as _tv
+        if _tv.is_theme_file(p):
+            _tv.backup_theme_file(p)
         p.write_text(new_text)
         return self._finish_edit_result("multi_edit", rel, p, f"applied {len(spans)} edits to {rel}")
 
@@ -1018,6 +1054,12 @@ class ShellToolHost:
             )
             if not fw.ok:
                 return ToolResult(False, fw.reason)
+        else:
+            from .. import theme_verify as _tv
+            if _tv.is_theme_file(p):
+                rb = self._guard.check_read_before_write(rel)
+                if not rb.ok:
+                    return ToolResult(False, rb.reason)
         has_text = any(k in args for k in ("text", "content", "body"))
         text = args.get("text", args.get("content", args.get("body", "")))
         if not rel or not has_text or not str(text).strip():
@@ -1030,6 +1072,9 @@ class ShellToolHost:
         if rej:
             return ToolResult(False, f"NOT WRITTEN -- {rej}\nFix the syntax and send write_file again.")
         p.parent.mkdir(parents=True, exist_ok=True)
+        from .. import theme_verify as _tv
+        if p.is_file() and _tv.is_theme_file(p):
+            _tv.backup_theme_file(p)
         p.write_text(text)
         return self._finish_edit_result("write_file", rel, p, f"wrote {len(text)} chars to {rel}")
 
@@ -1071,6 +1116,12 @@ class ShellToolHost:
             rb = self._guard.check_read_before_write(rel)
             if not rb.ok:
                 return ToolResult(False, rb.reason)
+        else:
+            from .. import theme_verify as _tv
+            if _tv.is_theme_file(p):
+                rb = self._guard.check_read_before_write(rel)
+                if not rb.ok:
+                    return ToolResult(False, rb.reason)
         original = p.read_text()
         if not search:
             if replace:   # empty search + real replace = prepend header/import only
@@ -1085,6 +1136,9 @@ class ShellToolHost:
                 rej = _precheck(str(p), updated)
                 if rej:
                     return ToolResult(False, f"NOT WRITTEN -- prepend would break the file: {rej}")
+                from .. import theme_verify as _tv
+                if _tv.is_theme_file(p):
+                    _tv.backup_theme_file(p)
                 p.write_text(updated)
                 return self._finish_edit_result(
                     "edit_file", rel, p, f"prepended to {rel} ({len(original)} -> {len(updated)} chars)"
@@ -1142,6 +1196,9 @@ class ShellToolHost:
             )
             if not chk.ok:
                 return ToolResult(False, chk.reason)
+        from .. import theme_verify as _tv
+        if _tv.is_theme_file(p):
+            _tv.backup_theme_file(p)
         p.write_text(updated)
         return self._finish_edit_result(
             "edit_file", rel, p, f"{verb} {rel} ({len(original)} -> {len(updated)} chars)"

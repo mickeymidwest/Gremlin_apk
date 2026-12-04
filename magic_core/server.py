@@ -56,6 +56,7 @@ from . import root_exec
 from . import self_improve
 from . import script_edit
 from . import snapshots as snapshots_mod
+from . import stream_jobs
 from . import update_check
 from .sandbox import SecureExecutionSandbox
 from .status import get_status_data
@@ -85,6 +86,32 @@ def _is_stream_slash_command(message: str) -> bool:
     if not head or head in ("chat", "clear", "reset", "good"):
         return False
     return head in _cmds.COMMANDS or head in _cmds._HIDDEN_COMMANDS
+
+
+def _is_explicit_build_request(message: str, body: Optional[dict] = None) -> bool:
+    """True for explicit `/build` commands or requests triggered from the Android Builds tab."""
+    msg = (message or "").strip()
+    if re.match(r"^/build(?:\s|$)", msg, re.IGNORECASE):
+        return True
+    if isinstance(body, dict):
+        if str(body.get("source") or "").strip().lower() == "builds_tab":
+            return True
+        if str(body.get("build_mode") or "").strip().lower() in ("hive", "adversarial"):
+            return True
+    return False
+
+
+def _normalize_build_command_text(message: str, body: Optional[dict] = None) -> str:
+    """Normalize a `/build` or Builds-tab payload into canonical `/build ...` command text."""
+    msg = (message or "").strip()
+    if re.match(r"^/build(?:\s|$)", msg, re.IGNORECASE):
+        return msg
+    b = body if isinstance(body, dict) else {}
+    name = str(b.get("name") or b.get("target") or "").strip()
+    goal = str(b.get("goal") or b.get("args") or msg).strip()
+    if name and goal:
+        return f"/build {name}: {goal}"
+    return f"/build {goal}".strip()
 
 
 def get_or_create_token(data_dir: Path) -> str:
@@ -2078,6 +2105,13 @@ def create_app(
         _t_req0 = time.perf_counter()
         _fg_enter()
         try:
+            if _is_explicit_build_request(message, body):
+                _fg_exit()
+                try:
+                    return jsonify(_run_build_sync(message, body, conv_key, "/chat", synced_count=synced_count))
+                finally:
+                    _fg_enter()
+
             _t_act0 = time.perf_counter()
             action_result = _handle_possible_action(message, history=conversation_history.render(conv_key), auth_key=conv_key)
             _timing["action_ms"] = round((time.perf_counter() - _t_act0) * 1000, 1)
@@ -2712,8 +2746,292 @@ def create_app(
         pending_confirmations.put(key, prepared)
         return _chat_reply(prepared.confirmation_prompt, prepared.action)
 
+    job_mgr = stream_jobs.get_job_manager(project_root)
+
     def _sse(obj: dict) -> str:
         return f"data: {json.dumps(obj)}\n\n"
+
+    def _parse_last_event_id(body: Optional[dict] = None) -> int:
+        raw = request.headers.get("Last-Event-ID")
+        if raw is None or not str(raw).strip():
+            raw = request.args.get("last_event_id")
+        if (raw is None or not str(raw).strip()) and isinstance(body, dict):
+            raw = body.get("last_event_id")
+        try:
+            return max(0, int(str(raw).strip()))
+        except (TypeError, ValueError):
+            return 0
+
+    def _sse_response_for_job(job_id: str, *, last_event_id: int = 0) -> Response:
+        headers = {**_SSE_HEADERS, "X-Magic-Job-Id": job_id}
+        return Response(
+            job_mgr.stream_sse(
+                job_id,
+                last_event_id=last_event_id,
+                keepalive_fn=lambda: max(0.01, float(_SSE_KEEPALIVE_INTERVAL_S)),
+            ),
+            mimetype="text/event-stream",
+            headers=headers,
+        )
+
+    def _run_build_sync(
+        message: str,
+        body: Optional[dict],
+        conv_key: str,
+        route_label: str,
+        *,
+        synced_count: int = 0,
+    ) -> dict:
+        from .magic import commands as _cmds_mod
+
+        norm_build = _normalize_build_command_text(message, body)
+        b = body if isinstance(body, dict) else {}
+        c_ctx = _cmds_mod.CommandContext(
+            registry=registry,
+            project_root=str(project_root),
+            config_path=str(config_path),
+            router=router,
+            conversation_key=conv_key,
+            thread_id=b.get("thread"),
+            loop=loop,
+        )
+        cmd_res = run_coro(
+            loop,
+            _in_phase(agent_state.AgentState.TOOL_EXECUTION, _cmds_mod.dispatch(norm_build, c_ctx)),
+            timeout=900.0,
+        )
+        ans_txt = str(cmd_res.get("answer") or "").strip()
+        rep = _chat_reply(ans_txt, cmd_res.get("action") or "build", bool(cmd_res.get("ok", True)))
+        rep["ok"] = bool(cmd_res.get("ok", True))
+        for extra_k in (
+            "verified", "web", "build", "target", "files_changed",
+            "stage_trace", "verify_stack", "verify_command", "commit_sha",
+            "released", "artifact_path",
+        ):
+            if extra_k in cmd_res:
+                rep[extra_k] = cmd_res[extra_k]
+        rep["synced_count"] = synced_count
+        conversation_history.record(conv_key, message, ans_txt, source=rep.get("action", "build"))
+        rep["conversation_usage"] = conversation_history.usage_totals(conv_key)
+        _fire_post_turn(route_label, message, rep)
+        return rep
+
+    def _prepare_deep_head():
+        deep_be = registry.get("qwen3-30b-a3b")
+        if deep_be is None:
+            return None, ({"answer": "", "ok": False,
+                           "error": "the deep head (qwen3-30b-a3b) isn't installed yet"}, 503)
+        try:
+            from .backends import cpu_backend as _cb
+            _cb._evict_all_nonpinned()
+        except Exception:
+            pass
+        from .magic import hydra as _hydra_gate
+        _ok, _budget, _need = _hydra_gate.deep_ram_check(registry)
+        if not _ok:
+            return None, ({"answer": "", "ok": False,
+                           "error": f"the deep head needs ~{_need}MB effective RAM (free + "
+                                    f"swappable) to load, but only {int(_budget)}MB is available. "
+                                    f"It'll come online once there's more RAM "
+                                    f"(it auto-activates -- no config change needed)."}, 503)
+        return deep_be, None
+
+    async def _run_deep_turn(deep_be, message: str, conv_key: str) -> dict:
+        from .magic import vram, ensemble
+        from .mutation_log import _scrub_str
+        from . import action_honesty as _ah
+
+        history = conversation_history.render(conv_key)
+        hist = []
+        if history:
+            hist = [{"role": "user", "content": "Earlier in this conversation:\n" + history},
+                    {"role": "assistant", "content": "Noted."}]
+        _DEEP_SYS = ("You are Magic's deep-reasoning head -- a large model summoned for a hard "
+                     "problem. Think it through carefully and completely, reason step by step, "
+                     "and give a thorough, correct answer. Take the space you need; don't rush.")
+
+        def _clean_deep(raw: str) -> str:
+            cleaned = _scrub_str(magic_reply._strip_think(raw or "")).strip()
+            if not cleaned:
+                return ""
+            try:
+                _hh = _ah.claims_execution(cleaned) + _ah.claims_web_search(cleaned)
+                if _hh:
+                    cleaned += _ah.caveat(_hh)
+            except Exception:
+                pass
+            return cleaned
+
+        if ensemble.is_enabled():
+            prim_name = registry.primary_model_name() or "qwen3.5-9b"
+            prim_be = registry.get(prim_name)
+            cand_heads = []
+            if prim_be is not None and prim_be is not deep_be:
+                cand_heads.append((prim_name, prim_be))
+            cand_heads.append(("qwen3-30b-a3b", deep_be))
+            text, winner, trace = await ensemble.ensemble_answer(
+                cand_heads, message, deep_be,
+                system=_DEEP_SYS, history_msgs=hist, max_tokens=2048,
+                registry=registry,
+            )
+            text = _clean_deep(text)
+            if text:
+                return {"answer": text, "ok": True,
+                        "error": None, "ensemble": trace, "winner": winner}
+        await vram.ensure_only(registry, keep="qwen3-30b-a3b")
+        try:
+            r = await deep_be.generate(message, system=_DEEP_SYS, max_tokens=2048,
+                                       temperature=0.4, history=hist)
+        except TypeError:
+            r = await deep_be.generate(message, max_tokens=2048, temperature=0.4)
+        text = _clean_deep(getattr(r, "text", "") or "")
+        return {"answer": text, "ok": bool(text),
+                "error": getattr(r, "error", None)}
+
+    def _finish_error_job_if_running(job_id: str, message_txt: str, *, status: str = "error", action: str = "chat", synced_count: int = 0) -> None:
+        info = job_mgr.get_job(job_id)
+        if info and info.get("status") == "running":
+            err_done = _chat_reply(message_txt, action=action, ok=False)
+            err_done["synced_count"] = synced_count
+            job_mgr.finish_job(job_id, err_done, status=status)
+
+    def _rewarm_after_heavy() -> None:
+        async def _rewarm_stream():
+            be = getattr(registry.get("magic"), "primary", registry.get("magic"))
+            try:
+                from .magic import vram as _vram_mod
+                await _vram_mod.ensure_only(registry, keep=registry.primary_model_name())
+                if hasattr(be, "warmup"):
+                    await be.warmup()
+            except Exception:
+                pass
+        try:
+            asyncio.run_coroutine_threadsafe(_rewarm_stream(), loop)
+        except Exception:
+            pass
+
+    def _launch_resumable_command_job(
+        cmd_message: str,
+        conv_key: str,
+        stream_tid: str,
+        thread_arg: Optional[str],
+        *,
+        kind: str = "hive_build",
+        is_reroll: bool = False,
+        synced_count: int = 0,
+        route_label: str = "/build/stream",
+    ) -> stream_jobs.StreamJob:
+        from .magic import commands as _cmds_mod
+        from . import approvals as _approvals_mod, build_project as _bp_mod
+
+        _cmd_head, _ = _cmds_mod.parse(cmd_message)
+        job = job_mgr.create_job(kind, prompt=cmd_message, thread_id=stream_tid)
+        job_mgr.append_event(job.job_id, "activity", {
+            "stage": "job",
+            "label": f"Started /{_cmd_head}",
+            "detail": job.job_id,
+            "duration_ms": 0.0,
+        })
+
+        def _worker() -> None:
+            _t_cmd0 = time.perf_counter()
+            _cmd_acts: list[dict] = [{
+                "stage": "job",
+                "label": f"Started /{_cmd_head}",
+                "detail": job.job_id,
+                "duration_ms": 0.0,
+            }]
+            _ap_tok = _approvals_mod.set_thread_context(stream_tid)
+
+            def _on_approval(ev_type: str, payload: dict) -> None:
+                job_mgr.append_event(job.job_id, ev_type, payload)
+
+            _unsub = _approvals_mod.subscribe(_on_approval, thread_id=stream_tid)
+
+            def _emit_cmd_act(ev: dict) -> None:
+                norm = {
+                    "stage": str(ev.get("stage") or "tool"),
+                    "label": str(ev.get("label") or ""),
+                    "detail": str(ev.get("detail") or ""),
+                    "duration_ms": float(ev.get("duration_ms") or 0.0),
+                }
+                _cmd_acts.append(norm)
+                job_mgr.append_event(job.job_id, "activity", norm)
+
+            try:
+                c_ctx = _cmds_mod.CommandContext(
+                    registry=registry,
+                    project_root=str(project_root),
+                    config_path=str(config_path),
+                    router=router,
+                    conversation_key=conv_key,
+                    thread_id=thread_arg,
+                    loop=loop,
+                )
+                with _bp_mod.progress_scope(_emit_cmd_act):
+                    cmd_res = run_coro(
+                        loop,
+                        _in_phase(
+                            agent_state.AgentState.TOOL_EXECUTION,
+                            _cmds_mod.dispatch(cmd_message, c_ctx),
+                        ),
+                        timeout=900.0,
+                    )
+                if _cmd_head in ("fix", "build", "raw") or cmd_res.get("action") in ("fix", "build", "raw"):
+                    _rewarm_after_heavy()
+                ans_text = str(cmd_res.get("answer") or "").strip()
+                cmd_ok = bool(cmd_res.get("ok", True))
+                done_cmd = _chat_reply(ans_text, cmd_res.get("action") or _cmd_head, cmd_ok)
+                done_cmd["ok"] = cmd_ok
+                for extra_k in (
+                    "verified", "web", "build", "target", "files_changed",
+                    "stage_trace", "verify_stack", "verify_command", "commit_sha",
+                    "released", "artifact_path",
+                ):
+                    if extra_k in cmd_res:
+                        done_cmd[extra_k] = cmd_res[extra_k]
+                cmd_ms = round((time.perf_counter() - _t_cmd0) * 1000, 1)
+                _emit_cmd_act({
+                    "stage": "tool",
+                    "label": f"Ran /{_cmd_head}",
+                    "detail": "",
+                    "duration_ms": cmd_ms,
+                })
+                done_cmd["activity_summary"] = list(_cmd_acts)
+                if is_reroll and cmd_ok:
+                    conversation_history.drop_last(conv_key)
+                conversation_history.record(
+                    conv_key, cmd_message, ans_text,
+                    head=done_cmd.get("head", ""),
+                    source=done_cmd.get("action", _cmd_head),
+                )
+                done_cmd["synced_count"] = synced_count
+                done_cmd["conversation_usage"] = conversation_history.usage_totals(conv_key)
+                _emit_turn_timing(
+                    route_label, done_cmd,
+                    {"action_ms": cmd_ms, "bg_active": bool(_wd_busy["on"])}, _t_cmd0,
+                )
+                if ans_text:
+                    job_mgr.append_event(job.job_id, "delta", {"text": ans_text})
+                _fire_post_turn(route_label, cmd_message, done_cmd)
+                job_mgr.finish_job(job.job_id, done_cmd, status="done" if cmd_ok else "error")
+            except job_control.JobAborted:
+                from . import runtime_control as _rt
+                _stop_msg = "Aborted by /override end." if _rt.is_cancelled() else "Stopped."
+                err_done = _chat_reply(_stop_msg, ok=False, action="abort" if _rt.is_cancelled() else _cmd_head)
+                err_done["synced_count"] = synced_count
+                job_mgr.finish_job(job.job_id, err_done, status="stopped")
+            except Exception as exc:  # noqa
+                health["consec_fail"] += 1
+                err_done = _chat_reply(f"Build/command failed: {exc}", action=_cmd_head, ok=False)
+                err_done["synced_count"] = synced_count
+                job_mgr.finish_job(job.job_id, err_done, status="error")
+            finally:
+                _unsub()
+                _approvals_mod.reset_thread_context(_ap_tok)
+
+        threading.Thread(target=_worker, daemon=True, name=f"magic-job-{job.job_id}").start()
+        return job
 
     def _fire_post_turn(route: str, msg: str, payload: Optional[dict]) -> None:
         try:
@@ -2760,6 +3078,11 @@ def create_app(
             return _zgate
 
         body = request.get_json(silent=True) or {}
+        resume_job_id = str(body.get("job_id") or "").strip()
+        if resume_job_id:
+            if job_mgr.get_job(resume_job_id) is None:
+                return jsonify({"error": "unknown job_id"}), 404
+            return _sse_response_for_job(resume_job_id, last_event_id=_parse_last_event_id(body))
         raw_msg = body.get("message", "").strip()
         if _is_override_end_msg(raw_msg):
             return _sse_done("/chat/stream", raw_msg, _run_override_end_response("user /override end"))
@@ -2804,6 +3127,19 @@ def create_app(
             message = "Inspect this attachment."
         if not message:
             return jsonify({"error": "empty message"}), 400
+        if not is_continue and not attachment_ids and _is_explicit_build_request(message, body):
+            norm_build = _normalize_build_command_text(message, body)
+            job = _launch_resumable_command_job(
+                norm_build,
+                conv_key,
+                stream_tid,
+                body.get("thread"),
+                kind="hive_build",
+                is_reroll=is_reroll,
+                synced_count=synced_count,
+                route_label="/chat/stream",
+            )
+            return _sse_response_for_job(job.job_id, last_event_id=_parse_last_event_id(body))
         magic_backend = registry.get("magic")
 
         def _render_stream_history() -> str:
@@ -2821,19 +3157,15 @@ def create_app(
             return prefix[:idx].strip() if idx != -1 else ""
 
         _t_req0 = time.perf_counter()
-        _action_ms = 0.0
         _bg_at_start = bool(_wd_busy["on"])
         _handed_to_worker = False
         _is_slash_cmd = False
-        bridge: _queue.Queue = _queue.Queue(maxsize=512)
-        _STOP = object()
+        stream_job: Optional[stream_jobs.StreamJob] = None
         from . import approvals as _approvals_mod
 
         def _on_approval(ev_type: str, payload: dict) -> None:
-            try:
-                bridge.put_nowait((ev_type, payload))
-            except _queue.Full:
-                pass
+            if stream_job is not None:
+                job_mgr.append_event(stream_job.job_id, ev_type, payload)
 
         _unsub_approval = _approvals_mod.subscribe(_on_approval, thread_id=stream_tid)
         _fg_enter()
@@ -2869,21 +3201,27 @@ def create_app(
                     return _sse_done("/chat/stream", message, done)
                 _is_slash_cmd = _is_stream_slash_command(message)
 
+            stream_job = job_mgr.create_job("chat", prompt=message, thread_id=stream_tid)
+
             fallback = next(iter(getattr(magic_backend, "fallbacks", []) or []), None) \
                 or registry.get("gemini")
 
             def _emit_stream_activity(ev: dict) -> None:
-                try:
-                    bridge.put_nowait(("activity", {
+                if stream_job is not None:
+                    job_mgr.append_event(stream_job.job_id, "activity", {
                         "stage": str(ev.get("stage") or "tool"),
                         "label": str(ev.get("label") or ""),
                         "detail": str(ev.get("detail") or ""),
                         "duration_ms": float(ev.get("duration_ms") or 0.0),
-                    }))
-                except _queue.Full:
-                    pass
+                    })
+
+            def _finish_chat_job(done_payload: dict, *, status: str = "done") -> None:
+                assert stream_job is not None
+                _fire_post_turn("/chat/stream", message, done_payload)
+                job_mgr.finish_job(stream_job.job_id, done_payload, status=status)
 
             async def _pump(history_txt: str, action_ms: float, att_prep: Optional[dict] = None):
+                assert stream_job is not None
                 final = None
                 _timing: dict = {"action_ms": action_ms, "bg_active": _bg_at_start}
                 _act_list: list[dict] = list((att_prep or {}).get("activities") or [])
@@ -2924,8 +3262,8 @@ def create_app(
                             _fg_released = True
                             _fg_exit()
                         if ans_text:
-                            bridge.put_nowait(("delta", ans_text))
-                        bridge.put_nowait(("done", done_insp))
+                            job_mgr.append_event(stream_job.job_id, "delta", {"text": ans_text})
+                        _finish_chat_job(done_insp, status="done" if done_insp.get("ok", True) else "error")
                         return
 
                     async with state_machine.phase(agent_state.AgentState.REASONING):
@@ -2942,10 +3280,7 @@ def create_app(
                         ):
                             if kind == "delta" and _pulse_prefix and not _pulse_sent:
                                 _pulse_sent = True
-                                try:
-                                    bridge.put_nowait(("delta", _pulse_prefix))
-                                except _queue.Full:
-                                    return
+                                job_mgr.append_event(stream_job.job_id, "delta", {"text": _pulse_prefix})
                             if kind == "done":
                                 final = payload
                                 if stream_head and not final.get("head"):
@@ -2988,50 +3323,46 @@ def create_app(
                                 _spawn_watchdog(message, ans_text)
                                 if _pulse_prefix and final.get("answer"):
                                     final["answer"] = _pulse_prefix + str(final["answer"])
-                            try:
-                                bridge.put_nowait((kind, payload))
-                            except _queue.Full:
-                                return  # consumer gone/stalled -- abandon the stream
+                                _finish_chat_job(final, status="done" if final.get("ok", True) else "error")
+                            elif kind == "delta":
+                                job_mgr.append_event(stream_job.job_id, "delta", {"text": str(payload)})
+                            elif kind == "activity":
+                                _emit_stream_activity(payload if isinstance(payload, dict) else {"label": str(payload)})
+                            elif kind in ("approval_required", "approval_resolved"):
+                                job_mgr.append_event(stream_job.job_id, kind, dict(payload))
                 except asyncio.CancelledError:
-                    try:
-                        from . import runtime_control as _rt
-                        _stop_msg = "Aborted by /override end." if _rt.is_cancelled() else "Stopped."
-                        err_done = _chat_reply(_stop_msg, ok=False, action="abort" if _rt.is_cancelled() else "chat")
-                        err_done["synced_count"] = synced_count
-                        bridge.put_nowait(("done", err_done))
-                    except _queue.Full:
-                        pass
+                    from . import runtime_control as _rt
+                    _stop_msg = "Aborted by /override end." if _rt.is_cancelled() else "Stopped."
+                    err_done = _chat_reply(_stop_msg, ok=False, action="abort" if _rt.is_cancelled() else "chat")
+                    err_done["synced_count"] = synced_count
+                    job_mgr.finish_job(stream_job.job_id, err_done, status="stopped")
                 except Exception:  # noqa
                     health["consec_fail"] += 1
-                    try:
-                        err_done = _chat_reply(
-                            "That hit an error -- try again in a moment.", ok=False)
-                        err_done["synced_count"] = synced_count
-                        bridge.put_nowait(("done", err_done))
-                    except _queue.Full:
-                        pass
+                    err_done = _chat_reply(
+                        "That hit an error -- try again in a moment.", ok=False)
+                    err_done["synced_count"] = synced_count
+                    job_mgr.finish_job(stream_job.job_id, err_done, status="error")
                 finally:
                     if not _fg_released:
                         _fg_released = True
                         _fg_exit()
+                    _unsub_approval()
                     _att_mod.reset_turn_attachment_context(_att_tok)
                     _approvals_mod.reset_thread_context(_ap_tok)
                     magic_reply._ACTIVITY_SINK.reset(_act_sink_tok)
                     magic_reply._ACTIVITY_LIST.reset(_act_list_tok)
                     magic_reply._TIMING_SINK.reset(_tok)
-                    while True:
-                        try:
-                            bridge.put_nowait(_STOP)
-                            break
-                        except _queue.Full:
-                            try:
-                                bridge.get_nowait()
-                            except _queue.Empty:
-                                break
+                    _finish_error_job_if_running(
+                        stream_job.job_id,
+                        "That hit an error -- try again in a moment.",
+                        synced_count=synced_count,
+                    )
 
             def _stream_worker() -> None:
+                assert stream_job is not None
                 _ap_tok = _approvals_mod.set_thread_context(stream_tid)
                 _handed_sub = False
+                _fg_released_worker = False
                 try:
                     if _is_slash_cmd:
                         from .magic import commands as _cmds_mod
@@ -3050,6 +3381,9 @@ def create_app(
                             "detail": "",
                             "duration_ms": 0.0,
                         })
+                        if _cmd_head in ("fix", "build", "raw"):
+                            _fg_released_worker = True
+                            _fg_exit()
                         c_ctx = _cmds_mod.CommandContext(
                             registry=registry,
                             project_root=str(project_root),
@@ -3069,23 +3403,18 @@ def create_app(
                                 timeout=900.0,
                             )
                         if _cmd_head in ("fix", "build", "raw") or cmd_res.get("action") in ("fix", "build", "raw"):
-                            async def _rewarm_stream():
-                                be = getattr(registry.get("magic"), "primary", registry.get("magic"))
-                                try:
-                                    from .magic import vram as _vram_mod
-                                    await _vram_mod.ensure_only(registry, keep=registry.primary_model_name())
-                                    if hasattr(be, "warmup"):
-                                        await be.warmup()
-                                except Exception:
-                                    pass
-                            asyncio.run_coroutine_threadsafe(_rewarm_stream(), loop)
+                            _rewarm_after_heavy()
                         ans_text = str(cmd_res.get("answer") or "").strip()
                         cmd_ok = bool(cmd_res.get("ok", True))
                         done_cmd = _chat_reply(ans_text, cmd_res.get("action") or _cmd_head, cmd_ok)
-                        if "verified" in cmd_res:
-                            done_cmd["verified"] = cmd_res["verified"]
-                        if cmd_res.get("web"):
-                            done_cmd["web"] = cmd_res["web"]
+                        done_cmd["ok"] = cmd_ok
+                        for extra_k in (
+                            "verified", "web", "build", "target", "files_changed",
+                            "stage_trace", "verify_stack", "verify_command", "commit_sha",
+                            "released", "artifact_path",
+                        ):
+                            if extra_k in cmd_res:
+                                done_cmd[extra_k] = cmd_res[extra_k]
                         cmd_ms = round((time.perf_counter() - _t_cmd0) * 1000, 1)
                         done_ev = {
                             "stage": "tool",
@@ -3108,12 +3437,9 @@ def create_app(
                             "/chat/stream", done_cmd,
                             {"action_ms": cmd_ms, "bg_active": _bg_at_start}, _t_req0,
                         )
-                        try:
-                            if ans_text:
-                                bridge.put_nowait(("delta", ans_text))
-                            bridge.put_nowait(("done", done_cmd))
-                        except _queue.Full:
-                            pass
+                        if ans_text:
+                            job_mgr.append_event(stream_job.job_id, "delta", {"text": ans_text})
+                        _finish_chat_job(done_cmd, status="done" if cmd_ok else "error")
                         return
 
                     from . import attachments as _att_mod
@@ -3159,85 +3485,45 @@ def create_app(
                             "/chat/stream", action_result,
                             {"action_ms": action_ms, "bg_active": _bg_at_start}, _t_req0,
                         )
-                        try:
-                            bridge.put_nowait(("done", action_result))
-                        except _queue.Full:
-                            pass
+                        _finish_chat_job(action_result, status="done" if action_result.get("ok", True) else "error")
                         return
 
                     pump_fut = job_control.submit(_pump(hist_now, action_ms, att_prep=att_prep), loop, label="chat_stream")
                     _handed_sub = True
                     pump_fut.add_done_callback(job_control.untrack)
                 except job_control.JobAborted:
-                    try:
-                        from . import runtime_control as _rt
-                        _stop_msg = "Aborted by /override end." if _rt.is_cancelled() else "Stopped."
-                        err_done = _chat_reply(_stop_msg, ok=False, action="abort" if _rt.is_cancelled() else "chat")
-                        err_done["synced_count"] = synced_count
-                        bridge.put_nowait(("done", err_done))
-                    except _queue.Full:
-                        pass
+                    from . import runtime_control as _rt
+                    _stop_msg = "Aborted by /override end." if _rt.is_cancelled() else "Stopped."
+                    err_done = _chat_reply(_stop_msg, ok=False, action="abort" if _rt.is_cancelled() else "chat")
+                    err_done["synced_count"] = synced_count
+                    job_mgr.finish_job(stream_job.job_id, err_done, status="stopped")
                 except Exception:  # noqa
                     health["consec_fail"] += 1
-                    try:
-                        err_done = _chat_reply(
-                            "That hit an error -- try again in a moment.", ok=False)
-                        err_done["synced_count"] = synced_count
-                        bridge.put_nowait(("done", err_done))
-                    except _queue.Full:
-                        pass
+                    err_done = _chat_reply(
+                        "That hit an error -- try again in a moment.", ok=False)
+                    err_done["synced_count"] = synced_count
+                    job_mgr.finish_job(stream_job.job_id, err_done, status="error")
                 finally:
                     _approvals_mod.reset_thread_context(_ap_tok)
                     if not _handed_sub:
-                        _fg_exit()
-                        while True:
-                            try:
-                                bridge.put_nowait(_STOP)
-                                break
-                            except _queue.Full:
-                                try:
-                                    bridge.get_nowait()
-                                except _queue.Empty:
-                                    break
+                        if not _fg_released_worker:
+                            _fg_exit()
+                        _unsub_approval()
+                        _finish_error_job_if_running(
+                            stream_job.job_id,
+                            "That hit an error -- try again in a moment.",
+                            synced_count=synced_count,
+                        )
 
-            threading.Thread(target=_stream_worker, daemon=True, name="magic-sse-worker").start()
+            threading.Thread(target=_stream_worker, daemon=True, name=f"magic-sse-{stream_job.job_id}").start()
             _handed_to_worker = True
         finally:
             if not _handed_to_worker:
                 _unsub_approval()
                 _fg_exit()
 
-        def _emit():
-            idle_windows = 0
-            interval = max(0.01, float(_SSE_KEEPALIVE_INTERVAL_S))
-            max_idle_windows = 90
-            try:
-                while True:
-                    try:
-                        item = bridge.get(timeout=interval)
-                        idle_windows = 0
-                    except _queue.Empty:
-                        idle_windows += 1
-                        if idle_windows >= max_idle_windows:
-                            break
-                        yield ": keepalive\n\n"
-                        continue
-                    if item is _STOP:
-                        break
-                    kind, payload = item
-                    if kind == "delta":
-                        yield _sse({"type": "delta", "text": payload})
-                    elif kind == "activity":
-                        yield _sse(payload if payload.get("type") == "activity" else {"type": "activity", **payload})
-                    elif kind in ("approval_required", "approval_resolved"):
-                        yield _sse({"type": kind, **payload})
-                    else:
-                        yield _sse({"type": "done", **payload})
-                        _fire_post_turn("/chat/stream", message, payload)
-            finally:
-                _unsub_approval()
-
-        return Response(_emit(), mimetype="text/event-stream", headers=_SSE_HEADERS)
+        assert stream_job is not None
+        return _sse_response_for_job(stream_job.job_id, last_event_id=_parse_last_event_id(body))
 
     @app.route("/deep", methods=["POST"])
     def deep():
@@ -3252,85 +3538,21 @@ def create_app(
         message = (body.get("message") or "").strip()
         if not message:
             return jsonify({"error": "empty message"}), 400
-        deep_be = registry.get("qwen3-30b-a3b")
-        if deep_be is None:
-            return jsonify({"answer": "", "ok": False,
-                            "error": "the deep head (qwen3-30b-a3b) isn't installed yet"}), 503
-        # The deep head offloads its experts to host RAM. Refuse cleanly when the
-        # box can't hold it (don't grind for 2 minutes failing). Same gate as
-        # Hydra routing / private mode: hydra.deep_ram_check() -- MemAvailable
-        # plus the resident GPU model's swappable host RAM vs deep_min_ram_mb().
-        # Soft Hive pause first: evict non-hard-pinned CPU Hive workers (the tiny
-        # 1.5B classifier stays) so /deep doesn't push past 32GB into swap.
+        conv_key_auth = request.headers.get("Authorization", "") or "default"
         try:
-            from .backends import cpu_backend as _cb
-            _cb._evict_all_nonpinned()
-        except Exception:
-            pass
-        from .magic import hydra as _hydra_gate
-        _ok, _budget, _need = _hydra_gate.deep_ram_check(registry)
-        if not _ok:
-            return jsonify({"answer": "", "ok": False,
-                            "error": f"the deep head needs ~{_need}MB effective RAM (free + "
-                                     f"swappable) to load, but only {int(_budget)}MB is available. "
-                                     f"It'll come online once there's more RAM "
-                                     f"(it auto-activates -- no config change needed)."}), 503
-        conv_key = request.headers.get("Authorization", "") or "default"
-        history = conversation_history.render(conv_key)
-        hist = []
-        if history:
-            hist = [{"role": "user", "content": "Earlier in this conversation:\n" + history},
-                    {"role": "assistant", "content": "Noted."}]
-        _DEEP_SYS = ("You are Magic's deep-reasoning head -- a large model summoned for a hard "
-                     "problem. Think it through carefully and completely, reason step by step, "
-                     "and give a thorough, correct answer. Take the space you need; don't rush.")
-
-        async def _go():
-            from .magic import vram, ensemble
-            from .mutation_log import _scrub_str
-            from . import action_honesty as _ah
-
-            def _clean_deep(raw: str) -> str:
-                cleaned = _scrub_str(magic_reply._strip_think(raw or "")).strip()
-                if not cleaned:
-                    return ""
-                try:
-                    _hh = _ah.claims_execution(cleaned) + _ah.claims_web_search(cleaned)
-                    if _hh:
-                        cleaned += _ah.caveat(_hh)
-                except Exception:
-                    pass
-                return cleaned
-
-            if ensemble.is_enabled():
-                prim_name = registry.primary_model_name() or "qwen3.5-9b"
-                prim_be = registry.get(prim_name)
-                cand_heads = []
-                if prim_be is not None and prim_be is not deep_be:
-                    cand_heads.append((prim_name, prim_be))
-                cand_heads.append(("qwen3-30b-a3b", deep_be))
-                text, winner, trace = await ensemble.ensemble_answer(
-                    cand_heads, message, deep_be,
-                    system=_DEEP_SYS, history_msgs=hist, max_tokens=2048,
-                    registry=registry,
-                )
-                text = _clean_deep(text)
-                if text:
-                    return {"answer": text, "ok": True,
-                            "error": None, "ensemble": trace, "winner": winner}
-            await vram.ensure_only(registry, keep="qwen3-30b-a3b")
-            try:
-                r = await deep_be.generate(message, system=_DEEP_SYS, max_tokens=2048,
-                                           temperature=0.4, history=hist)
-            except TypeError:
-                r = await deep_be.generate(message, max_tokens=2048, temperature=0.4)
-            text = _clean_deep(getattr(r, "text", "") or "")
-            return {"answer": text, "ok": bool(text),
-                    "error": getattr(r, "error", None)}
+            conv_key, _ = _resolve_thread_key(conv_key_auth, body.get("thread"))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        if _is_explicit_build_request(message, body):
+            return jsonify(_run_build_sync(message, body, conv_key, "/deep"))
+        deep_be, err_pair = _prepare_deep_head()
+        if err_pair is not None:
+            payload, code = err_pair
+            return jsonify(payload), code
 
         _fg_enter()
         try:
-            result = run_coro(loop, _go(), timeout=900.0)
+            result = run_coro(loop, _run_deep_turn(deep_be, message, conv_key), timeout=900.0)
         except Exception as e:  # noqa
             return jsonify({"answer": "", "ok": False, "error": type(e).__name__}), 502
         finally:
@@ -3343,6 +3565,142 @@ def create_app(
         if result.get("ensemble"):
             out_resp["ensemble"] = result["ensemble"]
         return jsonify(out_resp)
+
+    @app.route("/deep/stream", methods=["POST"])
+    def deep_stream():
+        """SSE streaming wrapper for `/deep` with 10s keepalive heartbeats and
+        persistent job_id reconnect support."""
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        body = request.get_json(silent=True) or {}
+        resume_job_id = str(body.get("job_id") or "").strip()
+        if resume_job_id:
+            if job_mgr.get_job(resume_job_id) is None:
+                return jsonify({"error": "unknown job_id"}), 404
+            return _sse_response_for_job(resume_job_id, last_event_id=_parse_last_event_id(body))
+        message = (body.get("message") or "").strip()
+        if not message:
+            return jsonify({"error": "empty message"}), 400
+        conv_key_auth = request.headers.get("Authorization", "") or "default"
+        try:
+            conv_key, stream_tid = _resolve_thread_key(conv_key_auth, body.get("thread"))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        if _is_explicit_build_request(message, body):
+            norm_build = _normalize_build_command_text(message, body)
+            job = _launch_resumable_command_job(
+                norm_build,
+                conv_key,
+                stream_tid,
+                body.get("thread"),
+                kind="hive_build",
+                route_label="/deep/stream",
+            )
+            return _sse_response_for_job(job.job_id, last_event_id=_parse_last_event_id(body))
+
+        deep_be, err_pair = _prepare_deep_head()
+        if err_pair is not None:
+            payload, code = err_pair
+            return jsonify(payload), code
+
+        job = job_mgr.create_job("deep", prompt=message, thread_id=stream_tid)
+        job_mgr.append_event(job.job_id, "activity", {
+            "stage": "deep",
+            "label": "Summoning deep brain (qwen3-30b-a3b)",
+            "detail": job.job_id,
+            "duration_ms": 0.0,
+        })
+
+        def _deep_worker() -> None:
+            _t0 = time.perf_counter()
+            _fg_enter()
+            try:
+                result = run_coro(loop, _run_deep_turn(deep_be, message, conv_key), timeout=900.0)
+                ans = (result.get("answer") or "").strip()
+                if ans:
+                    conversation_history.record(conv_key, message, ans, source="deep brain (qwen3-30b-a3b)")
+                dur_ms = round((time.perf_counter() - _t0) * 1000, 1)
+                job_mgr.append_event(job.job_id, "activity", {
+                    "stage": "deep",
+                    "label": "Deep reasoning complete",
+                    "detail": "qwen3-30b-a3b",
+                    "duration_ms": dur_ms,
+                })
+                done_deep = _chat_reply(ans, "deep", bool(ans))
+                done_deep["source"] = "deep brain (qwen3-30b-a3b)"
+                done_deep["error"] = result.get("error")
+                if result.get("ensemble"):
+                    done_deep["ensemble"] = result["ensemble"]
+                if ans:
+                    job_mgr.append_event(job.job_id, "delta", {"text": ans})
+                _fire_post_turn("/deep/stream", message, done_deep)
+                job_mgr.finish_job(job.job_id, done_deep, status="done" if ans else "error")
+            except Exception as exc:  # noqa
+                err_done = _chat_reply(f"Deep reasoning failed: {type(exc).__name__}", action="deep", ok=False)
+                err_done["error"] = str(exc)
+                job_mgr.finish_job(job.job_id, err_done, status="error")
+            finally:
+                _fg_exit()
+
+        threading.Thread(target=_deep_worker, daemon=True, name=f"magic-deep-{job.job_id}").start()
+        return _sse_response_for_job(job.job_id, last_event_id=_parse_last_event_id(body))
+
+    @app.route("/build/stream", methods=["POST"])
+    @app.route("/hive/stream", methods=["POST"])
+    def build_stream():
+        """Launch or resume a persistent 5-stage Hive `/build` run over SSE."""
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        body = request.get_json(silent=True) or {}
+        resume_job_id = str(body.get("job_id") or "").strip()
+        if resume_job_id:
+            if job_mgr.get_job(resume_job_id) is None:
+                return jsonify({"error": "unknown job_id"}), 404
+            return _sse_response_for_job(resume_job_id, last_event_id=_parse_last_event_id(body))
+
+        raw_msg = str(body.get("message") or body.get("goal") or body.get("args") or "").strip()
+        name = str(body.get("name") or body.get("target") or "").strip()
+        if not raw_msg and not name:
+            return jsonify({"error": "empty build goal"}), 400
+        norm_build = _normalize_build_command_text(raw_msg, body)
+        conv_key_auth = request.headers.get("Authorization", "") or "default"
+        try:
+            conv_key, stream_tid = _resolve_thread_key(conv_key_auth, body.get("thread"))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        job = _launch_resumable_command_job(
+            norm_build,
+            conv_key,
+            stream_tid,
+            body.get("thread"),
+            kind="hive_build",
+            route_label=request.path or "/build/stream",
+        )
+        return _sse_response_for_job(job.job_id, last_event_id=_parse_last_event_id(body))
+
+    @app.route("/jobs/<job_id>", methods=["GET"])
+    def get_stream_job(job_id):
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        info = job_mgr.get_job(job_id)
+        if info is None:
+            return jsonify({"error": "unknown job_id"}), 404
+        return jsonify({"ok": True, **info})
+
+    @app.route("/jobs/<job_id>/stream", methods=["GET", "POST"])
+    @app.route("/build/stream/<job_id>", methods=["GET", "POST"])
+    def resume_stream_job(job_id):
+        auth_error = _check_auth()
+        if auth_error:
+            return auth_error
+        if job_mgr.get_job(job_id) is None:
+            return jsonify({"error": "unknown job_id"}), 404
+        body = request.get_json(silent=True) if request.method == "POST" else None
+        return _sse_response_for_job(job_id, last_event_id=_parse_last_event_id(body))
 
     @app.route("/hydra", methods=["GET"])
     def hydra_status():

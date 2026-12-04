@@ -39,11 +39,29 @@ KOTLIN_SERVERS: tuple[tuple[str, list[str]], ...] = (
     ("kotlin-language-server", ["kotlin-language-server"]),
 )
 
+GO_SERVERS: tuple[tuple[str, list[str]], ...] = (
+    ("gopls", ["gopls", "serve"]),
+)
+
+TS_SERVERS: tuple[tuple[str, list[str]], ...] = (
+    ("typescript-language-server", ["typescript-language-server", "--stdio"]),
+)
+
+RUST_SERVERS: tuple[tuple[str, list[str]], ...] = (
+    ("rust-analyzer", ["rust-analyzer"]),
+)
+
 _LANG_BY_EXT = {
     ".py": "python",
     ".pyi": "python",
     ".kt": "kotlin",
     ".kts": "kotlin",
+    ".go": "go",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".js": "typescript",
+    ".jsx": "typescript",
+    ".rs": "rust",
 }
 
 _SEVERITY_NAMES = {
@@ -69,6 +87,9 @@ def find_server_cmd(
     candidates = (
         PYTHON_SERVERS if language == "python"
         else KOTLIN_SERVERS if language == "kotlin"
+        else GO_SERVERS if language == "go"
+        else TS_SERVERS if language == "typescript"
+        else RUST_SERVERS if language == "rust"
         else ()
     )
     for binary, argv in candidates:
@@ -83,7 +104,7 @@ def discover_servers(
 ) -> dict[str, list[str]]:
     """Return installed `{language: argv}` pairs in priority order."""
     found: dict[str, list[str]] = {}
-    for lang in ("python", "kotlin"):
+    for lang in ("python", "kotlin", "go", "typescript", "rust"):
         cmd = find_server_cmd(lang, server_overrides=server_overrides)
         if cmd:
             found[lang] = cmd

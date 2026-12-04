@@ -15,9 +15,9 @@ provenance:
 - proposed
 created: 1793752469.3142495
 record:
-  uses: 32
-  wins: 32
-  losses: 0
+  uses: 40
+  wins: 36
+  losses: 4
   score_deltas:
   - 1.0
   - 1.0
@@ -51,5 +51,13 @@ record:
   - 1.0
   - 1.0
   - 0.6429
-  last_used_battle: zoid_gen_tipcalc_1795431600
+  - 1.0
+  - 1.0
+  - 0.0
+  - 0.0
+  - 1.0
+  - 0.0
+  - 1.0
+  - 0.0
+  last_used_battle: zoidv2_secret-redactor_1795981617132
   battles_available: 0

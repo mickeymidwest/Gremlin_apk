@@ -681,12 +681,20 @@ def _build_prompt(message: str, root: str, history: str, evidence: str = "",
             _pulse_ctx = _hp_mod.format_pulse_stamp(_snap)
     except Exception:
         _pulse_ctx = ""
+    _lessons_ctx = ""
+    try:
+        from .. import build_lessons as _bl_mod
+        if "css" in _bl_mod.detect_stacks(message):
+            _lessons_ctx = _bl_mod.load_stack_lessons(root, goal=message)
+    except Exception:
+        _lessons_ctx = ""
     dynamic_context = "\n\n".join(p for p in (
         _summary_ctx,
         _cons_block,
         _mem_blk,
         _sk_blk,
         _hook_ctx,
+        _lessons_ctx,
         _att_ctx,
         _pulse_ctx,
     ) if p)

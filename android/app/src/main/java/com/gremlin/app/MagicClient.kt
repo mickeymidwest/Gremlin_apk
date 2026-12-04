@@ -16,6 +16,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Full-app behavior: at home, the desktop's whole orchestrator (all
@@ -42,6 +44,8 @@ data class ChatResult(
     val head: String = "",
     val activities: List<ChatTranscript.ActivityEvent> = emptyList(),
     val interrupted: Boolean = false,
+    val jobId: String = "",
+    val lastEventId: Int = 0,
 )
 
 data class ThreadSummary(
@@ -207,6 +211,11 @@ class MagicClient(private val prefs: SharedPreferences, private val appContext: 
     // actually working -- an unreachable desktop still fails fast at
     // connect (desktopConnectTimeoutMs above).
     private val desktopReadTimeoutMs = 300_000
+    // Streaming SSE endpoints emit `: keepalive\n\n` every 10s while long
+    // builds/generation/gates are running, so use readTimeout = 0 (infinite)
+    // and rely on the keepalive watchdog to detect truly silent dead sockets.
+    private val desktopSseReadTimeoutMs = 0
+    private val sseKeepaliveTimeoutMs = 35_000L
 
     // Away-mode exchanges the desktop doesn't know about yet -- queued
     // here, sent along with the next message that actually reaches the
@@ -763,6 +772,7 @@ class MagicClient(private val prefs: SharedPreferences, private val appContext: 
         onApprovalRequired: (PendingApproval) -> Unit = {},
         onApprovalResolved: (JSONObject) -> Unit = {},
         onActivity: (ChatTranscript.ActivityEvent) -> Unit = {},
+        onJobStarted: (String) -> Unit = {},
     ) {
         val host = prefs.getString("host", null)
         val port = prefs.getInt("port", 0)
@@ -776,48 +786,315 @@ class MagicClient(private val prefs: SharedPreferences, private val appContext: 
         if (readPendingSync().length() > 0) {
             chatUnlessStopped(message, threadId, attachmentIds, onDone); return
         }
+        if (message.trimStart().startsWith("/build", ignoreCase = true)) {
+            buildStream(
+                message = message,
+                threadId = threadId,
+                source = "chat",
+                onDelta = onDelta,
+                onDone = onDone,
+                onApprovalRequired = onApprovalRequired,
+                onApprovalResolved = onApprovalResolved,
+                onActivity = onActivity,
+                onJobStarted = onJobStarted,
+            )
+            return
+        }
 
+        val body = JSONObject().put("message", message).put("token", token).put("reroll", reroll)
+        if (cont) body.put("continue", true)
+        if (!threadId.isNullOrBlank()) body.put("thread", threadId)
+        if (attachmentIds.isNotEmpty()) body.put("attachment_ids", JSONArray(attachmentIds))
+
+        streamSseEndpoint(
+            host = host,
+            port = port,
+            token = token,
+            urlString = "http://$host:$port/chat/stream",
+            method = "POST",
+            body = body,
+            lastEventIdHint = 0,
+            priorAnswer = "",
+            fallbackOnConnectFail = { chat(message, threadId = threadId, attachmentIds = attachmentIds) },
+            onDelta = onDelta,
+            onDone = onDone,
+            onApprovalRequired = onApprovalRequired,
+            onApprovalResolved = onApprovalResolved,
+            onActivity = onActivity,
+            onJobStarted = onJobStarted,
+        )
+    }
+
+    /** Route explicit `/build` requests or Builds-tab launches directly to the
+     *  desktop 5-stage adversarial Hive verification gate over SSE. Never falls
+     *  back to plain chat/Deep markdown output. */
+    fun buildStream(
+        message: String,
+        name: String = "",
+        goal: String = "",
+        threadId: String? = null,
+        source: String = "chat",
+        onDelta: (String) -> Unit,
+        onDone: (ChatResult) -> Unit,
+        onApprovalRequired: (PendingApproval) -> Unit = {},
+        onApprovalResolved: (JSONObject) -> Unit = {},
+        onActivity: (ChatTranscript.ActivityEvent) -> Unit = {},
+        onJobStarted: (String) -> Unit = {},
+    ) {
+        val host = prefs.getString("host", null)
+        val port = prefs.getInt("port", 0)
+        val token = prefs.getString("token", null)
+        if (!hasAnyNetwork() || host == null || port == 0 || token == null) {
+            onDone(ChatResult("Desktop not paired or unreachable for Hive /build.", "build", interrupted = false))
+            return
+        }
+        val body = JSONObject()
+            .put("message", message)
+            .put("source", source)
+            .put("token", token)
+        if (name.isNotBlank()) body.put("name", name)
+        if (goal.isNotBlank()) body.put("goal", goal)
+        if (!threadId.isNullOrBlank()) body.put("thread", threadId)
+
+        streamSseEndpoint(
+            host = host,
+            port = port,
+            token = token,
+            urlString = "http://$host:$port/build/stream",
+            method = "POST",
+            body = body,
+            lastEventIdHint = 0,
+            priorAnswer = "",
+            fallbackOnConnectFail = null,
+            onDelta = onDelta,
+            onDone = onDone,
+            onApprovalRequired = onApprovalRequired,
+            onApprovalResolved = onApprovalResolved,
+            onActivity = onActivity,
+            onJobStarted = onJobStarted,
+        )
+    }
+
+    /** Stream `/deep` reasoning over SSE with 10s server keepalives and job_id reconnect support. */
+    fun deepStream(
+        message: String,
+        threadId: String? = null,
+        onDelta: (String) -> Unit,
+        onDone: (ChatResult) -> Unit,
+        onApprovalRequired: (PendingApproval) -> Unit = {},
+        onApprovalResolved: (JSONObject) -> Unit = {},
+        onActivity: (ChatTranscript.ActivityEvent) -> Unit = {},
+        onJobStarted: (String) -> Unit = {},
+    ) {
+        val host = prefs.getString("host", null)
+        val port = prefs.getInt("port", 0)
+        val token = prefs.getString("token", null)
+        if (!hasAnyNetwork() || host == null || port == 0 || token == null) {
+            onDone(ChatResult("Desktop not paired or unreachable for /deep.", "deep brain", interrupted = false))
+            return
+        }
+        val body = JSONObject().put("message", message).put("token", token)
+        if (!threadId.isNullOrBlank()) body.put("thread", threadId)
+
+        streamSseEndpoint(
+            host = host,
+            port = port,
+            token = token,
+            urlString = "http://$host:$port/deep/stream",
+            method = "POST",
+            body = body,
+            lastEventIdHint = 0,
+            priorAnswer = "",
+            fallbackOnConnectFail = {
+                val r = deep(message)
+                val ans = r?.optString("answer").orEmpty()
+                if (ans.isNotEmpty()) {
+                    ChatResult(ans, r?.optString("source", "deep brain").orEmpty().ifEmpty { "deep brain" })
+                } else {
+                    ChatResult(r?.optString("error")?.ifEmpty { null } ?: "The deep head couldn’t answer.", "deep brain")
+                }
+            },
+            onDelta = onDelta,
+            onDone = onDone,
+            onApprovalRequired = onApprovalRequired,
+            onApprovalResolved = onApprovalResolved,
+            onActivity = onActivity,
+            onJobStarted = onJobStarted,
+        )
+    }
+
+    /** Resume an interrupted persistent SSE job (Hive /build, /deep, or /chat/stream)
+     *  starting after `lastEventId`, replaying missed stage events without restarting. */
+    fun resumeJobStream(
+        jobId: String,
+        lastEventId: Int = 0,
+        priorAnswer: String = "",
+        onDelta: (String) -> Unit,
+        onDone: (ChatResult) -> Unit,
+        onApprovalRequired: (PendingApproval) -> Unit = {},
+        onApprovalResolved: (JSONObject) -> Unit = {},
+        onActivity: (ChatTranscript.ActivityEvent) -> Unit = {},
+        onJobStarted: (String) -> Unit = {},
+    ) {
+        val host = prefs.getString("host", null)
+        val port = prefs.getInt("port", 0)
+        val token = prefs.getString("token", null)
+        if (!hasAnyNetwork() || host == null || port == 0 || token == null || jobId.isBlank()) {
+            onDone(
+                ChatResult(
+                    answer = priorAnswer,
+                    source = "interrupted",
+                    interrupted = true,
+                    jobId = jobId,
+                    lastEventId = lastEventId,
+                )
+            )
+            return
+        }
+        val encJob = URLEncoder.encode(jobId, "UTF-8")
+        streamSseEndpoint(
+            host = host,
+            port = port,
+            token = token,
+            urlString = "http://$host:$port/jobs/$encJob/stream?last_event_id=$lastEventId",
+            method = "GET",
+            body = null,
+            lastEventIdHint = lastEventId,
+            priorAnswer = priorAnswer,
+            initialJobId = jobId,
+            fallbackOnConnectFail = null,
+            onDelta = onDelta,
+            onDone = onDone,
+            onApprovalRequired = onApprovalRequired,
+            onApprovalResolved = onApprovalResolved,
+            onActivity = onActivity,
+            onJobStarted = onJobStarted,
+        )
+    }
+
+    private fun streamSseEndpoint(
+        host: String,
+        port: Int,
+        token: String,
+        urlString: String,
+        method: String = "POST",
+        body: JSONObject? = null,
+        lastEventIdHint: Int = 0,
+        priorAnswer: String = "",
+        initialJobId: String = "",
+        fallbackOnConnectFail: (() -> ChatResult)? = null,
+        onDelta: (String) -> Unit,
+        onDone: (ChatResult) -> Unit,
+        onApprovalRequired: (PendingApproval) -> Unit,
+        onApprovalResolved: (JSONObject) -> Unit,
+        onActivity: (ChatTranscript.ActivityEvent) -> Unit,
+        onJobStarted: (String) -> Unit,
+    ) {
         var connection: HttpURLConnection? = null
-        var answer = StringBuilder()
+        var answer = StringBuilder(priorAnswer)
         val seenActivities = mutableListOf<ChatTranscript.ActivityEvent>()
         var streamOpened = false
         var receivedDone = false
+        var currentJobId = initialJobId
+        var notifiedJobId = false
+        var lastSeenEventId = lastEventIdHint.coerceAtLeast(0)
+        var pendingEventId = 0
+        val completed = AtomicBoolean(false)
+        val lastActivityMs = AtomicLong(System.currentTimeMillis())
+
+        fun maybeNotifyJobId(jid: String) {
+            if (jid.isNotBlank() && (!notifiedJobId || currentJobId != jid)) {
+                currentJobId = jid
+                notifiedJobId = true
+                onJobStarted(jid)
+            }
+        }
+
         try {
-            val url = URL("http://$host:$port/chat/stream")
+            val url = URL(urlString)
             connection = (url.openConnection() as HttpURLConnection).also { activeStream = it }.apply {
-                requestMethod = "POST"
-                setRequestProperty("Content-Type", "application/json")
+                requestMethod = method
                 setRequestProperty("Authorization", "Bearer $token")
                 setRequestProperty("Accept", "text/event-stream")
-                doOutput = true
+                if (lastEventIdHint > 0) {
+                    setRequestProperty("Last-Event-ID", lastEventIdHint.toString())
+                }
                 connectTimeout = desktopConnectTimeoutMs
-                readTimeout = desktopReadTimeoutMs
+                readTimeout = desktopSseReadTimeoutMs
+                if (method == "POST" && body != null) {
+                    setRequestProperty("Content-Type", "application/json")
+                    doOutput = true
+                }
             }
-            OutputStreamWriter(connection.outputStream).use {
-                val body = JSONObject().put("message", message).put("token", token).put("reroll", reroll)
-                if (cont) body.put("continue", true)
-                if (!threadId.isNullOrBlank()) body.put("thread", threadId)
-                if (attachmentIds.isNotEmpty()) body.put("attachment_ids", JSONArray(attachmentIds))
-                it.write(body.toString())
+            if (method == "POST" && body != null) {
+                OutputStreamWriter(connection.outputStream).use {
+                    it.write(body.toString())
+                }
             }
             val code = connection.responseCode
             if (code !in 200..299) {
                 activeStream = null
                 connection.disconnect(); connection = null
-                chatUnlessStopped(message, threadId, attachmentIds, onDone); return
+                if (fallbackOnConnectFail != null && !streamCancelled) {
+                    onDone(fallbackOnConnectFail())
+                } else {
+                    onDone(
+                        ChatResult(
+                            answer = answer.toString(),
+                            source = "interrupted",
+                            activities = seenActivities.toList(),
+                            interrupted = !streamCancelled,
+                            jobId = currentJobId,
+                            lastEventId = lastSeenEventId,
+                        )
+                    )
+                }
+                return
             }
             streamOpened = true
+            lastActivityMs.set(System.currentTimeMillis())
+            maybeNotifyJobId(connection.getHeaderField("X-Magic-Job-Id").orEmpty().trim())
+
+            val connForWatchdog = connection
+            Thread({
+                while (!completed.get() && !streamCancelled) {
+                    try {
+                        Thread.sleep(5_000L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    if (completed.get() || streamCancelled) break
+                    if (System.currentTimeMillis() - lastActivityMs.get() > sseKeepaliveTimeoutMs) {
+                        try { connForWatchdog.disconnect() } catch (_: Exception) {}
+                        break
+                    }
+                }
+            }, "magic-sse-watchdog").apply { isDaemon = true }.start()
 
             var source = "desktop"
             var head = ""
             var tokenUsage: TokenUsage? = null
             var settledActivities: List<ChatTranscript.ActivityEvent> = emptyList()
-            connection.inputStream.bufferedReader().useLines { lines ->
-                for (line in lines) {
+            connection.inputStream.bufferedReader().use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    lastActivityMs.set(System.currentTimeMillis())
+                    val parsedId = SseParser.parseEventIdLine(line)
+                    if (parsedId != null) {
+                        pendingEventId = parsedId
+                        if (parsedId > lastSeenEventId) lastSeenEventId = parsedId
+                        continue
+                    }
+                    if (SseParser.isKeepaliveComment(line)) continue
                     if (!line.startsWith("data:")) continue
                     val payload = line.substring(5).trim()
                     if (payload.isEmpty()) continue
                     val obj = try { JSONObject(payload) } catch (e: Exception) { continue }
+                    val jid = obj.optString("job_id", "")
+                    if (jid.isNotEmpty()) maybeNotifyJobId(jid)
+                    val evId = obj.optInt("event_id", pendingEventId)
+                    if (evId > lastSeenEventId) lastSeenEventId = evId
+
                     when (obj.optString("type")) {
                         "delta" -> {
                             val t = obj.optString("text")
@@ -854,10 +1131,21 @@ class MagicClient(private val prefs: SharedPreferences, private val appContext: 
                     }
                 }
             }
+            completed.set(true)
             activeStream = null
             connection.disconnect(); connection = null
             if (streamCancelled) {
-                onDone(ChatResult(answer.toString(), "stopped", tokenUsage, head, seenActivities.toList()))
+                onDone(
+                    ChatResult(
+                        answer = answer.toString(),
+                        source = "stopped",
+                        tokenUsage = tokenUsage,
+                        head = head,
+                        activities = seenActivities.toList(),
+                        jobId = currentJobId,
+                        lastEventId = lastSeenEventId,
+                    )
+                )
                 return
             }
             if (!receivedDone) {
@@ -869,31 +1157,54 @@ class MagicClient(private val prefs: SharedPreferences, private val appContext: 
                         head = head,
                         activities = seenActivities.toList(),
                         interrupted = true,
+                        jobId = currentJobId,
+                        lastEventId = lastSeenEventId,
                     )
                 )
                 return
             }
             refreshCachedPersonaVoice(host, port, token) // keep away-mode voice current, same as chat()
-            onDone(ChatResult(answer.toString(), source, tokenUsage, head, settledActivities.ifEmpty { seenActivities.toList() }))
+            onDone(
+                ChatResult(
+                    answer = answer.toString(),
+                    source = source,
+                    tokenUsage = tokenUsage,
+                    head = head,
+                    activities = settledActivities.ifEmpty { seenActivities.toList() },
+                    jobId = currentJobId,
+                    lastEventId = lastSeenEventId,
+                )
+            )
         } catch (e: Exception) {
+            completed.set(true)
             activeStream = null
             try { connection?.disconnect() } catch (_: Exception) {}
             if (streamCancelled) {
                 // Stopping isn't a network failure: falling back would ask again.
-                onDone(ChatResult(answer.toString(), "stopped", activities = seenActivities.toList()))
-            } else if (streamOpened || answer.isNotEmpty()) {
+                onDone(
+                    ChatResult(
+                        answer = answer.toString(),
+                        source = "stopped",
+                        activities = seenActivities.toList(),
+                        jobId = currentJobId,
+                        lastEventId = lastSeenEventId,
+                    )
+                )
+            } else if (streamOpened || currentJobId.isNotEmpty() || answer.isNotEmpty() || fallbackOnConnectFail == null) {
                 // Mid-stream network drop (e.g. Wi-Fi <-> 5G switch): preserve partial
-                // streamed tokens cleanly so UI shows "Stream interrupted — Tap to retry".
+                // streamed tokens + job_id/lastEventId cleanly so UI shows "Tap to retry".
                 onDone(
                     ChatResult(
                         answer = answer.toString(),
                         source = "interrupted",
                         activities = seenActivities.toList(),
                         interrupted = true,
+                        jobId = currentJobId,
+                        lastEventId = lastSeenEventId,
                     )
                 )
             } else {
-                onDone(chat(message, threadId = threadId, attachmentIds = attachmentIds))
+                onDone(fallbackOnConnectFail())
             }
         }
     }

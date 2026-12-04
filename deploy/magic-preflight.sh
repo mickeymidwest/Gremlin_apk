@@ -1,30 +1,30 @@
 #!/usr/bin/env bash
-# VRAM-aware startup guard for `magic serve` -- checks free VRAM
-# before the process starts, then execs into the real command.
+# VRAM-aware startup launcher for Magic (`magic.service`).
 #
-# Confirmed gap this fills: nothing in this codebase checked free VRAM
-# before startup. eviction.py reclaims VRAM at RUNTIME once `magic
-# serve` is already up (idle consult models get unloaded), but a cold
-# start right after something else has eaten most of the card's 8GB
-# (Jellyfin transcoding, another GPU process) previously just hit a
-# CUDA OOM lazily, on the first real request, with no earlier signal.
+# Default (Phase 3 Rust cutover):
+#   Execs `rust/magicd/target/release/magicd` on `0.0.0.0:8765` (preserving the
+#   existing Tailscale endpoint `100.122.58.85:8765` and `data/server_token.txt`
+#   pairing token used by the Android app).
 #
-# Warn-by-default, not hard-block: refusing to start at all is worse
-# than a slow/degraded start in the common case that actually matters --
-# systemd's Restart=on-failure firing right after a crash whose VRAM
-# hasn't been reclaimed by the driver yet. Set MAGIC_STRICT_VRAM=1 to
-# hard-block below the threshold instead of just warning.
-#
-# exec's into python at the end (not a subprocess wrapper) so systemd
-# keeps tracking the real PID -- Restart=on-failure and the watchdog
-# timer's `systemctl --user restart` both depend on that.
+# Instant 1-command rollback to legacy Python `magic_core`:
+#   ./deploy/magic-preflight.sh --legacy-python
+#   # or: MAGIC_LEGACY_PYTHON=1 systemctl --user restart magic.service
+#   # or: ./scripts/start_magic_legacy.sh
 
 set -u
 cd "$(dirname "$0")/.."   # this script lives in deploy/, repo root is one level up
+ROOT="$(pwd)"
 
-# ~4.6GB primary weights + 16384-ctx KV cache -- see config/models.yaml's
-# own notes: this is the real, tested ceiling on an 8GB card, not an
-# estimate. Override per-machine with MAGIC_MIN_VRAM_MB.
+LEGACY_PYTHON="${MAGIC_LEGACY_PYTHON:-0}"
+PASSTHROUGH_ARGS=()
+for arg in "$@"; do
+    if [ "$arg" = "--legacy-python" ]; then
+        LEGACY_PYTHON=1
+    else
+        PASSTHROUGH_ARGS+=("$arg")
+    fi
+done
+
 MIN_VRAM_MB="${MAGIC_MIN_VRAM_MB:-5500}"
 STRICT="${MAGIC_STRICT_VRAM:-0}"
 
@@ -46,4 +46,24 @@ else
     fi
 fi
 
-exec venv/bin/python main.py serve
+MAGICD_BIN="$ROOT/rust/magicd/target/release/magicd"
+HOST="${MAGIC_HOST:-0.0.0.0}"
+PORT="${MAGIC_PORT:-8765}"
+
+if [ "$LEGACY_PYTHON" = "1" ]; then
+    echo "[preflight] --legacy-python enabled: launching Python magic_core (main.py serve ${PORT})"
+    exec "$ROOT/venv/bin/python" "$ROOT/main.py" serve "$PORT" "${PASSTHROUGH_ARGS[@]}"
+fi
+
+if [ ! -x "$MAGICD_BIN" ]; then
+    echo "[preflight] WARNING: $MAGICD_BIN not found; falling back to legacy Python server."
+    exec "$ROOT/venv/bin/python" "$ROOT/main.py" serve "$PORT" "${PASSTHROUGH_ARGS[@]}"
+fi
+
+echo "[preflight] launching native Rust daemon: $MAGICD_BIN on ${HOST}:${PORT}"
+exec "$MAGICD_BIN" \
+    --host "$HOST" \
+    --port "$PORT" \
+    --models-yaml "$ROOT/config/models.yaml" \
+    --manage-inference \
+    "${PASSTHROUGH_ARGS[@]}"
