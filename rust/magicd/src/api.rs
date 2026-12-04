@@ -911,37 +911,114 @@ async fn download_build_handler(
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     if let Ok(children) = fs::read_dir(&dir_path) {
         for ch in children.flatten() {
             let fname = ch.file_name().to_string_lossy().to_string();
             if fname != ".magic-build.json" && !fname.starts_with('.') && ch.path().is_file() {
-                let bytes = fs::read(ch.path()).map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": e.to_string() })),
-                    )
-                })?;
-                let mime = if fname.ends_with(".apk") {
-                    "application/vnd.android.package-archive"
-                } else {
-                    "application/octet-stream"
-                };
-                let disp = format!("attachment; filename=\"{fname}\"");
-                let mut resp = Response::new(Body::from(bytes));
-                resp.headers_mut()
-                    .insert(CONTENT_TYPE, HeaderValue::from_static(mime));
-                if let Ok(hv) = HeaderValue::from_str(&disp) {
-                    resp.headers_mut().insert(CONTENT_DISPOSITION, hv);
+                if let Ok(bytes) = fs::read(ch.path()) {
+                    files.push((fname, bytes));
                 }
-                return Ok(resp);
             }
         }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    if files.len() == 1 {
+        let (fname, bytes) = files.remove(0);
+        let mime = if fname.ends_with(".apk") {
+            "application/vnd.android.package-archive"
+        } else {
+            "application/octet-stream"
+        };
+        let disp = format!("attachment; filename=\"{fname}\"");
+        let mut resp = Response::new(Body::from(bytes));
+        resp.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(mime));
+        if let Ok(hv) = HeaderValue::from_str(&disp) {
+            resp.headers_mut().insert(CONTENT_DISPOSITION, hv);
+        }
+        return Ok(resp);
+    }
+    if files.len() > 1 {
+        let bytes = zip_store(&files);
+        let disp = format!("attachment; filename=\"{name}.zip\"");
+        let mut resp = Response::new(Body::from(bytes));
+        resp.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+        if let Ok(hv) = HeaderValue::from_str(&disp) {
+            resp.headers_mut().insert(CONTENT_DISPOSITION, hv);
+        }
+        return Ok(resp);
     }
 
     Err((
         StatusCode::NOT_FOUND,
         Json(json!({ "error": format!("no downloadable file in build {name:?}") })),
     ))
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// Store-only zip so a multi-file build (persona + photos) downloads whole.
+fn zip_store(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    for (name, data) in files {
+        let crc = crc32(data);
+        let offset = out.len() as u32;
+        let len = data.len() as u32;
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
 }
 
 async fn delete_build_handler(
