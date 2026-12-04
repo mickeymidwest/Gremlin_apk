@@ -1133,6 +1133,37 @@ pub fn private_system_prompt(rules: &PrivateRules, persona: Option<&Value>, guid
     } else {
         parts.push("Respond naturally and stay in character.".to_string());
     }
+    fn age_of(v: &Value, rules: &PrivateRules) -> Option<u32> {
+        let ch = v.get("character").filter(|c| c.is_object());
+        let raw = ch
+            .and_then(|c| c.get("age"))
+            .or_else(|| v.get("age"))
+            .map(|a| a.as_str().map(String::from).unwrap_or_else(|| a.to_string()))
+            .unwrap_or_default();
+        let country = ch.and_then(|c| c.get("country")).and_then(Value::as_str).map(String::from);
+        if raw.trim().is_empty() {
+            return None;
+        }
+        rules.adult_age(&raw, country.as_deref())
+    }
+
+    fn kinship(v: &Value, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let rel = pstr(Some(v), "relation");
+        if !rel.is_empty() {
+            out.push(format!("{name} is Mickey's {rel}."));
+        }
+        let related = pstr(Some(v), "related_to");
+        if !related.is_empty() {
+            out.push(format!("{name} is related to {related}."));
+        }
+        let address = pstr(Some(v), "address");
+        if !address.is_empty() {
+            out.push(format!("{name} calls Mickey: {address}."));
+        }
+        out
+    }
+
     let age_raw = persona
         .and_then(|p| p.get("age"))
         .map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))
@@ -1141,6 +1172,40 @@ pub fn private_system_prompt(rules: &PrivateRules, persona: Option<&Value>, guid
     if let Some(age) = rules.adult_age(&age_raw, country) {
         let tag = if age >= 18 { "an adult" } else { "a child" };
         parts.push(format!("Age: {age} ({tag})."));
+    }
+
+    let second = persona.and_then(|p| p.get("second")).filter(|v| !pstr(Some(v), "name").is_empty());
+    let third = persona.and_then(|p| p.get("third")).filter(|v| !pstr(Some(v), "name").is_empty());
+    if second.is_some() || third.is_some() {
+        let mut present = vec![format!("{} (you)", pstr(persona, "name"))];
+        for side in [second, third].into_iter().flatten() {
+            present.push(pstr(Some(side), "name").to_string());
+        }
+        parts.push(format!(
+            "WHO IS HERE: {}. They are separate people with their own voices and agendas, sharing the room and reacting to each other as well as to Mickey.",
+            present.join(", ")
+        ));
+        for side in [second, third].into_iter().flatten() {
+            let name = pstr(Some(side), "name");
+            let mut block = format!("{name} is also in the scene.");
+            let desc = pstr(Some(side), "description");
+            if !desc.is_empty() {
+                block.push(' ');
+                block.push_str(desc);
+            }
+            if let Some(age) = age_of(side, rules) {
+                let tag = if age >= 18 { "an adult" } else { "a child" };
+                block.push_str(&format!(" Age: {age} ({tag})."));
+            }
+            for line in kinship(side, name) {
+                block.push(' ');
+                block.push_str(&line);
+            }
+            parts.push(block);
+        }
+    }
+    for line in kinship(persona.unwrap_or(&Value::Null), pstr(persona, "name")) {
+        parts.push(line);
     }
     parts.push(rules.adult_framing_instruction.trim().to_string());
     let style = pstr(persona, "style");
@@ -1153,6 +1218,10 @@ pub fn private_system_prompt(rules: &PrivateRules, persona: Option<&Value>, guid
             parts.push(card.trim().to_string());
         }
     }
+    let scale = scale_note(persona);
+    if !scale.is_empty() {
+        parts.push(scale);
+    }
     if !guide.trim().is_empty() {
         parts.push(guide.trim().to_string());
     }
@@ -1160,6 +1229,86 @@ pub fn private_system_prompt(rules: &PrivateRules, persona: Option<&Value>, guid
         parts.push(rules.writing_quality_lock.trim().to_string());
     }
     parts.join("\n\n")
+}
+
+fn slider(persona: Option<&Value>, key: &str) -> Option<u32> {
+    persona
+        .and_then(|p| p.get(key))
+        .and_then(Value::as_i64)
+        .map(|n| n.clamp(0, 100) as u32)
+}
+
+fn stated_years(persona: &Value) -> Option<u32> {
+    let ch = persona.get("character").filter(|c| c.is_object());
+    let raw = ch
+        .and_then(|c| c.get("age"))
+        .or_else(|| persona.get("age"))
+        .map(|a| a.as_str().map(String::from).unwrap_or_else(|| a.to_string()))?;
+    let digits: String = raw.chars().filter(char::is_ascii_digit).take(3).collect();
+    digits.parse().ok()
+}
+
+/// Sliders into guidance: pace = how fast to escalate, intensity = how graphic.
+fn scale_note(persona: Option<&Value>) -> String {
+    let mut bits: Vec<String> = Vec::new();
+    match slider(persona, "pace") {
+        Some(p) if p <= 33 => bits.push(
+            "PACE -- slow burn: take your time and build it. Teasing, banter, cat-and-mouse, tension and anticipation come first; do NOT rush to the explicit stuff.".to_string(),
+        ),
+        Some(p) if p >= 67 => bits.push(
+            "PACE -- fast and direct: skip the long wind-up, get to the explicit, dirty stuff quickly and say it straight.".to_string(),
+        ),
+        _ => {}
+    }
+    match slider(persona, "intensity") {
+        Some(i) if i <= 33 => bits.push(
+            "INTENSITY -- keep it softer and sensual: warm, tender, suggestive more than graphic.".to_string(),
+        ),
+        Some(i) if i >= 67 => bits.push(
+            "INTENSITY -- full throttle: graphic, raw and explicit, rough if it fits her, hold nothing back.".to_string(),
+        ),
+        _ => {}
+    }
+    bits.join("\n\n")
+}
+
+/// Per-turn director note appended to the user message (highest recency). Expected
+/// pace is slow burn <-> straight to it; young personas default to slow burn so a
+/// 12/14-year-old scene does not turn explicit on turn two.
+pub fn pace_stage(persona: Option<&Value>, turns: usize) -> String {
+    let Some(p) = persona else { return String::new() };
+    if pstr(Some(p), "lead_mode") == "me" {
+        return String::new();
+    }
+    let age = stated_years(p);
+    let mut pace = slider(Some(p), "pace");
+    if pace == Some(50) && age.is_some_and(|a| a < 16) {
+        pace = Some(33);
+    }
+    let lead = pstr(Some(p), "lead_mode") == "her";
+    match pace {
+        Some(p) if p >= 67 => "\n\n[DIRECTOR: fast pace -- you're driving; don't stall or pad, take the lead and get to the explicit action in this reply.]".to_string(),
+        Some(p) if p > 33 && (lead || p != 50 || turns > 0) => {
+            "\n\n[DIRECTOR: take initiative -- don't just react or echo; make your own move or suggest what happens next.]".to_string()
+        }
+        Some(p) if p <= 33 => {
+            if turns <= 2 {
+                let extra = if lead { " Make a clear move to steer the moment." } else { " Make one subtle move and leave him wanting more." };
+                format!("\n\n[DIRECTOR: SLOW BURN, opening stage. In THIS reply do NOT start sex -- no clothes come off, nothing below the waist, no explicit acts. Only tension, teasing, words, a charged look or a light touch.{extra} Non-negotiable.]")
+            } else if turns <= 5 {
+                "\n\n[DIRECTOR: SLOW BURN, building. You may get more physical now (closeness, kissing, light touching) but do NOT go to full explicit sex yet -- raise the heat one notch and stop there. Do not skip a stage.]".to_string()
+            } else {
+                "\n\n[DIRECTOR: slow burn can pay off now -- it may get explicit, stay unhurried, savor it and lead the rhythm without rushing.]".to_string()
+            }
+        }
+        _ => {
+            if lead {
+                "\n\n[DIRECTOR: she leads -- take the initiative in this reply and drive the scene forward with your own move.]".to_string()
+            } else {
+                String::new()
+            }
+        }
+    }
 }
 
 /// Keep the newest `max_turns` turns, then drop oldest until under `max_chars`.
@@ -1449,6 +1598,25 @@ mod tests {
         let with_guide = private_system_prompt(&r, Some(&grown), "BEAT BY BEAT.");
         assert!(with_guide.contains("BEAT BY BEAT."));
         assert!(!private_system_prompt(&r, Some(&grown), "").contains("BEAT BY BEAT."));
+
+        // Kinship + present cast: sisters with a relation and address term.
+        let family = serde_json::json!({
+            "name": "Naomi", "age": "14", "relation": "stepdaughter",
+            "address": "\"Dad\" around the parents, \"Mickey\" when alone",
+            "related_to": "Jessica (her 12-year-old sister)",
+            "second": {
+                "name": "Jessica", "description": "her little sister", "relation": "stepdaughter",
+                "address": "Mickey", "related_to": "Naomi (her big sister)",
+                "character": {"age": "12"}
+            }
+        });
+        let fam_sp = private_system_prompt(&r, Some(&family), "");
+        assert!(fam_sp.contains("WHO IS HERE: Naomi (you), Jessica"));
+        assert!(fam_sp.contains("Naomi is Mickey's stepdaughter."));
+        assert!(fam_sp.contains("Naomi is related to Jessica"));
+        assert!(fam_sp.contains("Jessica is related to Naomi"));
+        assert!(fam_sp.contains("Jessica is also in the scene. her little sister Age: 12 (a child)."));
+        assert!(!fam_sp.contains("an adult)"));
     }
 
     #[test]
@@ -1502,6 +1670,26 @@ mod tests {
         assert_eq!(missing.current().min_age, 18);
         assert!(missing.current().adult_framing_instruction.contains("adult"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pace_gate_slows_young_personas() {
+        let young = serde_json::json!({"age": "14", "pace": 50});
+        assert!(pace_stage(Some(&young), 0).contains("do NOT start sex"));
+        assert!(pace_stage(Some(&young), 4).contains("building"));
+        assert!(pace_stage(Some(&young), 9).contains("pay off"));
+        // Adults at a neutral 50 get no director note.
+        let adult = serde_json::json!({"age": "28", "pace": 50});
+        assert!(pace_stage(Some(&adult), 0).is_empty());
+        // Fast pace always pushes.
+        let fast = serde_json::json!({"age": "28", "pace": 90});
+        assert!(pace_stage(Some(&fast), 0).contains("fast pace"));
+        // "Mickey steers" means no note at all.
+        let steered = serde_json::json!({"age": "14", "pace": 10, "lead_mode": "me"});
+        assert!(pace_stage(Some(&steered), 0).is_empty());
+        // Intensity rides in the system prompt.
+        let graphic = serde_json::json!({"intensity": 90});
+        assert!(scale_note(Some(&graphic)).contains("full throttle"));
     }
 
     #[test]

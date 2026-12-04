@@ -322,6 +322,13 @@ fn private_turn_messages(state: &AppState, payload: &ChatPayload, prompt: &str) 
     if let Err(why) = crate::hooks::screen_private_request(prompt, payload.persona.as_ref(), rules.min_age) {
         return Err((StatusCode::FORBIDDEN, Json(json!({ "ok": false, "refused": true, "error": why }))));
     }
+    let turns = state
+        .private_sessions
+        .lock()
+        .ok()
+        .and_then(|g| g.get("default").map(|sess| sess.turns.len()))
+        .unwrap_or(0);
+    let stage = crate::hooks::pace_stage(payload.persona.as_ref(), turns);
     let mut msgs = vec![ChatMessage::system(crate::hooks::private_system_prompt(&rules, payload.persona.as_ref(), &guide))];
     if let Ok(g) = state.private_sessions.lock() {
         if let Some(sess) = g.get("default") {
@@ -331,7 +338,7 @@ fn private_turn_messages(state: &AppState, payload: &ChatPayload, prompt: &str) 
             }
         }
     }
-    msgs.push(ChatMessage::user(prompt.to_string()));
+    msgs.push(ChatMessage::user(format!("{prompt}{stage}")));
     Ok(msgs)
 }
 
@@ -1639,6 +1646,17 @@ async fn private_chat_stream_handler(
         return Err((StatusCode::FORBIDDEN, Json(json!({ "ok": false, "refused": true, "error": why }))));
     }
     let guide = state.rules.guide();
+    let turns = state
+        .private_sessions
+        .lock()
+        .ok()
+        .and_then(|g| g.get("default").map(|sess| sess.turns.len()))
+        .unwrap_or(0);
+    let stage = crate::hooks::pace_stage(payload.persona.as_ref(), turns);
+    if !stage.is_empty() {
+        let base = payload.message.clone().unwrap_or_else(|| payload.prompt_text());
+        payload.message = Some(format!("{base}{stage}"));
+    }
     let sys = crate::hooks::private_system_prompt(&rules, payload.persona.as_ref(), &guide);
     launch_or_resume_stream(
         state,
