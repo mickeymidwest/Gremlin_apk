@@ -10,6 +10,7 @@
 //! * `gemini` -> [`remote::OpenAiRemoteBackend`] over Google's
 //!   OpenAI-compatible endpoint.
 
+pub mod context;
 pub mod llamacpp;
 pub mod remote;
 pub mod toolparse;

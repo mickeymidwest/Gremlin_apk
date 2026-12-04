@@ -9,10 +9,11 @@
 //!   wait while warm, 360 s while a cold load is in flight. GPU models share a
 //!   single permit + residency slot so two GGUFs never co-load on the 8 GB card.
 
+use super::context;
 use super::toolparse::{self, MAX_CALLS_PER_TURN};
 use super::{BoxFut, ModelBackend};
 use crate::config::ModelEntry;
-use crate::llm::{ChatCompletionRequest, LlamaClient, LlmStreamEvent, LlmTurnResult, ToolDefinition};
+use crate::llm::{ChatCompletionRequest, ChatMessage, LlamaClient, LlmStreamEvent, LlmTurnResult, ToolDefinition};
 use crate::shutdown::ProcessGuard;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -443,6 +444,53 @@ impl LlamaCppBackend {
         Value::Object(body)
     }
 
+    /// Exact prompt length via the server's own template + tokenizer.
+    async fn count_tokens(&self, body: &Value) -> Option<u64> {
+        let tpl = self.client.post_json("/apply-template", body).await.ok()?;
+        let prompt = tpl.get("prompt")?.as_str()?.to_string();
+        let tok = self
+            .client
+            .post_json("/tokenize", &json!({ "content": prompt, "add_special": true }))
+            .await
+            .ok()?;
+        Some(tok.get("tokens")?.as_array()?.len() as u64)
+    }
+
+    /// Trim `messages` until the prompt fits `n_ctx` minus the reply reserve.
+    /// Cheap when far below the limit (byte length bounds the token count).
+    async fn fit_to_context(
+        &self,
+        mut messages: Vec<ChatMessage>,
+        tools: Option<&[ToolDefinition]>,
+        req: &ChatCompletionRequest,
+        max_tokens: u32,
+        think: bool,
+    ) -> Value {
+        let budget = self
+            .spec
+            .n_ctx
+            .saturating_sub(context::reply_reserve(self.spec.n_ctx, max_tokens));
+        let tools_chars = tools
+            .map(|t| serde_json::to_string(t).map(|s| s.len()).unwrap_or(0))
+            .unwrap_or(0);
+        for _ in 0..4 {
+            let body = self.build_body(&messages, tools, req, max_tokens, think);
+            if (context::approx_chars(&messages) + tools_chars) as u64 <= budget {
+                return body;
+            }
+            let Some(counted) = self.count_tokens(&body).await else { return body };
+            match context::trim_to_budget(&messages, counted, budget) {
+                None => return body,
+                Some(trimmed) => {
+                    warn!(model = %self.name, counted, budget, before = messages.len(), after = trimmed.len(),
+                        "request exceeds context; trimmed oldest turns");
+                    messages = trimmed;
+                }
+            }
+        }
+        self.build_body(&messages, tools, req, max_tokens, think)
+    }
+
     async fn send(
         &self,
         body: Value,
@@ -472,22 +520,41 @@ impl LlamaCppBackend {
         let max_tokens = toolparse::effective_max_tokens(req.max_tokens, has_tools, think);
 
         let mut mode = self.tool_mode;
-        let mut attempt = 0;
+        let (mut crash_retried, mut prompt_fallback, mut overflow_retries) = (false, false, 0u32);
+        let mut overflow_counted: Option<u64> = None;
+        let budget = self
+            .spec
+            .n_ctx
+            .saturating_sub(context::reply_reserve(self.spec.n_ctx, max_tokens));
         let res = loop {
-            attempt += 1;
-            let (messages, native_tools) = if has_tools && mode == ToolMode::Prompt {
+            let (mut messages, native_tools) = if has_tools && mode == ToolMode::Prompt {
                 (toolparse::inject_tool_schema(&req.messages, &tools), None)
             } else {
                 (req.messages.clone(), Some(tools.as_slice()))
             };
-            let body = self.build_body(&messages, native_tools, &req, max_tokens, think);
+            if let Some(counted) = overflow_counted.take() {
+                if let Some(t) = context::trim_to_budget(&messages, counted, budget) {
+                    messages = t;
+                }
+            }
+            let body = self.fit_to_context(messages, native_tools, &req, max_tokens, think).await;
             match self.send(body, stream, event_tx.clone()).await {
                 Ok(r) => break r,
-                Err(e) if attempt == 1 && self.crashed().await => {
+                Err(e) if overflow_retries < 2 && e.contains("exceed_context_size_error") => {
+                    overflow_retries += 1;
+                    overflow_counted = parse_n_prompt_tokens(&e).map(|n| n + n / 10 * overflow_retries as u64);
+                    if overflow_counted.is_none() {
+                        return Err(e);
+                    }
+                    warn!(model = %self.name, n_prompt = ?overflow_counted, "context overflow from server; trimming and retrying");
+                }
+                Err(e) if !crash_retried && self.crashed().await => {
+                    crash_retried = true;
                     warn!(model = %self.name, error = %e, "llama-server died mid-request; restarting and retrying once");
                     self.ensure_running().await?;
                 }
-                Err(e) if attempt == 1 && has_tools && mode == ToolMode::Native && e.contains("HTTP 5") => {
+                Err(e) if !prompt_fallback && has_tools && mode == ToolMode::Native && e.contains("HTTP 5") => {
+                    prompt_fallback = true;
                     warn!(model = %self.name, error = %e, "native tool request failed; retrying with prompt-level schema injection");
                     mode = ToolMode::Prompt;
                 }
@@ -539,6 +606,13 @@ pub fn normalize_turn(
     }
     res.model = model.to_string();
     res
+}
+
+/// `n_prompt_tokens` from llama-server's `exceed_context_size_error` body.
+fn parse_n_prompt_tokens(err: &str) -> Option<u64> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r#"n_prompt_tokens\\?"?\s*:\s*(\d+)"#).unwrap());
+    re.captures(err).and_then(|c| c[1].parse().ok())
 }
 
 async fn terminate(child: &mut Child, pgid: i32) {
@@ -711,6 +785,14 @@ mod tests {
         assert_eq!(out.content.as_deref(), Some("Hello!"));
         assert!(out.reasoning.unwrap().contains("hmm"));
         assert!(out.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn parses_overflow_error() {
+        let e = r#"llama-server HTTP 400 Bad Request: {"error":{"code":400,"message":"request (17981 tokens) exceeds the available context size (16384 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":17981,"n_ctx":16384}}"#;
+        assert_eq!(parse_n_prompt_tokens(e), Some(17981));
+        assert_eq!(parse_n_prompt_tokens(r#"{\"n_prompt_tokens\":42}"#), Some(42));
+        assert_eq!(parse_n_prompt_tokens("HTTP 500"), None);
     }
 
     #[test]

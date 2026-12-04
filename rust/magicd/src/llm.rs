@@ -338,6 +338,24 @@ impl LlamaClient {
         )
     }
 
+    /// POST a JSON body to `{base_url}{path}` and return the JSON reply.
+    pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
+        let url = format!("{}{}", self.base_url, path);
+        let resp = self
+            .post(&url)
+            .timeout(std::time::Duration::from_secs(30))
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("POST {url} failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("POST {url} HTTP {status}: {body}"));
+        }
+        resp.json().await.map_err(|e| format!("invalid JSON from {url}: {e}"))
+    }
+
     fn post(&self, url: &str) -> reqwest::RequestBuilder {
         let rb = self.http.post(url);
         match self.api_key.as_deref() {
