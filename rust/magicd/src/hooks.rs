@@ -1303,6 +1303,10 @@ pub fn private_system_prompt(rules: &PrivateRules, persona: Option<&Value>, guid
             parts.push(format!("{label}: {v}"));
         }
     }
+    let aliases = pstr(persona, "aliases");
+    if !aliases.is_empty() {
+        parts.push(format!("ALSO KNOWN AS: {aliases}"));
+    }
     let knowledge = pstr(persona, "knowledge");
     if !knowledge.is_empty() {
         parts.push(format!("ESTABLISHED FACTS (do not contradict): {knowledge}"));
@@ -1831,7 +1835,8 @@ mod tests {
         assert!(styled_sp.contains("PROSE: terse"));
         assert!(styled_sp.contains("POV: told from Mickey"));
         assert!(styled_sp.contains("DIALOGUE FORWARD"));
-        let eras = serde_json::json!({"name": "Naomi", "age": "7", "era_note": "seven, missing teeth, in the pink room"});
+        let eras = serde_json::json!({"name": "Naomi", "age": "7", "era_note": "seven, missing teeth, in the pink room", "aliases": "babyj, miss bj"});
+        assert!(private_system_prompt(&r, Some(&eras), "").contains("ALSO KNOWN AS: babyj"));
         assert!(private_system_prompt(&r, Some(&eras), "").contains("ERA: seven, missing teeth"));
 
         // Resumed scenes carry arc, bookmark, recap, canon and a continuity rule.
