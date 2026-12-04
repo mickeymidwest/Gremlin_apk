@@ -162,6 +162,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/private/models", get(private_models_handler))
         .route("/private/status", get(private_status_handler))
         .route("/private/describe", post(describe_image_handler))
+        .route("/private/recap", post(private_recap_handler))
         .route("/private/history", get(private_history_handler))
         .route(
             "/private/config",
@@ -1456,6 +1457,67 @@ async fn private_models_handler(
             }
         ]
     })))
+}
+
+#[derive(serde::Deserialize)]
+struct RecapRequest {
+    #[serde(default)]
+    persona: Option<Value>,
+}
+
+/// Two-line recap of the live scene so a persona can be resumed later.
+async fn private_recap_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RecapRequest>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let turns = state
+        .private_sessions
+        .lock()
+        .ok()
+        .and_then(|g| g.get("default").map(|s| s.turns.clone()))
+        .unwrap_or_default();
+    if turns.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "nothing to recap yet" }))));
+    }
+    let start = turns.len().saturating_sub(8);
+    let mut transcript = String::new();
+    for (u, r) in &turns[start..] {
+        transcript.push_str("Mickey: ");
+        transcript.push_str(u.trim());
+        transcript.push_str("\nHer: ");
+        transcript.push_str(r.trim());
+        transcript.push_str("\n\n");
+    }
+    let name = req.persona.as_ref().map(|p| crate::hooks::pstr(Some(p), "name")).unwrap_or("she").to_string();
+    let rules = state.rules.current();
+    let request = crate::llm::ChatCompletionRequest {
+        model: rules.default_unfiltered.clone(),
+        messages: vec![
+            ChatMessage::system(format!(
+                "Summarise where this roleplay scene stands with {name}. Two short lines, under 45 words total: \
+                 the room and who is present, then what just happened and what is unfinished. Plain text, no lists, \
+                 no markdown, no \"in this scene\"."
+            )),
+            ChatMessage::user(transcript),
+        ],
+        stream: false,
+        tools: None,
+        tool_choice: None,
+        temperature: Some(0.4),
+        max_tokens: Some(120),
+    };
+    let out = state
+        .llm
+        .chat(request)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))))?;
+    let recap = out.content.unwrap_or_default().trim().to_string();
+    if recap.is_empty() {
+        return Err((StatusCode::BAD_GATEWAY, Json(json!({ "error": "empty recap" }))));
+    }
+    Ok(Json(json!({ "ok": true, "recap": recap })))
 }
 
 #[derive(serde::Deserialize)]

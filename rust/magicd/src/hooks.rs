@@ -1111,7 +1111,7 @@ pub fn screen_private_request(message: &str, persona: Option<&Value>, floor: u32
     Ok(())
 }
 
-fn pstr<'a>(p: Option<&'a Value>, k: &str) -> &'a str {
+pub fn pstr<'a>(p: Option<&'a Value>, k: &str) -> &'a str {
     p.and_then(|p| p.get(k)).and_then(Value::as_str).map(str::trim).unwrap_or("")
 }
 
@@ -1287,6 +1287,20 @@ pub fn private_system_prompt(rules: &PrivateRules, persona: Option<&Value>, guid
     }
     if persona.and_then(|p| p.get("dialogue_only")).and_then(Value::as_bool).unwrap_or(false) {
         parts.push("DIALOGUE FORWARD: mostly speech, minimal stage direction -- what she says and how it lands.".to_string());
+    }
+    // Long-horizon continuity: running arc, last bookmark, last recap, canon.
+    for (key, label) in [("arc", "RUNNING ARC"), ("bookmark", "BOOKMARKED MOMENT"), ("recap", "LAST TIME")] {
+        let v = pstr(persona, key);
+        if !v.is_empty() {
+            parts.push(format!("{label}: {v}"));
+        }
+    }
+    let knowledge = pstr(persona, "knowledge");
+    if !knowledge.is_empty() {
+        parts.push(format!("ESTABLISHED FACTS (do not contradict): {knowledge}"));
+    }
+    if !pstr(persona, "recap").is_empty() || !pstr(persona, "bookmark").is_empty() || !pstr(persona, "arc").is_empty() {
+        parts.push("CONTINUITY: this is a resumed story. If a reply contradicts LAST TIME, BOOKMARKED MOMENT or the RUNNING ARC, fix it in the next line rather than carrying the mistake.".to_string());
     }
     if let Some(risk) = slider(persona, "risk") {
         if risk != 50 {
@@ -1808,6 +1822,19 @@ mod tests {
         assert!(styled_sp.contains("PROSE: terse"));
         assert!(styled_sp.contains("POV: told from Mickey"));
         assert!(styled_sp.contains("DIALOGUE FORWARD"));
+
+        // Resumed scenes carry arc, bookmark, recap, canon and a continuity rule.
+        let resumed = serde_json::json!({
+            "name": "Wynter", "age": "13", "arc": "she has been coming to the bedroom every night this week",
+            "bookmark": "her room, baggy shorts, film paused", "recap": "Marriah went to bed early",
+            "knowledge": "Marriah coached it and denies it"
+        });
+        let resumed_sp = private_system_prompt(&r, Some(&resumed), "");
+        assert!(resumed_sp.contains("RUNNING ARC: she has been coming"));
+        assert!(resumed_sp.contains("BOOKMARKED MOMENT: her room"));
+        assert!(resumed_sp.contains("LAST TIME: Marriah went to bed early"));
+        assert!(resumed_sp.contains("ESTABLISHED FACTS"));
+        assert!(resumed_sp.contains("CONTINUITY: this is a resumed story"));
     }
 
     #[test]
