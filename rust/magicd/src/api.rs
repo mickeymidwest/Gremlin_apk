@@ -1495,6 +1495,81 @@ fn resolve_private_model_and_lane(payload: &ChatPayload) -> (String, String) {
     }
 }
 
+/// Present cast: (slot, name). Slot 0 is the main girl.
+fn cast_slots(persona: Option<&Value>) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let main = crate::hooks::pstr(persona, "name");
+    if !main.trim().is_empty() {
+        out.push((0, main.to_string()));
+    }
+    for (slot, key) in [(1usize, "second"), (2usize, "third")] {
+        if let Some(v) = persona.and_then(|p| p.get(key)) {
+            let n = crate::hooks::pstr(Some(v), "name");
+            if !n.trim().is_empty() {
+                out.push((slot, n.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Model for a slot: main uses the request model, extras default to the CPU
+/// lane unless the persona names their own uncensored model.
+fn slot_model(persona: Option<&Value>, slot: usize, primary: &str) -> (String, &'static str) {
+    if slot == 0 {
+        let lane = if primary == PRIVATE_CPU_MODEL { "cpu" } else { "gpu" };
+        return (primary.to_string(), lane);
+    }
+    let key = if slot == 1 { "second" } else { "third" };
+    let want = persona
+        .and_then(|p| p.get(key))
+        .map(|v| crate::hooks::pstr(Some(v), "unfiltered_model"))
+        .unwrap_or_default();
+    if !want.trim().is_empty() {
+        let lane = if want.contains("cpu") { "cpu" } else { "gpu" };
+        (want.to_string(), lane)
+    } else {
+        (PRIVATE_CPU_MODEL.to_string(), "cpu")
+    }
+}
+
+/// One reply per present girl, each on her own model/lane, joined as "Name: ...".
+async fn private_multi_reply(
+    state: &AppState,
+    payload: &ChatPayload,
+    prompt: &str,
+    primary: &str,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let slots = cast_slots(payload.persona.as_ref());
+    let rules = state.rules.current();
+    let mut parts: Vec<String> = Vec::new();
+    let mut used: Vec<(String, String)> = Vec::new();
+    for (slot, name) in &slots {
+        let (model, lane) = slot_model(payload.persona.as_ref(), *slot, primary);
+        let mut msgs = private_turn_messages(state, payload, prompt)
+            .map_err(|(_, j)| j.0["error"].as_str().unwrap_or("gate failed").to_string())?;
+        msgs.push(ChatMessage::system(format!(
+            "Reply as {name} ONLY. Do not restate or echo Mickey's message. One short paragraph, first person, her own lines, body and reactions, in her voice. No other women, no name header."
+        )));
+        let req = ChatCompletionRequest {
+            model: model.clone(),
+            messages: msgs,
+            stream: false,
+            tools: None,
+            tool_choice: None,
+            temperature: payload.temperature.or(Some(0.9)),
+            max_tokens: payload.max_tokens.or(Some(700)),
+        };
+        let turn = state.llm.chat(req).await?;
+        let text = rules.sanitize_reply(&turn.content.unwrap_or_default());
+        if !text.trim().is_empty() {
+            parts.push(format!("{name}: {}", text.trim()));
+        }
+        used.push((model, lane.to_string()));
+    }
+    Ok((parts.join("\n\n"), used))
+}
+
 async fn private_models_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1783,6 +1858,36 @@ async fn private_chat_sync_handler(
     };
     payload.message = Some(prompt.clone());
 
+    if cast_slots(payload.persona.as_ref()).len() > 1 {
+        return match private_multi_reply(&state, &payload, &prompt, &model).await {
+            Ok((answer, used)) => {
+                let turn_count = if let Ok(mut g) = state.private_sessions.lock() {
+                    let sess = g.entry("default".to_string()).or_default();
+                    sess.active = true;
+                    sess.active_model = model.clone();
+                    sess.lane = "multi".to_string();
+                    sess.turns.push((prompt, answer.clone()));
+                    sess.turns.len()
+                } else {
+                    1
+                };
+                Ok(Json(json!({
+                    "ok": true,
+                    "answer": answer,
+                    "active": true,
+                    "active_model": used.first().map(|u| u.0.clone()).unwrap_or(model),
+                    "lane": "multi",
+                    "models": used,
+                    "turns": turn_count,
+                })))
+            }
+            Err(err) => Err((
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": err, "active_model": model, "lane": "multi" })),
+            )),
+        };
+    }
+
     let msgs = private_turn_messages(&state, &payload, &prompt)?;
 
     let req = ChatCompletionRequest {
@@ -1840,7 +1945,7 @@ async fn private_chat_stream_handler(
     Json(mut payload): Json<ChatPayload>,
 ) -> Result<Response, ApiError> {
     let (model, lane) = resolve_private_model_and_lane(&payload);
-    payload.model = Some(model);
+    payload.model = Some(model.clone());
     if payload.prompt_text().is_empty() {
         payload.message = Some("Begin the scene.".to_string());
     }
@@ -1863,6 +1968,54 @@ async fn private_chat_stream_handler(
         let base = payload.message.clone().unwrap_or_else(|| payload.prompt_text());
         payload.message = Some(format!("{base}{stage}"));
     }
+    if cast_slots(payload.persona.as_ref()).len() > 1 {
+        let prompt = payload.message.clone().unwrap_or_else(|| payload.prompt_text());
+        let job_id = JobBroker::generate_job_id("private");
+        let thread_id = payload.thread.clone().unwrap_or_else(|| "private-gpu".to_string());
+        state
+            .broker
+            .create_job(&job_id, "private", &thread_id, &prompt)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+        let sse = state
+            .broker
+            .subscribe_sse(&job_id, 0)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?
+            .ok_or((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "subscribe failed" }))))?;
+        let ws = state.clone();
+        let jid = job_id.clone();
+        let primary = model.clone();
+        let body = payload.clone();
+        tokio::spawn(async move {
+            let _ = ws.broker.emit(&jid, "activity", json!({ "stage": "PRIVATE_GPU", "detail": "multi-model turn" }));
+            match private_multi_reply(&ws, &body, &prompt, &primary).await {
+                Ok((answer, used)) => {
+                    for chunk in answer.split("\n\n") {
+                        let _ = ws.broker.emit(&jid, "delta", json!({ "text": format!("{chunk}\n\n") }));
+                    }
+                    if let Ok(mut g) = ws.private_sessions.lock() {
+                        let sess = g.entry("default".to_string()).or_default();
+                        sess.active = true;
+                        sess.active_model = primary.clone();
+                        sess.lane = "multi".to_string();
+                        sess.turns.push((prompt.clone(), answer.clone()));
+                    }
+                    let _ = ws.broker.emit(&jid, "done", json!({
+                        "answer": answer, "ok": true, "action": "private", "action_ok": true,
+                        "head": used.first().map(|u| u.0.clone()).unwrap_or(primary.clone()),
+                        "lane": "multi", "models": used, "thread": thread_id,
+                    }));
+                }
+                Err(err) => {
+                    let _ = ws.broker.emit(&jid, "done", json!({
+                        "answer": "", "ok": false, "action": "private", "action_ok": false,
+                        "error": err, "lane": "multi", "thread": thread_id,
+                    }));
+                }
+            }
+        });
+        return Ok(sse_response_with_job_header(&job_id, sse));
+    }
+
     let sys = crate::hooks::private_system_prompt(&rules, payload.persona.as_ref(), &guide);
     launch_or_resume_stream(
         state,
@@ -2395,4 +2548,25 @@ fn admin_abort_inner(state: AppState) -> Json<Value> {
 
 async fn delete_noop_handler() -> Json<Value> {
     Json(json!({ "ok": true }))
+}
+
+#[cfg(test)]
+mod cast_tests {
+    use super::*;
+
+    #[test]
+    fn slots_and_models_follow_the_cast() {
+        let p = json!({
+            "name": "Naomi",
+            "second": {"name": "Jessica"},
+            "third": {"name": "Colleen", "unfiltered_model": "qwen3-30b-a3b"}
+        });
+        let slots = cast_slots(Some(&p));
+        assert_eq!(slots.len(), 3);
+        assert_eq!(slots[1].1, "Jessica");
+        assert_eq!(slot_model(Some(&p), 0, "gemma4-26b-a4b-uncensored").1, "gpu");
+        assert_eq!(slot_model(Some(&p), 1, "gemma4-26b-a4b-uncensored"), ("llama-3.1-8b-abliterated".to_string(), "cpu"));
+        assert_eq!(slot_model(Some(&p), 2, "gemma4-26b-a4b-uncensored"), ("qwen3-30b-a3b".to_string(), "gpu"));
+        assert!(cast_slots(Some(&json!({"name": "", "second": {"name": " "}}))).is_empty());
+    }
 }
