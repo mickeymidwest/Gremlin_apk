@@ -1204,6 +1204,10 @@ pub fn private_system_prompt(rules: &PrivateRules, persona: Option<&Value>, guid
                 let tag = if age >= 18 { "an adult" } else { "a child" };
                 block.push_str(&format!(" Age: {age} ({tag})."));
             }
+            let era = pstr(Some(side), "era_note");
+            if !era.is_empty() {
+                block.push_str(&format!(" ERA: {era} -- body and vocabulary follow this age."));
+            }
             for line in kinship(side, name) {
                 block.push(' ');
                 block.push_str(&line);
@@ -1802,7 +1806,7 @@ mod tests {
         let tense = serde_json::json!({
             "name": "Naomi", "age": "13", "scene_doors": "bedroom: wide open; lounge: ajar",
             "ambience": "TV low, stair creak on the third step", "interrupt_after": 2, "third_mode": "watch",
-            "second": {"name": "Jessica", "register": "kid"},
+            "second": {"name": "Jessica", "register": "kid", "era_note": "five, tiny, hair in bunches"},
             "third": {"name": "Marcy", "register": "mom"}
         });
         let tsp = private_system_prompt(&r, Some(&tense), "");
@@ -1811,6 +1815,7 @@ mod tests {
         assert!(tsp.contains("REACTIONS:"));
         assert!(tsp.contains("THIRD GIRL MODE: she watches"));
         assert!(tsp.contains("MOTHER PRESENT"));
+        assert!(tsp.contains("ERA: five, tiny, hair in bunches"));
         assert!(pace_stage(Some(&tense), 2).contains("INTERRUPTION"));
         assert!(!pace_stage(Some(&tense), 1).contains("INTERRUPTION"));
 
