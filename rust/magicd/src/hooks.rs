@@ -1219,6 +1219,30 @@ pub fn private_system_prompt(rules: &PrivateRules, persona: Option<&Value>, guid
     if !home.is_empty() {
         parts.push(format!("THE HOUSE: {home}"));
     }
+    let doors = pstr(persona, "scene_doors");
+    if !doors.is_empty() {
+        parts.push(format!("DOORS: {doors}"));
+    }
+    let ambience = pstr(persona, "ambience");
+    if !ambience.is_empty() {
+        parts.push(format!("ROOM SOUND: {ambience}"));
+    }
+    // Two or three present: they must play off each other, and a watching girl
+    // stays watching until pulled in.
+    if second.is_some() || third.is_some() {
+        parts.push("REACTIONS: the extra girl(s) react to each other and to what is being done, not just to Mickey -- glances, egging on, huffs, hands wandering.".to_string());
+        if pstr(persona, "third_mode") == "watch" {
+            parts.push("THIRD GIRL MODE: she watches. Do not have her join in unless Mickey pulls her in by name or hand; her reactions are looks, breath, shifting, thighs pressed together.".to_string());
+        }
+    }
+    // A mother present is authority, even mid-scene.
+    let any_mom = [persona, second, third]
+        .into_iter()
+        .flatten()
+        .any(|v| pstr(Some(v), "register") == "mom");
+    if any_mom {
+        parts.push("MOTHER PRESENT: she corrects, directs and takes over when she wants to -- the daughters defer to her even now.".to_string());
+    }
     let knows = pstr(persona, "who_knows");
     if !knows.is_empty() {
         parts.push(format!("WHO KNOWS WHAT: {knows}"));
@@ -1353,6 +1377,12 @@ pub fn pace_stage(persona: Option<&Value>, turns: usize) -> String {
         Some(r) if r >= 60 => Some("\n\n[DIRECTOR: RISK -- land ONE near-catch beat this reply even if the scene is calm: a floorboard, a door handle, someone calling a name.]"),
         _ => None,
     };
+    let interrupt_after = slider(Some(p), "interrupt_after").unwrap_or(0) as usize;
+    let interrupt = if interrupt_after > 0 && turns == interrupt_after {
+        Some("\n\n[DIRECTOR: INTERRUPTION -- this is the turn someone comes: footsteps, the door, a voice calling. Break the scene with it.]")
+    } else {
+        None
+    };
     let mut stage = match pace {
         Some(p) if p >= 67 => "\n\n[DIRECTOR: fast pace -- you're driving; don't stall or pad, take the lead and get to the explicit action in this reply.]".to_string(),
         Some(p) if p > 33 && (lead || p != 50 || turns > 0) => {
@@ -1378,6 +1408,9 @@ pub fn pace_stage(persona: Option<&Value>, turns: usize) -> String {
     };
     if let Some(nm) = near_miss {
         stage.push_str(nm);
+    }
+    if let Some(i) = interrupt {
+        stage.push_str(i);
     }
     stage
 }
@@ -1708,6 +1741,22 @@ mod tests {
         let with_desc = serde_json::json!({"name": "X", "description": "a tall stranger"});
         assert!(private_system_prompt(&r, Some(&with_desc), "").contains("a tall stranger"));
         assert!(!private_system_prompt(&r, Some(&with_desc), "").contains(USER_DEFAULT));
+
+        // Doors, ambience, watch mode, mother authority and the interruption timer.
+        let tense = serde_json::json!({
+            "name": "Naomi", "age": "13", "scene_doors": "bedroom: wide open; lounge: ajar",
+            "ambience": "TV low, stair creak on the third step", "interrupt_after": 2, "third_mode": "watch",
+            "second": {"name": "Jessica", "register": "kid"},
+            "third": {"name": "Marcy", "register": "mom"}
+        });
+        let tsp = private_system_prompt(&r, Some(&tense), "");
+        assert!(tsp.contains("DOORS: bedroom: wide open"));
+        assert!(tsp.contains("ROOM SOUND: TV low"));
+        assert!(tsp.contains("REACTIONS:"));
+        assert!(tsp.contains("THIRD GIRL MODE: she watches"));
+        assert!(tsp.contains("MOTHER PRESENT"));
+        assert!(pace_stage(Some(&tense), 2).contains("INTERRUPTION"));
+        assert!(!pace_stage(Some(&tense), 1).contains("INTERRUPTION"));
     }
 
     #[test]
