@@ -58,6 +58,11 @@ pub struct JobBroker {
 pub type MagicSse = Response;
 
 impl JobBroker {
+    /// The SQLite handle job events are persisted to.
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
     pub fn new(db: Db, ring_cap: usize, keepalive_secs: u64) -> Self {
         Self::with_keepalive_and_shutdown(
             db,

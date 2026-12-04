@@ -109,9 +109,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let inference = match &backends {
+        Some(reg) => format!("native ({})", reg.names().join(", ")),
+        None if cfg.manage_inference => format!("python worker at {}", cfg.llama_server_url),
+        None => format!("external OpenAI-compatible server at {}", cfg.llama_server_url),
+    };
     info!(
         bind = %bind_addr,
-        llama_url = %cfg.llama_server_url,
+        inference = %inference,
         model = %cfg.primary_model,
         models_count = cfg.models.len(),
         db_path = %cfg.db_path,

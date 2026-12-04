@@ -141,6 +141,28 @@ impl Db {
                 updated_at    INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS tool_mutations (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id     TEXT NOT NULL,
+                tool       TEXT NOT NULL,
+                target     TEXT NOT NULL,
+                ok         INTEGER NOT NULL,
+                detail     TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tool_mutations_job ON tool_mutations(job_id, id);
+
+            CREATE TABLE IF NOT EXISTS gate_verifications (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id     TEXT NOT NULL,
+                stage      TEXT NOT NULL,
+                passed     INTEGER NOT NULL,
+                signature  TEXT NOT NULL,
+                detail     TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_gate_verifications_job ON gate_verifications(job_id, id);
+
             CREATE TABLE IF NOT EXISTS job_events (
                 job_id       TEXT NOT NULL,
                 seq          INTEGER NOT NULL,
@@ -412,6 +434,54 @@ impl Db {
             created_at: now,
             updated_at: now,
         })
+    }
+
+    /// Post-tool audit row for a mutating Hive tool call.
+    pub fn record_mutation(&self, job_id: &str, tool: &str, target: &str, ok: bool, detail: &str) -> Result<(), String> {
+        let guard = self.conn.lock().map_err(|_| "db mutex poisoned".to_string())?;
+        guard
+            .execute(
+                "INSERT INTO tool_mutations (job_id, tool, target, ok, detail, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![job_id, tool, target, ok as i64, detail, now_unix_ms()],
+            )
+            .map_err(|e| format!("record_mutation failed: {e}"))?;
+        Ok(())
+    }
+
+    /// One finish-gate verdict (`stage` is the failing stage, or `PASS`).
+    pub fn record_verification(&self, job_id: &str, stage: &str, passed: bool, signature: &str, detail: &str) -> Result<(), String> {
+        let guard = self.conn.lock().map_err(|_| "db mutex poisoned".to_string())?;
+        guard
+            .execute(
+                "INSERT INTO gate_verifications (job_id, stage, passed, signature, detail, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![job_id, stage, passed as i64, signature, detail, now_unix_ms()],
+            )
+            .map_err(|e| format!("record_verification failed: {e}"))?;
+        Ok(())
+    }
+
+    /// `(tool, target, ok)` rows for a job, oldest first.
+    pub fn list_mutations(&self, job_id: &str) -> Result<Vec<(String, String, bool)>, String> {
+        let guard = self.conn.lock().map_err(|_| "db mutex poisoned".to_string())?;
+        let mut st = guard
+            .prepare("SELECT tool, target, ok FROM tool_mutations WHERE job_id = ?1 ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![job_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? != 0)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    /// `(stage, passed)` rows for a job, oldest first.
+    pub fn list_verifications(&self, job_id: &str) -> Result<Vec<(String, bool)>, String> {
+        let guard = self.conn.lock().map_err(|_| "db mutex poisoned".to_string())?;
+        let mut st = guard
+            .prepare("SELECT stage, passed FROM gate_verifications WHERE job_id = ?1 ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![job_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
     pub fn append_job_event(

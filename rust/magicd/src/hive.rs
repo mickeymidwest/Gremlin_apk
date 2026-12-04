@@ -123,6 +123,23 @@ pub async fn validate_finish_gates(
         }
     };
 
+    // Explicit state machine: PLAN -> LOCK_VERIFY -> DIFF -> GATE_1 -> GATE_2 -> GATE_3.
+    let mut progress = crate::gates::FinishProgress::new();
+    macro_rules! advance {
+        ($stage:expr) => {
+            if let Err(e) = progress.pass($stage) {
+                return FinishGateReport {
+                    passed: false,
+                    failed_stage: Some("STATE".to_string()),
+                    reason: e,
+                    gate1_output: String::new(),
+                    gate2_output: String::new(),
+                    gate3_output: String::new(),
+                };
+            }
+        };
+    }
+
     // Check 1: `.magic/PLAN.md` checklist must have zero open `- [ ]` items
     if let Err(plan_err) = validate_plan_complete(&canon_root) {
         if let Some((broker, job_id)) = broker_ctx {
@@ -143,6 +160,8 @@ pub async fn validate_finish_gates(
             gate3_output: String::new(),
         };
     }
+
+    advance!(crate::gates::FinishStage::Plan);
 
     // Check 2: Locked Verifier test SHA-256 integrity
     for (rel_path, expected_sha) in locked_hashes {
@@ -190,6 +209,40 @@ pub async fn validate_finish_gates(
         }
     }
 
+    advance!(crate::gates::FinishStage::Lock);
+
+    // Check 2b: DIFF — the build must change real implementation files, not
+    // only tests / `.magic/` (a no-op "finish" can never pass).
+    match crate::gates::implementation_changes(&canon_root, locked_hashes) {
+        Ok(files) if files.is_empty() => {
+            let msg = "DIFF: no implementation changes outside tests and `.magic/` -- write the actual code before calling `finish_task`".to_string();
+            if let Some((broker, job_id)) = broker_ctx {
+                emit_stage(broker, job_id, "FINISH_REJECTED", &msg, json!({ "reason": "empty_implementation_diff" }));
+            }
+            return FinishGateReport {
+                passed: false,
+                failed_stage: Some("DIFF".to_string()),
+                reason: msg,
+                gate1_output: String::new(),
+                gate2_output: String::new(),
+                gate3_output: String::new(),
+            };
+        }
+        Ok(_) => {}
+        Err(e) => {
+            let msg = format!("DIFF: cannot inspect worktree changes ({e})");
+            return FinishGateReport {
+                passed: false,
+                failed_stage: Some("DIFF".to_string()),
+                reason: msg,
+                gate1_output: String::new(),
+                gate2_output: String::new(),
+                gate3_output: String::new(),
+            };
+        }
+    }
+    advance!(crate::gates::FinishStage::Diff);
+
     // Check 3: GATE 1 — Fast post-edit static diagnostics across modified files
     if let Some((broker, job_id)) = broker_ctx {
         emit_stage(
@@ -208,6 +261,11 @@ pub async fn validate_finish_gates(
         let d = run_post_edit_diagnostics(&canon_root, rel, proc_guard, shutdown).await;
         if !d.trim().is_empty() {
             gate1_diags.push(d.trim().to_string());
+        }
+        if crate::gates::is_theme_file(rel) && canon_root.join(rel).is_file() {
+            if let Err(e) = crate::gates::verify_theme_file(&canon_root, rel).await {
+                gate1_diags.push(format!("theme verification failed: {e}"));
+            }
         }
     }
     let gate1_out = gate1_diags.join("\n");
@@ -231,6 +289,8 @@ pub async fn validate_finish_gates(
             gate3_output: String::new(),
         };
     }
+
+    advance!(crate::gates::FinishStage::Gate1);
 
     // Check 4: GATE 2 — Locked Verifier acceptance test execution
     if let Some((broker, job_id)) = broker_ctx {
@@ -289,6 +349,8 @@ pub async fn validate_finish_gates(
     } else {
         String::new()
     };
+
+    advance!(crate::gates::FinishStage::Gate2);
 
     // Check 5: GATE 3 — Regression suite (if configured) + final SHA-256 lock re-verification
     if let Some((broker, job_id)) = broker_ctx {
@@ -373,10 +435,22 @@ pub async fn validate_finish_gates(
         }
     }
 
+    advance!(crate::gates::FinishStage::Gate3);
+    if !progress.passed_all() {
+        return FinishGateReport {
+            passed: false,
+            failed_stage: Some("STATE".to_string()),
+            reason: format!("finish gate incomplete: passed {:?}", progress.passed_labels()),
+            gate1_output: gate1_out,
+            gate2_output: gate2_out,
+            gate3_output: gate3_out,
+        };
+    }
+
     FinishGateReport {
         passed: true,
         failed_stage: None,
-        reason: "All Hive gates (PLAN, LOCK, GATE_1, GATE_2, GATE_3) passed.".to_string(),
+        reason: format!("All Hive gates ({}) passed.", progress.passed_labels().join(", ")),
         gate1_output: gate1_out,
         gate2_output: gate2_out,
         gate3_output: gate3_out,
@@ -745,13 +819,20 @@ pub async fn run_hive_pipeline(
             json!({ "max_turns": cfg.max_builder_turns }),
         );
 
-        let builder_sys = "You are the Hive BUILDER agent.\n\
+        let builder_rules = "You are the Hive BUILDER agent.\n\
             Rules:\n\
             1. First create `.magic/PLAN.md` using `write` with a concise `- [ ]` checklist of steps.\n\
             2. Use `read`, `edit`, `write`, `ls`, `glob`, `grep`, `bash`, and `spawn_scout` to implement the spec.\n\
             3. Never modify locked Verifier test files.\n\
             4. Fix any `<diagnostics>` errors immediately.\n\
             5. Update `.magic/PLAN.md` items to `- [x]` as each step completes, run tests via `bash`, and only then call `finish_task(summary)`.";
+        let lessons = crate::gates::load_stack_lessons(std::path::Path::new("."), spec, Some(&wt_root));
+        let builder_sys = if lessons.is_empty() {
+            builder_rules.to_string()
+        } else {
+            emit_stage(broker, job_id, "LESSONS", "Injected stack lessons into the Builder prompt", json!({ "chars": lessons.len() }));
+            format!("{builder_rules}\n\n## Stack lessons (follow these)\n{lessons}")
+        };
 
         let locked_list: Vec<String> = locked_hashes.keys().cloned().collect();
         let initial_user = format!(
@@ -765,8 +846,9 @@ pub async fn run_hive_pipeline(
         let compactor = ContextCompactor::new(cfg.context_window_tokens);
         let mut breaker = ToolCircuitBreaker::new();
         let mut modified_files: BTreeSet<String> = BTreeSet::new();
+        let mut last_reject_signature: Option<String> = None;
         let mut messages = vec![
-            ChatMessage::system(builder_sys),
+            ChatMessage::system(builder_sys.clone()),
             ChatMessage::user(initial_user),
         ];
 
@@ -780,7 +862,7 @@ pub async fn run_hive_pipeline(
                 let diff_txt = git_diff_summary(&wt_root, 5_000).await;
                 let before_len = messages.len();
                 messages = compactor.compact(
-                    builder_sys,
+                    &builder_sys,
                     spec,
                     &red_summary,
                     &plan_st.raw_content,
@@ -899,17 +981,27 @@ pub async fn run_hive_pipeline(
                     )
                     .await;
 
+                    let stage = gate_report.failed_stage.clone().unwrap_or_else(|| "PASS".to_string());
+                    let signature = crate::gates::error_signature(&gate_report.reason);
+                    let detail: String = gate_report.reason.chars().take(2000).collect();
+                    let _ = broker.db().record_verification(job_id, &stage, gate_report.passed, &signature, &detail);
                     if gate_report.passed {
                         return Ok(summary);
                     }
+                    let repeat = last_reject_signature.as_deref() == Some(signature.as_str());
+                    last_reject_signature = Some(signature.clone());
 
                     messages.push(ChatMessage::tool_result(
                         tc.id,
                         tname,
                         format!(
-                            "FINISH_REJECTED ({}):\n{}\nFix the issue and retry `finish_task` only when resolved.",
-                            gate_report.failed_stage.unwrap_or_else(|| "GATE".to_string()),
-                            gate_report.reason
+                            "FINISH_REJECTED ({stage}):\n{}\n{}Fix the issue and retry `finish_task` only when resolved.",
+                            gate_report.reason,
+                            if repeat {
+                                "This is the SAME failure as your previous attempt -- change your approach instead of repeating it.\n"
+                            } else {
+                                ""
+                            }
                         ),
                     ));
                     continue;
@@ -959,6 +1051,7 @@ pub async fn run_hive_pipeline(
                     Some(shutdown),
                 )
                 .await;
+                crate::hooks::record_post_tool(broker.db(), job_id, &tname, &targs, &exec_res);
 
                 if let Some(ref rel) = exec_res.modified_file {
                     modified_files.insert(rel.clone());

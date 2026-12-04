@@ -335,6 +335,9 @@ pub async fn execute_core_tool(
     proc_guard: Option<&ProcessGuard>,
     shutdown: Option<&ShutdownSignal>,
 ) -> ToolExecResult {
+    if let Err(blocked) = crate::hooks::pre_tool_check(worktree_root, tool_name, args) {
+        return ToolExecResult::error(blocked);
+    }
     match tool_name {
         "read" => exec_read(worktree_root, args),
         "edit" => exec_edit(worktree_root, args, locked_hashes, proc_guard, shutdown).await,

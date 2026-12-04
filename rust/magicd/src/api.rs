@@ -53,6 +53,10 @@ pub struct AppState {
     pub controls: Arc<Mutex<RuntimeControls>>,
     pub private_sessions: Arc<Mutex<HashMap<String, PrivateSessionState>>>,
     pub started_at: Instant,
+    /// Hot-reloaded `local_plugins/private_rules.yaml` (18+ floor enforced).
+    pub rules: Arc<crate::hooks::RulesStore>,
+    /// Router thresholds from `config/guardrails.yaml`.
+    pub router_cfg: Arc<crate::router::RouterConfig>,
 }
 
 impl AppState {
@@ -80,7 +84,6 @@ impl AppState {
             hooks_enabled: true,
         };
         Self {
-            config,
             db,
             llm,
             broker,
@@ -89,6 +92,11 @@ impl AppState {
             controls: Arc::new(Mutex::new(controls)),
             private_sessions: Arc::new(Mutex::new(HashMap::new())),
             started_at: Instant::now(),
+            rules: Arc::new(crate::hooks::RulesStore::new(
+                std::path::Path::new(&config.repo_root).join("local_plugins/private_rules.yaml"),
+            )),
+            router_cfg: Arc::new(crate::router::RouterConfig::load(std::path::Path::new(&config.repo_root))),
+            config,
         }
     }
 
@@ -176,6 +184,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/memory/forget", post(forget_memory_handler))
         .route("/override/end", post(override_end_handler))
         .route("/admin/abort", post(admin_abort_handler))
+        .route("/admin/private-rules", get(private_rules_get_handler).put(private_rules_put_handler))
+        .route("/admin/private-rules/restore", post(private_rules_restore_handler))
         .route("/internal/jobs/delete/{job_id}", delete(delete_noop_handler))
         .with_state(state)
 }
@@ -202,6 +212,126 @@ fn check_auth(headers: &HeaderMap, cfg: &Config) -> Result<(), ApiError> {
         ));
     }
     Ok(())
+}
+
+/// Admin endpoints: `X-Admin-Token` (or `Authorization: Bearer`) must equal
+/// the configured admin token; with no admin token configured, the normal
+/// pairing token is required instead.
+fn check_admin(headers: &HeaderMap, cfg: &Config) -> Result<(), ApiError> {
+    let Some(expected) = cfg.admin_token.as_deref().filter(|t| !t.is_empty()) else {
+        return check_auth(headers, cfg);
+    };
+    let header = headers.get("x-admin-token").and_then(|v| v.to_str().ok()).map(str::trim);
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().strip_prefix("Bearer ").unwrap_or(s.trim()).trim());
+    if header == Some(expected) || bearer == Some(expected) {
+        Ok(())
+    } else {
+        Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "admin token required" }))))
+    }
+}
+
+async fn private_rules_get_handler(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    check_admin(&headers, &state.config)?;
+    let raw = state.rules.raw().map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("Failed reading rules file: {e}") })))
+    })?;
+    let live = state.rules.current();
+    Ok(Json(json!({
+        "ok": true,
+        "yaml": raw,
+        "has_backup": state.rules.has_backup(),
+        "minimum_age": live.min_age,
+        "absolute_minimum_age": crate::hooks::ABSOLUTE_MIN_AGE,
+    })))
+}
+
+async fn private_rules_put_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: String,
+) -> Result<Json<Value>, ApiError> {
+    check_admin(&headers, &state.config)?;
+    let raw_new = match serde_json::from_str::<Value>(&body) {
+        Ok(Value::Object(m)) if m.contains_key("yaml") => m["yaml"].as_str().unwrap_or("").to_string(),
+        _ => body,
+    };
+    state.rules.put(&raw_new).map_err(|e| {
+        (StatusCode::BAD_REQUEST, Json(json!({ "error": e.msg, "line": e.line })))
+    })?;
+    Ok(Json(json!({ "ok": true, "has_backup": state.rules.has_backup(), "reloaded": true })))
+}
+
+async fn private_rules_restore_handler(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    check_admin(&headers, &state.config)?;
+    if !state.rules.has_backup() {
+        return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "No previous backup (.bak) exists" }))));
+    }
+    let raw = state.rules.restore().map_err(|e| {
+        (StatusCode::BAD_REQUEST, Json(json!({ "error": e.msg, "line": e.line })))
+    })?;
+    Ok(Json(json!({ "ok": true, "yaml": raw, "restored": true })))
+}
+
+/// Apply the router's think decision to the outgoing messages.
+fn route_turn(state: &AppState, kind: &str, payload: &ChatPayload, messages: &mut [ChatMessage]) -> crate::router::RouteDecision {
+    use crate::router::{Endpoint, RouteInput, ThinkingMode};
+    let endpoint = match kind {
+        "deep" => Endpoint::Deep,
+        "private" => Endpoint::Private,
+        _ => Endpoint::Chat,
+    };
+    let thinking = state
+        .controls
+        .lock()
+        .map(|c| ThinkingMode::parse(&c.thinking_mode))
+        .unwrap_or(ThinkingMode::Auto);
+    let prompt = payload.prompt_text();
+    let primary = state.active_primary_model();
+    let private_default = state.rules.current().default_unfiltered.clone();
+    let decision = crate::router::route(
+        &state.router_cfg,
+        &RouteInput {
+            endpoint,
+            message: &prompt,
+            source: payload.source.as_deref(),
+            requested_model: payload.model.as_deref(),
+            primary: &primary,
+            private_default: &private_default,
+            models: &state.config.models,
+            thinking_mode: thinking,
+        },
+    );
+    if decision.think {
+        if let Some(last) = messages.iter_mut().rev().find(|m| m.role == "user") {
+            let text = if decision.message.is_empty() { prompt.clone() } else { decision.message.clone() };
+            let text = text.trim_end().trim_end_matches("/think").trim_end().to_string();
+            last.content = Some(format!("{text} /think"));
+        }
+    }
+    decision
+}
+
+/// Private-mode request gate: refuses minors, builds the server-side system
+/// prompt (adult framing always appended) and the capped session history.
+fn private_turn_messages(state: &AppState, payload: &ChatPayload, prompt: &str) -> Result<Vec<ChatMessage>, ApiError> {
+    if let Err(why) = crate::hooks::screen_private_request(prompt, payload.persona.as_ref()) {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "ok": false, "refused": true, "error": why }))));
+    }
+    let rules = state.rules.current();
+    let mut msgs = vec![ChatMessage::system(crate::hooks::private_system_prompt(&rules, payload.persona.as_ref()))];
+    if let Ok(g) = state.private_sessions.lock() {
+        if let Some(sess) = g.get("default") {
+            for (u, r) in crate::hooks::cap_history(&sess.turns, rules.max_turns, rules.max_history_chars) {
+                msgs.push(ChatMessage::user(u));
+                msgs.push(ChatMessage::assistant_text(r));
+            }
+        }
+    }
+    msgs.push(ChatMessage::user(prompt.to_string()));
+    Ok(msgs)
 }
 
 fn parse_last_event_id(
@@ -232,6 +362,34 @@ fn parse_last_event_id(
     best
 }
 
+/// What actually serves inference: native backends (per-model llama-server)
+/// or the legacy OpenAI-compatible URL.
+fn inference_summary(state: &AppState, active_primary: &str) -> Value {
+    match state.llm.backends() {
+        Some(reg) => {
+            let status = reg.status();
+            let active = &status["models"][active_primary];
+            let url = active["port"]
+                .as_u64()
+                .map(|p| Value::String(format!("http://127.0.0.1:{p}")))
+                .unwrap_or(Value::Null);
+            json!({
+                "mode": "native",
+                "active_model": active_primary,
+                "active_backend": active["kind"],
+                "active_backend_url": url,
+                "active_running": active["running"],
+                "models": status["models"],
+            })
+        }
+        None => json!({
+            "mode": "http",
+            "active_model": active_primary,
+            "llama_server_url": state.config.llama_server_url,
+        }),
+    }
+}
+
 async fn health_handler(State(state): State<AppState>) -> Json<Value> {
     let stats = state.db.stats();
     let active_primary = state.active_primary_model();
@@ -242,9 +400,8 @@ async fn health_handler(State(state): State<AppState>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "primary_model": active_primary,
         "models_count": state.config.models.len(),
-        "llama_server_url": state.config.llama_server_url,
         "journal_mode": stats.journal_mode,
-        "inference": state.llm.backends().map(|r| r.status()),
+        "inference": inference_summary(&state, &active_primary),
     }))
 }
 
@@ -989,7 +1146,8 @@ async fn chat_sync_handler(
     }
 
     let thread_id = payload.thread_id();
-    let messages = build_messages_for_turn(&state, &thread_id, &payload, None);
+    let mut messages = build_messages_for_turn(&state, &thread_id, &payload, None);
+    let _route = route_turn(&state, "chat", &payload, &mut messages);
     if !prompt.is_empty() {
         let _ = state.db.append_message(&NewMessage {
             thread_id: thread_id.clone(),
@@ -1250,23 +1408,6 @@ fn resolve_private_model_and_lane(payload: &ChatPayload) -> (String, String) {
     }
 }
 
-fn private_system_prompt(payload: &ChatPayload) -> String {
-    if let Some(ref p) = payload.persona {
-        if let Some(sys) = p.get("system_prompt").and_then(|v| v.as_str()) {
-            if !sys.trim().is_empty() {
-                return sys.to_string();
-            }
-        }
-        let name = p
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Companion");
-        let desc = p.get("description").and_then(|v| v.as_str()).unwrap_or("");
-        return format!("Stay in character as {name}. {desc}").trim().to_string();
-    }
-    "Respond naturally and stay in character.".to_string()
-}
-
 async fn private_models_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1428,17 +1569,7 @@ async fn private_chat_sync_handler(
     };
     payload.message = Some(prompt.clone());
 
-    let sys = private_system_prompt(&payload);
-    let mut msgs = vec![ChatMessage::system(sys)];
-    if let Ok(g) = state.private_sessions.lock() {
-        if let Some(sess) = g.get("default") {
-            for (u, r) in &sess.turns {
-                msgs.push(ChatMessage::user(u.clone()));
-                msgs.push(ChatMessage::assistant_text(r.clone()));
-            }
-        }
-    }
-    msgs.push(ChatMessage::user(prompt.clone()));
+    let msgs = private_turn_messages(&state, &payload, &prompt)?;
 
     let req = ChatCompletionRequest {
         model: model.clone(),
@@ -1452,7 +1583,7 @@ async fn private_chat_sync_handler(
 
     match state.llm.chat(req).await {
         Ok(turn) => {
-            let answer = turn.content.unwrap_or_default();
+            let answer = state.rules.current().sanitize_reply(&turn.content.unwrap_or_default());
             let turn_count = if let Ok(mut g) = state.private_sessions.lock() {
                 let sess = g.entry("default".to_string()).or_default();
                 sess.active = true;
@@ -1502,7 +1633,10 @@ async fn private_chat_stream_handler(
     if payload.thread.is_none() {
         payload.thread = Some(format!("private-{lane}"));
     }
-    let sys = private_system_prompt(&payload);
+    if let Err(why) = crate::hooks::screen_private_request(&payload.prompt_text(), payload.persona.as_ref()) {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "ok": false, "refused": true, "error": why }))));
+    }
+    let sys = crate::hooks::private_system_prompt(&state.rules.current(), payload.persona.as_ref());
     launch_or_resume_stream(
         state,
         headers,
@@ -1579,7 +1713,12 @@ async fn launch_or_resume_stream(
 
     let thread_id = payload.thread_id();
     let persist_db = kind != "private";
-    let messages = build_messages_for_turn(&state, &thread_id, &payload, system_override);
+    let mut messages = if kind == "private" {
+        private_turn_messages(&state, &payload, &prompt)?
+    } else {
+        build_messages_for_turn(&state, &thread_id, &payload, system_override)
+    };
+    let _route = route_turn(&state, kind, &payload, &mut messages);
     if persist_db && !prompt.is_empty() {
         let _ = state.db.append_message(&NewMessage {
             thread_id: thread_id.clone(),
@@ -1706,7 +1845,11 @@ async fn launch_or_resume_stream(
         let _ = forward_handle.await;
 
         match llm_res {
-            Ok(turn) => {
+            Ok(mut turn) => {
+                if kind == "private" {
+                    let clean = worker_state.rules.current().sanitize_reply(&turn.content.clone().unwrap_or_default());
+                    turn.content = Some(clean);
+                }
                 let answer = turn.content.clone().unwrap_or_default();
                 if persist_db {
                     let tc_json = if turn.tool_calls.is_empty() {
@@ -2010,7 +2153,12 @@ async fn override_end_handler(
     })))
 }
 
-async fn admin_abort_handler(State(state): State<AppState>) -> Json<Value> {
+async fn admin_abort_handler(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    check_admin(&headers, &state.config)?;
+    Ok(admin_abort_inner(state))
+}
+
+fn admin_abort_inner(state: AppState) -> Json<Value> {
     state.proc_guard.cleanup_all();
     Json(json!({
         "ok": true,
