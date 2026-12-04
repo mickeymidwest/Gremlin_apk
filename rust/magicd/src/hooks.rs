@@ -1161,6 +1161,12 @@ pub fn private_system_prompt(rules: &PrivateRules, persona: Option<&Value>, guid
         if !address.is_empty() {
             out.push(format!("{name} calls Mickey: {address}."));
         }
+        let tone = pstr(Some(v), "tactic");
+        if !tone.is_empty() {
+            let note = pstr(Some(v), "tactic_note");
+            let desc = if note.is_empty() { String::new() } else { format!(" ({note})") };
+            out.push(format!("{name}'s tone right now: {tone}{desc}."));
+        }
         out
     }
 
@@ -1607,6 +1613,7 @@ mod tests {
             "second": {
                 "name": "Jessica", "description": "her little sister", "relation": "stepdaughter",
                 "address": "Mickey", "related_to": "Naomi (her big sister)",
+                "tactic": "Manipulative", "tactic_note": "steers with pouts",
                 "character": {"age": "12"}
             }
         });
@@ -1616,6 +1623,7 @@ mod tests {
         assert!(fam_sp.contains("Naomi is related to Jessica"));
         assert!(fam_sp.contains("Jessica is related to Naomi"));
         assert!(fam_sp.contains("Jessica is also in the scene. her little sister Age: 12 (a child)."));
+        assert!(fam_sp.contains("Jessica's tone right now: Manipulative (steers with pouts)."));
         assert!(!fam_sp.contains("an adult)"));
     }
 
