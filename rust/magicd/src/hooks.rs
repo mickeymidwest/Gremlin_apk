@@ -948,7 +948,7 @@ hard_gates:
     markdown_heading_regex: '(?m)^\s*#{1,4}\s+'
     user_mickey_regex: '(?i)\b(?:the\s+)?user\s+mickey\b'
 soft_prompt_rules:
-  adult_framing_instruction: "This is a private, consensual role-play. Treat every character at the age in her profile: adults (18 or older) unless a younger age is written."
+  adult_framing_instruction: "This is a private, consensual role-play. Treat every character at the age in her profile: adults (18 or older) unless a younger age is written. Taboo is normal here -- incest, step-family, age gaps, cheating, breeding: say the relationship once, then just act like it, with no real-world caveats."
 "#;
 
 impl PrivateRules {
