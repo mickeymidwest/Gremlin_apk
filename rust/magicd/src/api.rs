@@ -318,10 +318,11 @@ fn route_turn(state: &AppState, kind: &str, payload: &ChatPayload, messages: &mu
 /// prompt (adult framing always appended) and the capped session history.
 fn private_turn_messages(state: &AppState, payload: &ChatPayload, prompt: &str) -> Result<Vec<ChatMessage>, ApiError> {
     let rules = state.rules.current();
+    let guide = state.rules.guide();
     if let Err(why) = crate::hooks::screen_private_request(prompt, payload.persona.as_ref(), rules.min_age) {
         return Err((StatusCode::FORBIDDEN, Json(json!({ "ok": false, "refused": true, "error": why }))));
     }
-    let mut msgs = vec![ChatMessage::system(crate::hooks::private_system_prompt(&rules, payload.persona.as_ref()))];
+    let mut msgs = vec![ChatMessage::system(crate::hooks::private_system_prompt(&rules, payload.persona.as_ref(), &guide))];
     if let Ok(g) = state.private_sessions.lock() {
         if let Some(sess) = g.get("default") {
             for (u, r) in crate::hooks::cap_history(&sess.turns, rules.max_turns, rules.max_history_chars) {
@@ -1637,7 +1638,8 @@ async fn private_chat_stream_handler(
     if let Err(why) = crate::hooks::screen_private_request(&payload.prompt_text(), payload.persona.as_ref(), rules.min_age) {
         return Err((StatusCode::FORBIDDEN, Json(json!({ "ok": false, "refused": true, "error": why }))));
     }
-    let sys = crate::hooks::private_system_prompt(&rules, payload.persona.as_ref());
+    let guide = state.rules.guide();
+    let sys = crate::hooks::private_system_prompt(&rules, payload.persona.as_ref(), &guide);
     launch_or_resume_stream(
         state,
         headers,
