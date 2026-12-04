@@ -138,3 +138,6 @@ rust/hive-runner/target/
 
 # compiled Go gateway binary
 go/magic-gateway/magic-gateway
+
+# compiled Go tool binaries (go/install.sh output)
+go/bin/
