@@ -1253,6 +1253,41 @@ pub fn private_system_prompt(rules: &PrivateRules, persona: Option<&Value>, guid
     if let Some(register) = register_note(pstr(persona, "register")) {
         parts.push(register);
     }
+    let hair_now = match pstr(persona, "hair_state") {
+        "loose" => "loose and falling forward",
+        "tied" => "tied up, coming down",
+        "messy" => "a mess from the pillow and hands",
+        "wet" => "wet, stuck to her neck",
+        "braided" => "braided, fraying",
+        _ => "",
+    };
+    if !hair_now.is_empty() {
+        parts.push(format!("HER HAIR RIGHT NOW: {hair_now}."));
+    }
+    let makeup_now = match pstr(persona, "makeup_state") {
+        "fresh" => "freshly done",
+        "smeared" => "smeared round the eyes and mouth",
+        "gone" => "long gone",
+        _ => "",
+    };
+    if !makeup_now.is_empty() {
+        parts.push(format!("HER MAKEUP: {makeup_now}."));
+    }
+    let undress = pstr(persona, "undress_order");
+    if !undress.is_empty() {
+        parts.push(format!("UNDRESS ORDER: {undress}"));
+    }
+    match pstr(persona, "prose_style") {
+        "terse" => parts.push("PROSE: terse and clipped -- short sentences, gaps, let silence do work.".to_string()),
+        "lush" => parts.push("PROSE: rich and sensory -- slow sentences, texture, heat, taste.".to_string()),
+        _ => {}
+    }
+    if pstr(persona, "pov") == "him" {
+        parts.push("POV: told from Mickey's side -- \"I\" is Mickey, she is \"you\"; still show her body and reactions from the outside.".to_string());
+    }
+    if persona.and_then(|p| p.get("dialogue_only")).and_then(Value::as_bool).unwrap_or(false) {
+        parts.push("DIALOGUE FORWARD: mostly speech, minimal stage direction -- what she says and how it lands.".to_string());
+    }
     if let Some(risk) = slider(persona, "risk") {
         if risk != 50 {
             let band = if risk >= 80 {
@@ -1406,6 +1441,9 @@ pub fn pace_stage(persona: Option<&Value>, turns: usize) -> String {
             }
         }
     };
+    if pace == Some(33) && (1..=4).contains(&turns) && turns % 2 == 1 {
+        stage.push_str("\n\n[DIRECTOR: let her stall -- she starts to answer, stops, does something small with her hands instead, then comes back to it.]");
+    }
     if let Some(nm) = near_miss {
         stage.push_str(nm);
     }
@@ -1613,7 +1651,7 @@ mod tests {
 
     fn rules_yaml(min_age: u32, framing: &str) -> String {
         format!(
-            "hard_gates:\n  session: {{idle_seconds: 7200, max_turns: 3, max_history_chars: 600}}\n  models: {{default_unfiltered: m}}\n  age_floor: {{minimum_age: {min_age}, max_age: 55, country_minimums: {{japan: 20}}}}\n  sanitizer:\n    bot_closers_regex: '(?is)\\s+Would you like me to continue\\??\\s*$'\n    ooc_and_markdown_regex: '(?is)\\s+\\(ooc[^)]*\\)$'\n    cjk_glitch_regex: '[\\x{{3000}}-\\x{{9fff}}]{{2,}}'\n    markdown_bold_regex: '\\*\\*([^*\\n]+)\\*\\*'\n    markdown_heading_regex: '(?m)^\\s*#{{1,4}}\\s+'\n    user_mickey_regex: '(?i)\\buser\\s+mickey\\b'\n    slop_word_subs: {{smirked: grinned, murmur: whisper}}\n    phrase_subs:\n      - {{pattern: '(?i)\\blow (chuckle)\\b', replacement: 'quiet \\1'}}\n      - {{pattern: '(?i),?\\s*\\bjust sayin(?:g\\b|'')([.!?])', replacement: '\\1'}}\n      - {{pattern: '(?i)\\s*,?\\s*\\bjust sayin(?:g\\b|'')\\s*,?\\s*', replacement: ' '}}\nsoft_prompt_rules:\n  adult_framing_instruction: \"{framing}\"\n  writing_quality_lock: \"Write well.\"\n"
+            "hard_gates:\n  session: {{idle_seconds: 7200, max_turns: 3, max_history_chars: 600}}\n  models: {{default_unfiltered: m}}\n  age_floor: {{minimum_age: {min_age}, max_age: 55, country_minimums: {{japan: 20}}}}\n  sanitizer:\n    bot_closers_regex: '(?is)\\s+Would you like me to continue\\??\\s*$'\n    ooc_and_markdown_regex: '(?is)\\s+\\(ooc[^)]*\\)$'\n    cjk_glitch_regex: '[\\x{{3000}}-\\x{{9fff}}]{{2,}}'\n    markdown_bold_regex: '\\*\\*([^*\\n]+)\\*\\*'\n    markdown_heading_regex: '(?m)^\\s*#{{1,4}}\\s+'\n    user_mickey_regex: '(?i)\\buser\\s+mickey\\b'\n    slop_word_subs: {{smirked: grinned, murmur: whisper}}\n    phrase_subs:\n      - {{pattern: '(?i)\\blow (chuckle)\\b', replacement: 'quiet \\1'}}\n      - {{pattern: '(?i),?\\s*\\bjust sayin(?:g\\b|'')([.!?])', replacement: '\\1'}}\n      - {{pattern: '(?i)\\s*,?\\s*\\bjust sayin(?:g\\b|'')\\s*,?\\s*', replacement: ' '}}\n      - {{pattern: '(?i)^\\s*(?:in this scene|technically)\\b[,:.!]?\\s*', replacement: ''}}\nsoft_prompt_rules:\n  adult_framing_instruction: \"{framing}\"\n  writing_quality_lock: \"Write well.\"\n"
         )
     }
 
@@ -1757,6 +1795,19 @@ mod tests {
         assert!(tsp.contains("MOTHER PRESENT"));
         assert!(pace_stage(Some(&tense), 2).contains("INTERRUPTION"));
         assert!(!pace_stage(Some(&tense), 1).contains("INTERRUPTION"));
+
+        // Look-state, undress order, prose register, POV and dialogue mode.
+        let styled = serde_json::json!({
+            "name": "Wynter", "age": "13", "hair_state": "messy", "makeup_state": "smeared",
+            "undress_order": "shirt first, then shorts", "prose_style": "terse", "pov": "him", "dialogue_only": true
+        });
+        let styled_sp = private_system_prompt(&r, Some(&styled), "");
+        assert!(styled_sp.contains("HER HAIR RIGHT NOW: a mess"));
+        assert!(styled_sp.contains("HER MAKEUP: smeared"));
+        assert!(styled_sp.contains("UNDRESS ORDER: shirt first"));
+        assert!(styled_sp.contains("PROSE: terse"));
+        assert!(styled_sp.contains("POV: told from Mickey"));
+        assert!(styled_sp.contains("DIALOGUE FORWARD"));
     }
 
     #[test]
@@ -1767,6 +1818,8 @@ mod tests {
         assert_eq!(r.sanitize_reply("She is warm, just saying."), "She is warm.");
         assert_eq!(r.sanitize_reply("Just saying, she is warm."), "she is warm.");
         assert_eq!(r.sanitize_reply("Just sayin' she is warm!"), "she is warm!");
+        assert_eq!(r.sanitize_reply("In this scene, she is warm."), "she is warm.");
+        assert_eq!(r.sanitize_reply("Technically, she is warm."), "she is warm.");
         let turns: Vec<(String, String)> = (0..6).map(|i| (format!("u{i}"), "a".repeat(250))).collect();
         let kept = cap_history(&turns, r.max_turns, r.max_history_chars);
         assert_eq!(kept.len(), 2);
