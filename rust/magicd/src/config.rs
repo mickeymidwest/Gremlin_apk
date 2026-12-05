@@ -680,6 +680,18 @@ impl Config {
             }
         }
 
+        // Register the opt-in Venice coding head when a key exists.
+        let root = Path::new(&cfg.repo_root);
+        if crate::providers::configured(root) {
+            cfg.models.push(ModelEntry {
+                name: crate::providers::HEAD.into(),
+                kind: "api_cloud".into(),
+                display_name: "Venice AI coder (cloud)".into(),
+                model_id: Some(crate::providers::model(root)),
+                ..ModelEntry::default()
+            });
+        }
+
         cfg
     }
 

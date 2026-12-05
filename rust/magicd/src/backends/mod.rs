@@ -145,6 +145,10 @@ impl BackendRegistry {
                     info!(model = %entry.name, port = be.port(), gpu = be.is_gpu(), "registered native llama-server backend");
                     reg.insert(be);
                 }
+                "api_cloud" if entry.name == "venice-coder" => {
+                    let key = crate::providers::raw_key(std::path::Path::new(&cfg.repo_root));
+                    reg.insert(Arc::new(remote::OpenAiRemoteBackend::venice(entry, key)));
+                }
                 "gemini" => {
                     reg.insert(Arc::new(remote::OpenAiRemoteBackend::gemini(entry)));
                     info!(model = %entry.name, "registered Gemini OpenAI-compatible backend");

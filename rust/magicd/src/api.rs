@@ -182,6 +182,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/zoids/start", post(battles_start_handler))
         .route("/battles/stop", post(battles_stop_handler))
         .route("/zoids/stop", post(battles_stop_handler))
+        .route("/providers/keys", get(providers_keys_handler))
+        .route("/providers/keys/{provider}", post(provider_key_set_handler).delete(provider_key_clear_handler))
+        .route("/providers/keys/{provider}/test", post(provider_key_test_handler))
+        .route("/providers/coding-config", post(coding_config_handler))
         .route("/skills", get(skills_list_handler))
         .route("/profile", get(get_profile_handler).put(put_profile_handler))
         .route("/memory", get(list_memory_handler))
@@ -403,7 +407,9 @@ fn inference_summary(state: &AppState, active_primary: &str) -> Value {
 async fn health_handler(State(state): State<AppState>) -> Json<Value> {
     let stats = state.db.stats();
     let active_primary = state.active_primary_model();
+    let registered: Vec<String> = state.config.models.iter().map(|m| m.name.clone()).collect();
     Json(json!({
+        "registered_models": registered,
         "ok": true,
         "healthy": true,
         "daemon": "magicd",
@@ -516,7 +522,7 @@ fn build_controls_snapshot(state: &AppState) -> Value {
         .filter(|m| {
             m.name != PRIVATE_GPU_MODEL
                 && m.name != PRIVATE_CPU_MODEL
-                && (m.kind == "local_gguf" || m.kind == "gemini")
+                && (m.kind == "local_gguf" || m.kind == "gemini" || m.kind == "api_cloud")
         })
         .map(|m| {
             json!({
@@ -2595,6 +2601,87 @@ async fn battles_stop_handler(
 ) -> Result<Json<Value>, ApiError> {
     check_auth(&headers, &state.config)?;
     Ok(Json(state.battles.stop()))
+}
+
+fn root_of(state: &AppState) -> std::path::PathBuf {
+    std::path::PathBuf::from(&state.config.repo_root)
+}
+
+fn with_ok(mut v: Value) -> Value {
+    if let Some(o) = v.as_object_mut() {
+        o.insert("ok".into(), json!(true));
+    }
+    v
+}
+
+fn known_provider(name: &str) -> bool {
+    name.eq_ignore_ascii_case("venice")
+}
+
+async fn providers_keys_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    Ok(Json(with_ok(crate::providers::snapshot(&root_of(&state)))))
+}
+
+async fn provider_key_set_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    if !known_provider(&provider) {
+        return Err((StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("unknown provider {provider:?}") }))));
+    }
+    crate::providers::save(
+        &root_of(&state),
+        body.get("api_key").and_then(Value::as_str),
+        body.get("model").and_then(Value::as_str),
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
+    Ok(Json(with_ok(crate::providers::snapshot(&root_of(&state)))))
+}
+
+async fn provider_key_clear_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    if !known_provider(&provider) {
+        return Err((StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("unknown provider {provider:?}") }))));
+    }
+    crate::providers::clear(&root_of(&state))
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
+    Ok(Json(with_ok(crate::providers::snapshot(&root_of(&state)))))
+}
+
+async fn provider_key_test_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    if !known_provider(&provider) {
+        return Err((StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("unknown provider {provider:?}") }))));
+    }
+    let result = crate::providers::test_key(&root_of(&state), body.get("api_key").and_then(Value::as_str)).await;
+    Ok(Json(result))
+}
+
+async fn coding_config_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    crate::providers::set_config(&root_of(&state), body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
+    Ok(Json(with_ok(crate::providers::snapshot(&root_of(&state)))))
 }
 
 async fn skills_list_handler(

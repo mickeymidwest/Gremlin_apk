@@ -30,6 +30,16 @@ impl OpenAiRemoteBackend {
         }
     }
 
+    pub fn venice(entry: &ModelEntry, key: String) -> Self {
+        Self {
+            name: entry.name.clone(),
+            model_id: entry.model_id.clone().unwrap_or_else(|| "deepseek-v4-1-flash-1017-uncensored".into()),
+            base_url: "https://api.venice.ai/api/v1".into(),
+            endpoint_path: "/chat/completions".into(),
+            api_key_env: key,
+        }
+    }
+
     fn client(&self) -> Result<LlamaClient, String> {
         let key = std::env::var(&self.api_key_env).unwrap_or_default();
         if key.trim().is_empty() {
