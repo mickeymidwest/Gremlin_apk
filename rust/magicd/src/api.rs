@@ -143,7 +143,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/chat/stream", post(chat_stream_handler))
         .route("/deep", post(chat_sync_handler))
         .route("/deep/stream", post(deep_stream_handler))
+        .route("/build", post(build_stream_handler))
         .route("/build/stream", post(build_stream_handler))
+        .route("/hive", post(build_stream_handler))
         .route("/hive/stream", post(build_stream_handler))
         .route("/jobs/{job_id}", get(get_job_handler))
         .route(
