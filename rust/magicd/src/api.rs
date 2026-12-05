@@ -57,6 +57,8 @@ pub struct AppState {
     pub rules: Arc<crate::hooks::RulesStore>,
     /// Router thresholds from `config/guardrails.yaml`.
     pub router_cfg: Arc<crate::router::RouterConfig>,
+    /// On-demand Zoid Battles (native worktree contenders).
+    pub battles: Arc<crate::battles::BattleManager>,
 }
 
 impl AppState {
@@ -96,6 +98,7 @@ impl AppState {
                 std::path::Path::new(&config.repo_root).join("local_plugins/private_rules.yaml"),
             )),
             router_cfg: Arc::new(crate::router::RouterConfig::load(std::path::Path::new(&config.repo_root))),
+            battles: Arc::new(crate::battles::BattleManager::new(std::path::PathBuf::from(&config.repo_root))),
             config,
         }
     }
@@ -172,6 +175,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/private/open", post(private_chat_sync_handler))
         .route("/private/chat/stream", post(private_chat_stream_handler))
         .route("/private/open/stream", post(private_chat_stream_handler))
+        .route("/private/continue", post(private_continue_handler))
+        .route("/private/continue/stream", post(private_continue_handler))
+        .route("/private/reroll", post(private_reroll_handler))
+        .route("/private/reroll/stream", post(private_reroll_handler))
         .route("/private/end", post(private_end_handler))
         .route("/private/abort", post(private_abort_handler))
         // Auxiliary Android app endpoints
@@ -180,6 +187,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/approvals/pending", get(approvals_pending_handler))
         .route("/battles/status", get(battles_status_handler))
         .route("/zoids/status", get(battles_status_handler))
+        .route("/battles/start", post(battles_start_handler))
+        .route("/zoids/start", post(battles_start_handler))
+        .route("/battles/stop", post(battles_stop_handler))
+        .route("/zoids/stop", post(battles_stop_handler))
         .route("/skills", get(skills_list_handler))
         .route("/profile", get(get_profile_handler).put(put_profile_handler))
         .route("/memory", get(list_memory_handler))
@@ -1938,6 +1949,40 @@ async fn private_chat_sync_handler(
     }
 }
 
+/// Continue with no new input: keep the scene moving in character.
+async fn private_continue_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(mut payload): Json<ChatPayload>,
+) -> Result<Response, ApiError> {
+    payload.message = Some(
+        "Continue the scene in character -- your own next beat, do not repeat your last reply.".to_string(),
+    );
+    private_chat_stream_handler(State(state), headers, Query(query), Json(payload)).await
+}
+
+/// Regenerate the last reply, replacing it. Optional `message` overrides it.
+async fn private_reroll_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(mut payload): Json<ChatPayload>,
+) -> Result<Response, ApiError> {
+    let mut prompt = payload.message.clone().filter(|m| !m.trim().is_empty());
+    if let Ok(mut g) = state.private_sessions.lock() {
+        if let Some(sess) = g.get_mut("default") {
+            if let Some((user, _)) = sess.turns.pop() {
+                if prompt.is_none() {
+                    prompt = Some(user);
+                }
+            }
+        }
+    }
+    payload.message = prompt.or(Some("Continue the scene.".to_string()));
+    private_chat_stream_handler(State(state), headers, Query(query), Json(payload)).await
+}
+
 async fn private_chat_stream_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2445,20 +2490,43 @@ async fn battles_status_handler(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     check_auth(&headers, &state.config)?;
-    Ok(Json(json!({
-        "ok": true,
-        "paused": false,
-        "mode": "scheduled",
-        "paused_until": Value::Null,
-        "reason": "",
-        "last_digest": "",
-        "bouts_attempted": 0,
-        "bouts_passed": 0,
-        "pass_rate": Value::Null,
-        "first_try_passes": 0,
-        "repaired_passes": 0,
-        "verified_exemplars": 0,
-    })))
+    let mut payload = state.battles.status();
+    if let Some(obj) = payload.as_object_mut() {
+        let passed = obj.get("passed").and_then(Value::as_u64).unwrap_or(0);
+        let failed = obj.get("failed").and_then(Value::as_u64).unwrap_or(0);
+        obj.insert("bouts_attempted".into(), json!(passed + failed));
+        obj.insert("bouts_passed".into(), json!(passed));
+        obj.insert("pass_rate".into(), if passed + failed == 0 { Value::Null } else { json!(passed as f64 / (passed + failed) as f64) });
+        obj.insert("mode".into(), json!("manual"));
+        obj.insert("paused".into(), json!(false));
+    }
+    Ok(Json(payload))
+}
+
+async fn battles_start_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let spec = body.get("spec").and_then(Value::as_str).unwrap_or("").to_string();
+    let models: Vec<String> = body
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_else(|| vec![state.active_primary_model()]);
+    state.battles.start(state.clone(), spec, models).map(Json).map_err(|e| {
+        let code = if e.contains("already running") { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+        (code, Json(json!({ "ok": false, "error": e })))
+    })
+}
+
+async fn battles_stop_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    Ok(Json(state.battles.stop()))
 }
 
 async fn skills_list_handler(

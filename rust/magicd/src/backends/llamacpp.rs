@@ -284,6 +284,9 @@ impl LlamaCppBackend {
         if v.get("running").and_then(Value::as_bool) != Some(true) {
             return Ok(());
         }
+        if v.get("native").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
+        }
         let alive = match v.get("pid").and_then(Value::as_i64) {
             Some(pid) if pid > 0 => unsafe { libc::kill(pid as i32, 0) == 0 },
             _ => true,
