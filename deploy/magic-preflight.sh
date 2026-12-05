@@ -66,11 +66,41 @@ if [ ! -x "$MAGICD_BIN" ]; then
     exec "$ROOT/venv/bin/python" "$ROOT/main.py" serve "$PORT" "${PASSTHROUGH_ARGS[@]}"
 fi
 
+mkdir -p "$ROOT/data/plugins"
+
+PRIVATE_BIN="$ROOT/local_plugins/private-plugin/target/release/magic-private-plugin"
+ZERODAY_BIN="$ROOT/local_plugins/zeroday-plugin/target/release/magic-zeroday-plugin"
+PLUGIN_PIDS=()
+cleanup_plugins() {
+    for pid in "${PLUGIN_PIDS[@]:-}"; do kill "$pid" 2>/dev/null; done
+}
+start_plugin() {
+    local bin="$1" name="$2"
+    [ -x "$bin" ] || return 0
+    MAGIC_ROOT="$ROOT" "$bin" >>"$ROOT/data/plugins/$name.log" 2>&1 &
+    PLUGIN_PIDS+=("$!")
+    echo "[preflight] started $name plugin (pid $!)"
+}
+start_plugin "$PRIVATE_BIN" private
+start_plugin "$ZERODAY_BIN" zeroday
+
 echo "[preflight] launching native Rust daemon: $MAGICD_BIN on ${HOST}:${PORT} (inference: ${MAGICD_INFERENCE:-native})"
-exec "$MAGICD_BIN" \
+"$MAGICD_BIN" \
     --host "$HOST" \
     --port "$PORT" \
     --models-yaml "$ROOT/config/models.yaml" \
     --manage-inference \
     --inference "${MAGICD_INFERENCE:-native}" \
-    "${PASSTHROUGH_ARGS[@]}"
+    "${PASSTHROUGH_ARGS[@]}" &
+MAGICD_PID=$!
+
+on_signal() {
+    kill "$MAGICD_PID" 2>/dev/null
+    cleanup_plugins
+}
+trap on_signal INT TERM
+
+wait "$MAGICD_PID"
+RC=$?
+cleanup_plugins
+exit "$RC"

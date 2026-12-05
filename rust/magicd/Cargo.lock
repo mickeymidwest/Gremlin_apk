@@ -817,6 +817,9 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "ignore",
  "libc",
  "regex",

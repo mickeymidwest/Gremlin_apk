@@ -7,6 +7,9 @@ description = "Native Rust daemon for Magic: HTTP/SSE server, 5-stage Hive Engin
 [dependencies]
 axum = "0.8"
 hex = "0.4"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", features = ["http1", "client"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 ignore = "0.4"
 libc = "0.2"
 regex = "1"

@@ -29,6 +29,54 @@ fn unique_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
+struct PluginGuard {
+    child: Option<std::process::Child>,
+    root: PathBuf,
+}
+
+impl Drop for PluginGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if !self.root.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+/// Spawn the local private plugin against a temp root so the proxy has a peer.
+/// Returns a guard with `child = None` when the plugin has not been built.
+fn start_private_plugin(magicd_url: &str, root: &Path) -> PluginGuard {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let bin = repo.join("local_plugins/private-plugin/target/release/magic-private-plugin");
+    if !bin.is_file() {
+        return PluginGuard { child: None, root: PathBuf::new() };
+    }
+    let root = root.to_path_buf();
+    let _ = fs::create_dir_all(root.join("local_plugins"));
+    for f in ["private_rules.yaml", "private_prose_guide.md"] {
+        let src = repo.join("local_plugins").join(f);
+        if let Ok(text) = fs::read_to_string(&src) {
+            let _ = fs::write(root.join("local_plugins").join(f), text);
+        }
+    }
+    let child = StdCommand::new(&bin)
+        .env("MAGIC_ROOT", &root)
+        .env("MAGICD_URL", magicd_url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok();
+    let sock = root.join("data/plugins/private.sock");
+    for _ in 0..100 {
+        if sock.exists() { break; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    PluginGuard { child, root }
+}
+
 async fn spawn_router(router: Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -84,6 +132,7 @@ async fn test_health_status_models_roster_and_sqlite_wal() {
     cfg.db_path = db_path_str;
     cfg.builds_dir = builds_dir.to_string_lossy().to_string();
     cfg.auth_token = Some("secret-token-123".to_string());
+    cfg.repo_root = dir.to_string_lossy().to_string();
 
     let state = AppState::new(cfg, db);
     assert_eq!(state.broker.keepalive_duration(), Duration::from_secs(10));
@@ -136,6 +185,7 @@ async fn test_health_status_models_roster_and_sqlite_wal() {
         .unwrap();
     assert_eq!(models_json["models"].as_array().unwrap().len(), 4);
 
+    let plugin = start_private_plugin(&base_url, &dir);
     let priv_models: Value = client
         .get(format!("{base_url}/private/models"))
         .bearer_auth("secret-token-123")
@@ -145,8 +195,12 @@ async fn test_health_status_models_roster_and_sqlite_wal() {
         .json()
         .await
         .unwrap();
-    assert_eq!(priv_models["default"], "gemma4-26b-a4b-uncensored");
-    assert_eq!(priv_models["cpu_model"], "llama-3.1-8b-abliterated");
+    if plugin.child.is_some() {
+        assert_eq!(priv_models["default"], "gemma4-26b-a4b-uncensored");
+        assert_eq!(priv_models["cpu_model"], "llama-3.1-8b-abliterated");
+    } else {
+        assert_eq!(priv_models["error"], "plugin offline");
+    }
 
     let builds_json: Value = client
         .get(format!("{base_url}/builds"))
@@ -580,11 +634,12 @@ async fn test_mock_llama_server_streaming_tool_calls_and_private_gpu_cpu_routing
 
     let dir = unique_temp_dir("mock_llama");
     let db = Db::open(&dir.join("magicd.sqlite3").to_string_lossy()).expect("open db");
-    let cfg = Config {
+    let mut cfg = Config {
         llama_server_url: llama_url,
         db_path: dir.join("magicd.sqlite3").to_string_lossy().to_string(),
         ..Config::default()
     };
+    cfg.repo_root = dir.to_string_lossy().to_string();
     let magicd_url = spawn_router(build_router(AppState::new(cfg, db))).await;
     let http = reqwest::Client::new();
 
@@ -603,6 +658,8 @@ async fn test_mock_llama_server_streaming_tool_calls_and_private_gpu_cpu_routing
     let sse_body = sse_resp.text().await.unwrap();
     assert!(sse_body.contains("Checked src/main.rs cleanly."));
 
+    let plugin = start_private_plugin(&magicd_url, &dir);
+    if plugin.child.is_some() {
     // Private Mode GPU default -> gemma4-26b-a4b-uncensored
     let priv_gpu: Value = http
         .post(format!("{magicd_url}/private/chat"))
@@ -613,7 +670,7 @@ async fn test_mock_llama_server_streaming_tool_calls_and_private_gpu_cpu_routing
         .json()
         .await
         .unwrap();
-    assert_eq!(priv_gpu["ok"], true);
+    assert_eq!(priv_gpu["ok"], true, "{priv_gpu}");
     assert_eq!(priv_gpu["lane"], "gpu");
     assert_eq!(priv_gpu["active_model"], "gemma4-26b-a4b-uncensored");
 
@@ -630,6 +687,7 @@ async fn test_mock_llama_server_streaming_tool_calls_and_private_gpu_cpu_routing
     assert_eq!(priv_cpu["ok"], true);
     assert_eq!(priv_cpu["lane"], "cpu");
     assert_eq!(priv_cpu["active_model"], "llama-3.1-8b-abliterated");
+    }
 
     // Verify wire payload sent to llama-server preserved `"content": null` and `"tool_call_id": "call_gemma_42"`
     let captured = mock_state.captured_requests.lock().unwrap();

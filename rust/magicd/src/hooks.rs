@@ -784,6 +784,7 @@ pub struct PrivateRules {
     pub max_turns: usize,
     pub max_history_chars: usize,
     pub default_unfiltered: String,
+    pub unfiltered_roster: Vec<(String, String)>,
     pub min_age: u32,
     pub max_age: u32,
     pub country_minimums: BTreeMap<String, u32>,
@@ -907,11 +908,26 @@ pub fn parse_rules(raw: &str) -> Result<PrivateRules, RulesError> {
         }
     }
 
+    let roster_list: Vec<(String, String)> = models
+        .get("unfiltered_roster")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|i| {
+                    let id = i.get("id").and_then(Value::as_str)?.to_string();
+                    let label = i.get("label").and_then(Value::as_str).unwrap_or("").to_string();
+                    Some((id, label))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     Ok(PrivateRules {
         idle_seconds: int(&sess, "idle_seconds", "hard_gates.session.idle_seconds", 60)? as u64,
         max_turns: int(&sess, "max_turns", "hard_gates.session.max_turns", 1)? as usize,
         max_history_chars: int(&sess, "max_history_chars", "hard_gates.session.max_history_chars", 500)? as usize,
         default_unfiltered: text(&models, "default_unfiltered", "hard_gates.models.default_unfiltered")?,
+        unfiltered_roster: roster_list,
         min_age,
         max_age,
         country_minimums,

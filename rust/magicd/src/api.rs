@@ -11,7 +11,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
-use axum::routing::{delete, get, post};
+use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -161,26 +161,15 @@ pub fn build_router(state: AppState) -> Router {
             "/builds/{name}",
             get(download_build_handler).delete(delete_build_handler),
         )
-        // Private Mode GPU (`gemma4-26b-a4b-uncensored`) & CPU (`llama-3.1-8b-abliterated`) routing
-        .route("/private/models", get(private_models_handler))
-        .route("/private/status", get(private_status_handler))
-        .route("/private/describe", post(describe_image_handler))
-        .route("/private/recap", post(private_recap_handler))
-        .route("/private/history", get(private_history_handler))
-        .route(
-            "/private/config",
-            get(private_config_get_handler).post(private_config_post_handler),
-        )
-        .route("/private/chat", post(private_chat_sync_handler))
-        .route("/private/open", post(private_chat_sync_handler))
-        .route("/private/chat/stream", post(private_chat_stream_handler))
-        .route("/private/open/stream", post(private_chat_stream_handler))
-        .route("/private/continue", post(private_continue_handler))
-        .route("/private/continue/stream", post(private_continue_handler))
-        .route("/private/reroll", post(private_reroll_handler))
-        .route("/private/reroll/stream", post(private_reroll_handler))
-        .route("/private/end", post(private_end_handler))
-        .route("/private/abort", post(private_abort_handler))
+        // Every /private/* request is forwarded verbatim to the local plugin
+        // over its Unix socket. The daemon keeps zero private-mode logic.
+        .route("/private/{*path}", any(private_proxy_handler))
+        .route("/admin/private-rules", any(private_proxy_handler))
+        .route("/admin/private-rules/{*path}", any(private_proxy_handler))
+        .route("/zeroday/{*path}", any(zeroday_proxy_handler))
+        // Vision helper stays here (it is just an image call) and is also
+        // aliased outside /private so the plugin can reach it without looping.
+        .route("/describe", post(describe_image_handler))
         // Auxiliary Android app endpoints
         .route("/command", post(command_handler))
         .route("/netsec/summary", get(netsec_summary_handler))
@@ -197,8 +186,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/memory/forget", post(forget_memory_handler))
         .route("/override/end", post(override_end_handler))
         .route("/admin/abort", post(admin_abort_handler))
-        .route("/admin/private-rules", get(private_rules_get_handler).put(private_rules_put_handler))
-        .route("/admin/private-rules/restore", post(private_rules_restore_handler))
         .route("/internal/jobs/delete/{job_id}", delete(delete_noop_handler))
         .with_state(state)
 }
@@ -1747,6 +1734,85 @@ async fn describe_image_handler(
         .trim();
     let fields = serde_json::from_str::<Value>(json_slice).unwrap_or_else(|_| json!({ "looks": raw }));
     Ok(Json(json!({ "ok": true, "fields": fields, "raw": raw })))
+}
+
+const PRIVATE_SOCK: &str = "data/plugins/private.sock";
+const ZERODAY_SOCK: &str = "data/plugins/zeroday.sock";
+
+/// Stream any request to a local plugin over its Unix socket. Responses are
+/// piped unbuffered so SSE stays live; 503 with JSON when the socket is down.
+async fn proxy_to_plugin(
+    repo_root: &str,
+    sock_rel: &str,
+    req: axum::extract::Request,
+) -> Result<Response, ApiError> {
+    use http_body_util::BodyExt;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::UnixStream;
+
+    let sock = format!("{}/{}", repo_root.trim_end_matches('/'), sock_rel);
+    let stream = UnixStream::connect(&sock).await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "plugin offline", "socket": sock_rel })),
+        )
+    })?;
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let (parts, body) = req.into_parts();
+    let bytes = axum::body::to_bytes(body, 32 * 1024 * 1024)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))))?;
+
+    let uri = parts
+        .uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/")
+        .to_string();
+    let mut upstream = hyper::Request::builder().method(parts.method).uri(uri);
+    for (k, v) in parts.headers.iter() {
+        if k == "host" || k == "content-length" || k == "connection" {
+            continue;
+        }
+        upstream = upstream.header(k, v);
+    }
+    let upstream = upstream
+        .body(axum::body::Body::from(bytes))
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))))?;
+
+    let resp = sender
+        .send_request(upstream)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string() }))))?;
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let stream = resp.into_body().into_data_stream();
+    let body = axum::body::Body::from_stream(stream);
+    let mut out = Response::new(body);
+    *out.status_mut() = status;
+    *out.headers_mut() = headers;
+    Ok(out)
+}
+
+async fn private_proxy_handler(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+) -> Result<Response, ApiError> {
+    proxy_to_plugin(&state.config.repo_root, PRIVATE_SOCK, req).await
+}
+
+async fn zeroday_proxy_handler(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+) -> Result<Response, ApiError> {
+    proxy_to_plugin(&state.config.repo_root, ZERODAY_SOCK, req).await
 }
 
 async fn private_status_handler(
