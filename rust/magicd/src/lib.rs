@@ -16,3 +16,4 @@ pub mod sandbox;
 pub mod shutdown;
 pub mod sse;
 pub mod tools;
+pub mod web_lookup;

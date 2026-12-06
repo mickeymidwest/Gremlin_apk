@@ -236,6 +236,102 @@ fn sanitize_job_slug(job_id: &str) -> String {
 
 /// Create an isolated git worktree under `<repo_root>/.magic/worktrees/<job_id>` and register
 /// it with `ProcessGuard` so `SIGTERM` shutdown cleans up in-flight worktrees automatically.
+/// Subject of the root commit magicd writes into a repo it initialised itself.
+/// A repo whose root commit carries it is "magicd-owned": a passing Hive build
+/// may fast-forward its default branch (see [`promote_greenfield`]).
+pub const GREENFIELD_COMMIT_MSG: &str = "magicd: greenfield scaffold";
+
+const GREENFIELD_GITIGNORE: &str = ".magic/\nbin/\nobj/\ntarget/\n__pycache__/\n.venv/\nTestResults/\n.vs/\n*.user\n";
+
+async fn git_out(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=magicd", "-c", "user.email=magicd@localhost", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| format!("git {} spawn failed: {e}", args.join(" ")))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// True when `dir`'s repo was initialised by magicd ([`GREENFIELD_COMMIT_MSG`] root commit).
+pub fn is_magicd_greenfield_repo(dir: &Path) -> bool {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["log", "--format=%s", "--max-parents=0", "HEAD"])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|l| l.trim() == GREENFIELD_COMMIT_MSG),
+        _ => false,
+    }
+}
+
+/// Make `target` a standalone git repo the Hive can branch from.
+///
+/// If `target` is already the top level of a repo it is left alone (`Ok(false)`).
+/// Otherwise (missing dir, plain dir, or a dir nested inside some other repo) a
+/// fresh repo is initialised on `main` with a `.gitignore` for build outputs and
+/// `.magic/`, plus an initial commit so `git worktree add ... HEAD` works.
+pub async fn ensure_target_repo(target: &Path) -> Result<bool, String> {
+    fs::create_dir_all(target)
+        .map_err(|e| format!("cannot create target repo dir '{}': {e}", target.display()))?;
+    let canon = fs::canonicalize(target)
+        .map_err(|e| format!("invalid target repo '{}': {e}", target.display()))?;
+    if let Ok(top) = git_out(&canon, &["rev-parse", "--show-toplevel"]).await {
+        if fs::canonicalize(&top).ok().as_deref() == Some(canon.as_path()) {
+            return Ok(false);
+        }
+    }
+    git_out(&canon, &["init", "-q", "-b", "main"]).await?;
+    let gi = canon.join(".gitignore");
+    if !gi.exists() {
+        fs::write(&gi, GREENFIELD_GITIGNORE)
+            .map_err(|e| format!("cannot write '{}': {e}", gi.display()))?;
+    }
+    git_out(&canon, &["add", "-A"]).await?;
+    git_out(&canon, &["commit", "-q", "--allow-empty", "-m", GREENFIELD_COMMIT_MSG]).await?;
+    Ok(true)
+}
+
+/// After a passing Hive build in a magicd-owned greenfield repo: commit the
+/// worktree on its `hive/*` branch and fast-forward the repo's checked-out
+/// branch to it, so the files land at the target path. Never touches a repo
+/// magicd did not create, and never merges into a dirty checkout.
+pub async fn promote_greenfield(
+    repo_root: &Path,
+    worktree_path: &Path,
+    branch: &str,
+    summary: &str,
+) -> Result<String, String> {
+    if !is_magicd_greenfield_repo(repo_root) {
+        return Err("not a magicd greenfield repo; left on branch".to_string());
+    }
+    git_out(worktree_path, &["add", "-A"]).await?;
+    let first_line = summary.lines().next().unwrap_or("").trim();
+    let msg = format!("hive: {}", if first_line.is_empty() { "verified build" } else { first_line });
+    git_out(worktree_path, &["commit", "-q", "--allow-empty", "-m", &msg]).await?;
+    let dirty = git_out(repo_root, &["status", "--porcelain"]).await?;
+    if !dirty.is_empty() {
+        return Err(format!(
+            "target checkout has local changes; verified build left on branch {branch}"
+        ));
+    }
+    git_out(repo_root, &["merge", "-q", "--ff-only", branch]).await?;
+    git_out(repo_root, &["rev-parse", "--short", "HEAD"]).await
+}
+
 pub async fn create_worktree(
     repo_root: &Path,
     job_id: &str,

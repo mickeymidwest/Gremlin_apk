@@ -1425,23 +1425,35 @@ async fn launch_or_resume_hive_stream(
             )
         })?;
 
-    let repo_root = payload
-        .repo_root
-        .as_deref()
-        .unwrap_or(&state.config.repo_root);
+    // Target repo: an explicit `repo_root` wins (a missing one is created as a
+    // standalone greenfield repo); otherwise a spec that asks to create a project
+    // at a new absolute path builds there instead of inside the Magic repo.
+    let (repo_root, greenfield_target) = match payload.repo_root.as_deref().filter(|r| !r.trim().is_empty()) {
+        Some(r) => {
+            let p = std::path::PathBuf::from(r);
+            let missing = !p.exists();
+            (p, missing)
+        }
+        None => match crate::hive::target_repo_from_spec(&spec, std::path::Path::new(&state.config.repo_root)) {
+            Some(p) => (p, true),
+            None => (std::path::PathBuf::from(&state.config.repo_root), false),
+        },
+    };
     let model = payload
         .model
         .clone()
         .unwrap_or_else(|| state.active_primary_model());
 
     let hive_cfg = HiveRunConfig {
-        repo_root: std::path::PathBuf::from(repo_root),
+        repo_root,
         model,
         context_window_tokens: 16_384,
-        max_builder_turns: payload.max_turns.unwrap_or(24),
+        // A greenfield scaffold spends ~15 turns just creating the solution.
+        max_builder_turns: payload.max_turns.unwrap_or(if greenfield_target { 40 } else { 24 }),
         gate_timeout_secs: 90,
         custom_test_cmd: payload.test_cmd.clone(),
         regression_cmd: None,
+        greenfield_target,
     };
 
     spawn_hive_job(
