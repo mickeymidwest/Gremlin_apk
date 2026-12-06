@@ -2267,11 +2267,18 @@ async fn launch_or_resume_stream(
     } else {
         "gpu"
     };
+    // Dynamically discovered socket-plugin tools (Zero-Day Lab and any future
+    // plugin that answers /plugin/manifest on its 0600 socket).
+    let plugin_tools = crate::plugins::discover(StdPath::new(&state.config.repo_root)).await;
+    let mut merged_tools = payload.tools.clone().unwrap_or_default();
+    merged_tools.extend(plugin_tools.iter().map(|p| p.def.clone()));
+    let tools_for_req = if merged_tools.is_empty() { None } else { Some(merged_tools) };
+
     let req = ChatCompletionRequest {
         model: model.clone(),
-        messages,
+        messages: messages.clone(),
         stream: true,
-        tools: payload.tools.clone(),
+        tools: tools_for_req.clone(),
         tool_choice: None,
         temperature: payload.temperature,
         max_tokens: payload.max_tokens,
@@ -2345,6 +2352,63 @@ async fn launch_or_resume_stream(
 
         match llm_res {
             Ok(mut turn) => {
+                // Run socket-plugin tool calls in-process, then let the model
+                // continue with the results (bounded loop, Normal Mode only).
+                if !plugin_tools.is_empty() && !turn.tool_calls.is_empty() {
+                    let mut convo = messages.clone();
+                    let mut steps = 0;
+                    while steps < 6 && !turn.tool_calls.is_empty() {
+                        if let Some(text) = turn.content.as_ref().filter(|t| !t.trim().is_empty()) {
+                            let _ = worker_state.broker.emit(&worker_job_id, "delta", json!({ "text": format!("{text}\n") }));
+                        }
+                        convo.push(turn.to_assistant_message());
+                        for call in turn.tool_calls.clone() {
+                            let target = plugin_tools.iter().find(|p| p.name == call.function.name);
+                            let args = call.parsed_arguments();
+                            let _ = worker_state.broker.emit(
+                                &worker_job_id,
+                                "tool_call",
+                                json!({ "name": call.function.name, "arguments": args }),
+                            );
+                            let (ok, output) = match target {
+                                Some(p) => match crate::plugins::call(&p.sock, &args).await {
+                                    Ok(o) => (true, o),
+                                    Err(e) => (false, e),
+                                },
+                                None => (false, format!("unknown tool {}", call.function.name)),
+                            };
+                            let _ = worker_state.broker.emit(
+                                &worker_job_id,
+                                "tool_result",
+                                json!({ "name": call.function.name, "ok": ok, "output": output.chars().take(4000).collect::<String>() }),
+                            );
+                            convo.push(ChatMessage {
+                                role: "tool".into(),
+                                content: Some(output),
+                                tool_calls: None,
+                                tool_call_id: Some(call.id.clone()),
+                                name: Some(call.function.name.clone()),
+                            });
+                        }
+                        let next = ChatCompletionRequest {
+                            model: model.clone(),
+                            messages: convo.clone(),
+                            stream: false,
+                            tools: tools_for_req.clone(),
+                            tool_choice: None,
+                            temperature: payload.temperature,
+                            max_tokens: payload.max_tokens,
+                        };
+                        match worker_state.llm.chat(next).await {
+                            Ok(t) => turn = t,
+                            Err(e) => {
+                                let _ = worker_state.broker.emit(&worker_job_id, "delta", json!({ "text": format!("[tool loop: {e}]\n") }));
+                                break;
+                            }
+                        }
+                        steps += 1;
+                    }
+                }
                 if kind == "private" {
                     let clean = worker_state.rules.current().sanitize_reply(&turn.content.clone().unwrap_or_default());
                     turn.content = Some(clean);

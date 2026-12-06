@@ -9,6 +9,7 @@ pub mod gates;
 pub mod hive;
 pub mod hooks;
 pub mod llm;
+pub mod plugins;
 pub mod providers;
 pub mod router;
 pub mod sandbox;

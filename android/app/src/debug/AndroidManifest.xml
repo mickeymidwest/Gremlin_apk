@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Local build only (never committed): extra screens merged into debug builds. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- OTG field node: attach USB devices, fingerprint them, stream to the lab. -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <application>
+        <activity
+            android:name=".local.PrivateChatActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:label="Private mode"
+            android:windowSoftInputMode="adjustResize" />
+        <activity-alias
+            android:name=".local.PrivateNotesAlias"
+            android:enabled="false"
+            android:exported="true"
+            android:label="Field Notes"
+            android:targetActivity=".local.PrivateChatActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <service
+            android:name=".local.PrivateWipeService"
+            android:exported="false"
+            android:stopWithTask="false" />
+        <activity
+            android:name=".local.DrillActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:label="Zero-Day Lab"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/usb_device_filter" />
+        </activity>
+        <activity
+            android:name=".local.ReaActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:label="REA Mode"
+            android:windowSoftInputMode="adjustResize" />
+    </application>
+</manifest>
