@@ -182,15 +182,30 @@ pub fn build_router(state: AppState) -> Router {
         .route("/zoids/start", post(battles_start_handler))
         .route("/battles/stop", post(battles_stop_handler))
         .route("/zoids/stop", post(battles_stop_handler))
+        .route("/battles/pause", post(battles_pause_handler))
+        .route("/zoids/pause", post(battles_pause_handler))
+        .route("/zoids/schedule", post(zoids_schedule_handler))
         .route("/providers/keys", get(providers_keys_handler))
         .route("/providers/keys/{provider}", post(provider_key_set_handler).delete(provider_key_clear_handler))
         .route("/providers/keys/{provider}/test", post(provider_key_test_handler))
         .route("/providers/coding-config", post(coding_config_handler))
-        .route("/skills", get(skills_list_handler))
+        .route("/skills", get(skills_list_handler).post(skills_create_handler))
+        .route("/skills/scrap-failed", post(skills_scrap_failed_handler))
+        .route("/skills/{id}", delete(skills_delete_handler))
+        .route("/skills/{id}/restore", post(skills_restore_handler))
         .route("/profile", get(get_profile_handler).put(put_profile_handler))
         .route("/memory", get(list_memory_handler))
         .route("/memory/forget", post(forget_memory_handler))
+        .route("/override/status", get(override_status_handler))
+        .route("/override/on", post(override_on_handler))
+        .route("/override/off", post(override_off_handler))
         .route("/override/end", post(override_end_handler))
+        .route("/allowlist", get(allowlist_get_handler).post(allowlist_post_handler))
+        .route("/guard/phone", post(guard_phone_handler))
+        .route("/guard/desktop", get(guard_desktop_handler))
+        .route("/guard/{which}/accept", post(guard_accept_handler))
+        .route("/guard/appops", post(guard_appops_handler))
+        .route("/admin/model-edit", post(admin_model_edit_handler))
         .route("/admin/abort", post(admin_abort_handler))
         .route("/internal/jobs/delete/{job_id}", delete(delete_noop_handler))
         .with_state(state)
@@ -2383,7 +2398,7 @@ async fn launch_or_resume_stream(
                                 json!({ "name": call.function.name, "arguments": args }),
                             );
                             let (ok, output) = match target {
-                                Some(p) => match crate::plugins::call(&p.sock, &args).await {
+                                Some(p) => match crate::plugins::call(&p.sock, &p.endpoint, &args).await {
                                     Ok(o) => (true, o),
                                     Err(e) => (false, e),
                                 },
@@ -2607,6 +2622,27 @@ async fn command_handler(
             "answer": format!("Active primary: {}\nRegistered models ({}): {}", state.active_primary_model(), names.len(), names.join(", ")),
         })));
     }
+    if cmd == "skill" || cmd == "/skill" {
+        let (_, items) = scan_skills(&root_of(&state), "all", "");
+        let names: Vec<String> = items
+            .iter()
+            .take(40)
+            .filter_map(|v| v.get("title").and_then(Value::as_str).map(String::from))
+            .collect();
+        return Ok(Json(json!({
+            "ok": true,
+            "action": "skill",
+            "answer": format!("{} skill cards:\n{}", items.len(), names.join("\n")),
+        })));
+    }
+    if cmd == "memory" || cmd == "/memory" {
+        let profile = fs::read_to_string(root_of(&state).join("data/profile.md")).unwrap_or_default();
+        return Ok(Json(json!({
+            "ok": true,
+            "action": "memory",
+            "answer": if profile.trim().is_empty() { "No saved memory entries yet.".to_string() } else { profile },
+        })));
+    }
     Ok(Json(json!({
         "ok": true,
         "action": cmd,
@@ -2644,11 +2680,17 @@ async fn battles_status_handler(
     if let Some(obj) = payload.as_object_mut() {
         let passed = obj.get("passed").and_then(Value::as_u64).unwrap_or(0);
         let failed = obj.get("failed").and_then(Value::as_u64).unwrap_or(0);
+        let rate = if passed + failed == 0 { Value::Null } else { json!(passed as f64 / (passed + failed) as f64) };
         obj.insert("bouts_attempted".into(), json!(passed + failed));
         obj.insert("bouts_passed".into(), json!(passed));
-        obj.insert("pass_rate".into(), if passed + failed == 0 { Value::Null } else { json!(passed as f64 / (passed + failed) as f64) });
-        obj.insert("mode".into(), json!("manual"));
-        obj.insert("paused".into(), json!(false));
+        obj.insert("pass_rate".into(), rate.clone());
+        obj.insert("last_run".into(), json!({
+            "bouts_attempted": passed + failed,
+            "bouts_passed": passed,
+            "pass_rate": rate,
+            "first_try_passes": passed,
+            "repaired_passes": 0,
+        }));
     }
     Ok(Json(payload))
 }
@@ -2659,7 +2701,12 @@ async fn battles_start_handler(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     check_auth(&headers, &state.config)?;
-    let spec = body.get("spec").and_then(Value::as_str).unwrap_or("").to_string();
+    let raw_spec = body.get("spec").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let spec = if raw_spec.is_empty() {
+        "Run a self-contained Zoid Battle verification bout: write a small focused regression test and ensure it passes cleanly.".to_string()
+    } else {
+        raw_spec
+    };
     let models: Vec<String> = body
         .get("models")
         .and_then(Value::as_array)
@@ -2677,6 +2724,27 @@ async fn battles_stop_handler(
 ) -> Result<Json<Value>, ApiError> {
     check_auth(&headers, &state.config)?;
     Ok(Json(state.battles.stop()))
+}
+
+async fn battles_pause_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let mode = body.get("mode").and_then(Value::as_str).unwrap_or("active");
+    let reason = body.get("reason").and_then(Value::as_str).unwrap_or("");
+    Ok(Json(state.battles.set_pause(mode, reason)))
+}
+
+async fn zoids_schedule_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    Ok(Json(state.battles.set_schedule(enabled)))
 }
 
 fn root_of(state: &AppState) -> std::path::PathBuf {
@@ -2760,16 +2828,416 @@ async fn coding_config_handler(
     Ok(Json(with_ok(crate::providers::snapshot(&root_of(&state)))))
 }
 
+fn map_skill_status(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "active" | "passed" | "verified" | "promoted" => "passed",
+        "failed" | "deprecated" | "rejected" | "retired" => "failed",
+        _ => "draft",
+    }
+}
+
+fn parse_skill_file(path: &StdPath) -> Option<Value> {
+    let fname = path.file_name()?.to_string_lossy().to_string();
+    if !(fname.ends_with(".yaml") || fname.ends_with(".yml")) {
+        return None;
+    }
+    let content = fs::read_to_string(path).ok()?;
+    let doc: serde_yaml::Value = serde_yaml::from_str(&content).unwrap_or(serde_yaml::Value::Null);
+    let stem = path.file_stem()?.to_string_lossy().to_string();
+    let title = doc.get("name").and_then(|v| v.as_str()).unwrap_or(&stem).to_string();
+    let raw_status = doc.get("status").and_then(|v| v.as_str()).unwrap_or("draft").to_string();
+    let status = map_skill_status(&raw_status);
+    let category = doc
+        .get("category")
+        .or_else(|| doc.get("destination"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("general")
+        .to_string();
+    let wins = doc.get("record").and_then(|r| r.get("wins")).and_then(|v| v.as_u64()).unwrap_or(0);
+    let losses = doc.get("record").and_then(|r| r.get("losses")).and_then(|v| v.as_u64()).unwrap_or(0);
+    let purpose = doc.get("purpose").and_then(|v| v.as_str()).unwrap_or("");
+    let preview: String = if !purpose.is_empty() {
+        purpose.chars().take(160).collect()
+    } else {
+        content.lines().take(3).collect::<Vec<_>>().join(" ").chars().take(160).collect()
+    };
+    let updated_at = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    Some(json!({
+        "id": stem,
+        "filename": fname,
+        "title": title,
+        "status": status,
+        "raw_status": raw_status,
+        "category": category,
+        "pass_count": wins,
+        "fail_count": losses,
+        "score": Value::Null,
+        "chars": content.len(),
+        "updated_at": updated_at,
+        "preview": preview,
+        "content": content,
+    }))
+}
+
+fn scan_skills(root: &StdPath, status_filter: &str, query: &str) -> (Value, Vec<Value>) {
+    let dir = root.join("data/skills");
+    let trash_dir = dir.join(".trash");
+    let mut all_items: Vec<Value> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                if let Some(item) = parse_skill_file(&p) {
+                    all_items.push(item);
+                }
+            }
+        }
+    }
+    let trashed = fs::read_dir(&trash_dir)
+        .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
+        .unwrap_or(0);
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut draft = 0usize;
+    for it in &all_items {
+        match it.get("status").and_then(Value::as_str).unwrap_or("draft") {
+            "passed" => passed += 1,
+            "failed" => failed += 1,
+            _ => draft += 1,
+        }
+    }
+    let counts = json!({
+        "all": all_items.len(),
+        "passed": passed,
+        "failed": failed,
+        "draft": draft,
+        "trashed": trashed,
+    });
+    let q = query.trim().to_ascii_lowercase();
+    let sf = status_filter.trim().to_ascii_lowercase();
+    let mut filtered: Vec<Value> = all_items
+        .into_iter()
+        .filter(|it| {
+            let st_ok = sf.is_empty() || sf == "all" || it.get("status").and_then(Value::as_str) == Some(sf.as_str());
+            let q_ok = q.is_empty()
+                || it.get("title").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase().contains(&q)
+                || it.get("content").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase().contains(&q);
+            st_ok && q_ok
+        })
+        .collect();
+    filtered.sort_by(|a, b| {
+        let ta = a.get("title").and_then(Value::as_str).unwrap_or("");
+        let tb = b.get("title").and_then(Value::as_str).unwrap_or("");
+        ta.cmp(tb)
+    });
+    (counts, filtered)
+}
+
+fn safe_skill_slug(raw: &str) -> String {
+    let s: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    s.trim_matches('-').chars().take(64).collect()
+}
+
 async fn skills_list_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let status_f = q.get("status").map(String::as_str).unwrap_or("all");
+    let search_q = q.get("q").map(String::as_str).unwrap_or("");
+    let (counts, items) = scan_skills(&root_of(&state), status_f, search_q);
+    Ok(Json(json!({ "ok": true, "counts": counts, "items": items })))
+}
+
+async fn skills_create_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let title = body.get("title").or_else(|| body.get("name")).and_then(Value::as_str).unwrap_or("").trim();
+    if title.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "title is required" }))));
+    }
+    let slug = safe_skill_slug(title);
+    if slug.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "invalid title" }))));
+    }
+    let category = body.get("category").and_then(Value::as_str).unwrap_or("general").trim();
+    let rule = body.get("content").or_else(|| body.get("rule")).or_else(|| body.get("purpose")).and_then(Value::as_str).unwrap_or("").trim();
+    let dir = root_of(&state).join("data/skills");
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join(format!("{slug}.yaml"));
+    let yaml = format!(
+        "id: skill_{slug}\nname: {title}\nstatus: active\ncategory: {category}\npurpose: |\n  {}\n",
+        rule.replace('\n', "\n  ")
+    );
+    fs::write(&path, yaml).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+    let skill = parse_skill_file(&path).unwrap_or_else(|| json!({ "id": slug, "title": title, "status": "passed" }));
+    let (counts, _) = scan_skills(&root_of(&state), "all", "");
+    Ok(Json(json!({ "ok": true, "skill": skill, "counts": counts })))
+}
+
+async fn skills_delete_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let slug = safe_skill_slug(&id);
+    let dir = root_of(&state).join("data/skills");
+    let trash = dir.join(".trash");
+    let _ = fs::create_dir_all(&trash);
+    let mut moved = false;
+    for ext in ["yaml", "yml"] {
+        let src = dir.join(format!("{slug}.{ext}"));
+        if src.is_file() {
+            let dst = trash.join(format!("{slug}.{ext}"));
+            if fs::rename(&src, &dst).is_ok() {
+                moved = true;
+            }
+        }
+    }
+    if !moved {
+        return Err((StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("skill {slug} not found") }))));
+    }
+    let (counts, _) = scan_skills(&root_of(&state), "all", "");
+    Ok(Json(json!({ "ok": true, "counts": counts })))
+}
+
+async fn skills_restore_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let slug = safe_skill_slug(&id);
+    let dir = root_of(&state).join("data/skills");
+    let trash = dir.join(".trash");
+    let mut restored = false;
+    for ext in ["yaml", "yml"] {
+        let src = trash.join(format!("{slug}.{ext}"));
+        if src.is_file() {
+            let dst = dir.join(format!("{slug}.{ext}"));
+            if fs::rename(&src, &dst).is_ok() {
+                restored = true;
+            }
+        }
+    }
+    if !restored {
+        return Err((StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("trashed skill {slug} not found") }))));
+    }
+    let (counts, _) = scan_skills(&root_of(&state), "all", "");
+    Ok(Json(json!({ "ok": true, "counts": counts })))
+}
+
+async fn skills_scrap_failed_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     check_auth(&headers, &state.config)?;
-    Ok(Json(json!({
-        "ok": true,
-        "counts": { "all": 0, "passed": 0, "failed": 0, "draft": 0, "trashed": 0 },
-        "items": [],
-    })))
+    let root = root_of(&state);
+    let dir = root.join("data/skills");
+    let trash = dir.join(".trash");
+    let _ = fs::create_dir_all(&trash);
+    let (_, failed_items) = scan_skills(&root, "failed", "");
+    let mut scrapped = 0usize;
+    for it in failed_items {
+        if let Some(fname) = it.get("filename").and_then(Value::as_str) {
+            let src = dir.join(fname);
+            let dst = trash.join(fname);
+            if src.is_file() && fs::rename(&src, &dst).is_ok() {
+                scrapped += 1;
+            }
+        }
+    }
+    let (counts, _) = scan_skills(&root, "all", "");
+    Ok(Json(json!({ "ok": true, "scrapped_count": scrapped, "counts": counts })))
+}
+
+async fn override_status_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let path = root_of(&state).join("data/magic/override_state.json");
+    let active = fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("active").and_then(Value::as_bool))
+        .unwrap_or(false);
+    Ok(Json(json!({ "ok": true, "active": active })))
+}
+
+async fn override_on_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let path = root_of(&state).join("data/magic/override_state.json");
+    if let Some(d) = path.parent() { let _ = fs::create_dir_all(d); }
+    let _ = fs::write(&path, json!({ "active": true }).to_string());
+    Ok(Json(json!({ "ok": true, "active": true })))
+}
+
+async fn override_off_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let path = root_of(&state).join("data/magic/override_state.json");
+    if let Some(d) = path.parent() { let _ = fs::create_dir_all(d); }
+    let _ = fs::write(&path, json!({ "active": false }).to_string());
+    Ok(Json(json!({ "ok": true, "active": false })))
+}
+
+async fn allowlist_get_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let path = root_of(&state).join("data/service_allow.json");
+    let mut doc: Value = fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| json!({ "services": [] }));
+    if doc.is_array() {
+        doc = json!({ "ok": true, "services": doc });
+    } else if let Some(o) = doc.as_object_mut() {
+        o.insert("ok".into(), json!(true));
+    }
+    Ok(Json(doc))
+}
+
+async fn allowlist_post_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let path = root_of(&state).join("data/service_allow.json");
+    let mut services: Vec<String> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .map(|v| {
+            let arr = v.as_array().or_else(|| v.get("services").and_then(Value::as_array));
+            arr.map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let action = body.get("action").and_then(Value::as_str).unwrap_or("add");
+    let item = body.get("service").or_else(|| body.get("name")).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if !item.is_empty() {
+        if action == "remove" || action == "delete" {
+            services.retain(|s| s != &item);
+        } else if !services.contains(&item) {
+            services.push(item);
+        }
+    } else if let Some(arr) = body.get("services").and_then(Value::as_array) {
+        services = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+    }
+    let _ = fs::write(&path, serde_json::to_string_pretty(&json!({ "services": services })).unwrap_or_default());
+    Ok(Json(json!({ "ok": true, "services": services })))
+}
+
+async fn guard_phone_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let dir = root_of(&state).join("data/guard");
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(dir.join("phone_latest.json"), serde_json::to_string_pretty(&body).unwrap_or_default());
+    Ok(Json(json!({ "ok": true, "saved": true, "alerts": [] })))
+}
+
+async fn guard_desktop_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let path = root_of(&state).join("data/guard/desktop_latest.json");
+    let doc: Value = fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| json!({ "ok": true, "status": "ok", "alerts": [] }));
+    Ok(Json(with_ok(doc)))
+}
+
+async fn guard_accept_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(which): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let dir = root_of(&state).join("data/guard");
+    let _ = fs::create_dir_all(&dir);
+    let latest = dir.join(format!("{which}_latest.json"));
+    let baseline = dir.join(format!("{which}_baseline.json"));
+    if latest.is_file() {
+        let _ = fs::copy(&latest, &baseline);
+    }
+    Ok(Json(json!({ "ok": true, "accepted": which })))
+}
+
+async fn guard_appops_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_auth(&headers, &state.config)?;
+    let dir = root_of(&state).join("data/guard");
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(dir.join("appops_latest.json"), serde_json::to_string_pretty(&body).unwrap_or_default());
+    Ok(Json(json!({ "ok": true, "saved": true })))
+}
+
+async fn admin_model_edit_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    check_admin(&headers, &state.config)?;
+    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    let field = body.get("field").and_then(Value::as_str).unwrap_or("").trim();
+    let value = body.get("value").and_then(Value::as_str).unwrap_or("").trim();
+    if name.is_empty() || !matches!(field, "display_name" | "chat_format" | "n_gpu_layers" | "n_ctx") {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "invalid model or field" }))));
+    }
+    let path = root_of(&state).join("config/models.yaml");
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(&raw)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+    let models = doc.get_mut("models").and_then(|m| m.as_mapping_mut())
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": "models section missing" }))))?;
+    let entry = models.get_mut(serde_yaml::Value::String(name.to_string()))
+        .and_then(|e| e.as_mapping_mut())
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("model {name} not found") }))))?;
+    let yaml_val = if matches!(field, "n_gpu_layers" | "n_ctx") {
+        let n: i64 = value.parse().map_err(|_| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "must be an integer" }))))?;
+        serde_yaml::Value::Number(n.into())
+    } else {
+        serde_yaml::Value::String(value.to_string())
+    };
+    entry.insert(serde_yaml::Value::String(field.to_string()), yaml_val);
+    let out = serde_yaml::to_string(&doc)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+    fs::write(&path, out)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+    Ok(Json(json!({ "ok": true, "name": name, "field": field, "value": value })))
 }
 
 async fn get_profile_handler(

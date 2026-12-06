@@ -73,22 +73,88 @@ impl BattleManager {
 
     pub fn status(&self) -> Value {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ctrl = self.load_control();
+        let elapsed_s = if st.running {
+            st.started_at.map(|s| now().saturating_sub(s) as f64)
+        } else {
+            None
+        };
         json!({
             "ok": true,
             "running": st.running,
             "source": st.source,
             "started_at": st.started_at,
+            "elapsed_s": elapsed_s,
             "current_bout": st.current_bout,
             "total_bouts": st.total_bouts,
             "current_target": st.current_target,
             "passed": st.passed,
             "failed": st.failed,
             "stop_requested": st.stop_requested,
+            "stopped_early": st.stop_requested && !st.running,
             "winner": st.winner,
             "contenders": st.contenders,
             "last_error": st.last_error,
+            "schedule_enabled": ctrl.get("schedule_enabled").and_then(Value::as_bool).unwrap_or(true),
+            "paused": ctrl.get("paused").and_then(Value::as_bool).unwrap_or(false),
+            "mode": ctrl.get("mode").and_then(Value::as_str).unwrap_or("active"),
+            "pause_mode": ctrl.get("mode").and_then(Value::as_str).unwrap_or("active"),
+            "paused_until": ctrl.get("paused_until").cloned().unwrap_or(Value::Null),
+            "reason": ctrl.get("reason").and_then(Value::as_str).unwrap_or(""),
+            "active_chat_guard_min": 15,
             "updated_at": now(),
         })
+    }
+
+    fn control_path(&self) -> PathBuf {
+        self.root.join("data/magic/zoids_control.json")
+    }
+
+    fn load_control(&self) -> Value {
+        std::fs::read_to_string(self.control_path())
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .unwrap_or_else(|| json!({
+                "schedule_enabled": true,
+                "paused": false,
+                "mode": "active",
+                "paused_until": Value::Null,
+                "reason": ""
+            }))
+    }
+
+    fn save_control(&self, ctrl: &Value) {
+        let p = self.control_path();
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(p, serde_json::to_string_pretty(ctrl).unwrap_or_default());
+    }
+
+    pub fn set_schedule(&self, enabled: bool) -> Value {
+        let mut ctrl = self.load_control();
+        ctrl["schedule_enabled"] = json!(enabled);
+        self.save_control(&ctrl);
+        self.status()
+    }
+
+    pub fn set_pause(&self, mode: &str, reason: &str) -> Value {
+        let mut ctrl = self.load_control();
+        let m = match mode.trim().to_ascii_lowercase().as_str() {
+            "skip_tonight" | "skip" => "skip_tonight",
+            "paused" | "pause" => "paused",
+            _ => "active",
+        };
+        ctrl["mode"] = json!(m);
+        ctrl["paused"] = json!(m != "active");
+        ctrl["reason"] = json!(reason.trim());
+        ctrl["paused_until"] = if m == "skip_tonight" {
+            json!(format!("+24h ({})", now() + 86400))
+        } else {
+            Value::Null
+        };
+        self.save_control(&ctrl);
+        self.status()
     }
 
     pub fn stop(&self) -> Value {

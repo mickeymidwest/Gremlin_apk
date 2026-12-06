@@ -319,13 +319,25 @@ class DrillActivity : androidx.appcompat.app.AppCompatActivity() {
             setOnClickListener { action() }
         }
 
-    private fun toggleArmed() {
-        armed = !armed
+    private fun setArmedUi(isArmed: Boolean) {
+        armed = isArmed
         armedPill.text = if (armed) "ARMED" else "SAFE"
         val c = if (armed) red else green
         armedPill.setTextColor(c)
         (armedPill.background as? android.graphics.drawable.GradientDrawable)?.setStroke(dp(1), c)
-        log(if (armed) "! interlock armed — probes are live" else "safe recon — read only", if (armed) amber else dim)
+    }
+
+    private fun toggleArmed() {
+        val next = !armed
+        setArmedUi(next)
+        log(if (next) "! interlock armed — probes are live" else "safe recon — read only", if (next) amber else dim)
+        Thread {
+            if (next) {
+                call("/zeroday/start", "POST", JSONObject().put("minutes", 30).put("target", "this network"))
+            } else {
+                call("/zeroday/stop", "POST", JSONObject())
+            }
+        }.start()
     }
 
     private fun act(label: String, block: () -> Unit) {
@@ -397,7 +409,7 @@ class DrillActivity : androidx.appcompat.app.AppCompatActivity() {
             ))
             box.addView(toolRow(
                 "REPO AUDIT (HIVE)" to { act("repo-audit") { promptRepo() } },
-                "EXPORT" to { act("export") { runJson("/zeroday/lab/export", JSONObject(), "GET") } },
+                "EXPORT" to { act("export") { runJson("/zeroday/lab/export", null, "GET") } },
             ))
             box.addView(toolRow(
                 "NET SCAN" to { act("net-scan") { stream("/zeroday/net/scan") } },
@@ -643,10 +655,7 @@ class DrillActivity : androidx.appcompat.app.AppCompatActivity() {
                 val path = et.text.toString().trim()
                 val spec = "Audit $path for exploitable bugs, write a failing PoC/verifier test, fix and verify."
                 log("> hive audit: $path")
-                Thread {
-                    val r = call("/zeroday/build", "POST", JSONObject().put("spec", spec))
-                    runOnUiThread { log(r?.optString("error") ?: "queued", if (r?.has("error") == true) red else green) }
-                }.start()
+                streamPost("/zeroday/build", JSONObject().put("spec", spec))
             }.setNegativeButton("Cancel", null).show()
     }
 
@@ -689,10 +698,15 @@ class DrillActivity : androidx.appcompat.app.AppCompatActivity() {
                                     "tool_call" -> log("⏵ ${v.optString("name")} ${v.optString("arguments")}", amber)
                                     "tool_result" -> log(if (v.optBoolean("ok")) "⏴ ${v.optString("output").take(800)}" else "✗ ${v.optString("output").take(800)}", if (v.optBoolean("ok")) dim else red)
                                     "delta" -> {
-                                        if (console.text.startsWith("> ready")) { console.text = ""; console.setTextColor(green) }
-                                        console.append(v.optString("text"))
-                                        consoleScroll.post { consoleScroll.fullScroll(View.FOCUS_DOWN) }
+                                        val chunk = v.optString("text")
+                                        runOnUiThread {
+                                            if (console.text.startsWith("> ready")) { console.text = ""; console.setTextColor(green) }
+                                            console.append(chunk)
+                                            consoleScroll.post { consoleScroll.fullScroll(View.FOCUS_DOWN) }
+                                        }
                                     }
+                                    "stage", "status" -> log("· ${v.optString("stage")} ${v.optString("detail").ifEmpty { v.optString("message") }}", dim)
+                                    "error" -> log("! ${v.optString("error").ifEmpty { v.optString("message") }}", red)
                                     "done" -> log("— done —", dim)
                                 }
                             }
@@ -728,7 +742,10 @@ class DrillActivity : androidx.appcompat.app.AppCompatActivity() {
             val mins = Regex("-?(\\d+)").find(text)?.groupValues?.get(1)?.toIntOrNull() ?: 30
             Thread {
                 val r = call("/zeroday/start", "POST", JSONObject().put("minutes", mins).put("target", "this network"))
-                runOnUiThread { log(r?.optString("intro") ?: r?.optString("error") ?: "armed", green) }
+                runOnUiThread {
+                    if (r?.optBoolean("active") == true) setArmedUi(true)
+                    log(r?.optString("intro") ?: r?.optString("error") ?: "armed", green)
+                }
             }.start()
             return
         }
@@ -768,7 +785,7 @@ class DrillActivity : androidx.appcompat.app.AppCompatActivity() {
             .setNegativeButton("Cancel", null).show()
     }
 
-    private fun runJson(path: String, body: JSONObject, method: String = "POST") {
+    private fun runJson(path: String, body: JSONObject?, method: String = "POST") {
         Thread {
             val r = call(path, method, body)
             val pretty = r?.toString(2) ?: "{}"

@@ -18,6 +18,7 @@ pub struct PluginTool {
     pub name: String,
     pub def: ToolDefinition,
     pub sock: PathBuf,
+    pub endpoint: String,
 }
 
 async fn http(sock: &Path, method: &str, path: &str, body: Option<&str>) -> Option<String> {
@@ -54,6 +55,12 @@ pub async fn discover(root: &Path) -> Vec<PluginTool> {
         let Some(body) = http(&path, "GET", "/plugin/manifest", None).await else { continue };
         let Ok(manifest) = serde_json::from_str::<Value>(&body) else { continue };
         let Some(tools) = manifest.get("tools").and_then(Value::as_array) else { continue };
+        let endpoint = manifest
+            .pointer("/endpoints/chat")
+            .and_then(Value::as_str)
+            .filter(|s| s.starts_with('/'))
+            .unwrap_or("/zeroday/chat")
+            .to_string();
         for t in tools {
             let Some(f) = t.get("function") else { continue };
             let (Some(name), Some(desc), Some(params)) = (
@@ -67,6 +74,7 @@ pub async fn discover(root: &Path) -> Vec<PluginTool> {
                 name: name.to_string(),
                 def: ToolDefinition::function(name, desc, params.clone()),
                 sock: path.clone(),
+                endpoint: endpoint.clone(),
             });
         }
     }
@@ -75,12 +83,13 @@ pub async fn discover(root: &Path) -> Vec<PluginTool> {
 
 /// Invoke a plugin tool. The plugin owns the argument contract; magicd only
 /// forwards `task`/`target`, which is the shared shape of plugin tools.
-pub async fn call(sock: &Path, args: &Value) -> Result<String, String> {
+pub async fn call(sock: &Path, endpoint: &str, args: &Value) -> Result<String, String> {
     let task = args.get("task").and_then(Value::as_str).unwrap_or("").to_string();
     let target = args.get("target").and_then(Value::as_str).unwrap_or("").to_string();
     let mode = args.get("mode").and_then(Value::as_str).unwrap_or("");
     let body = serde_json::json!({ "message": task, "target": target, "mode": mode }).to_string();
-    let raw = http(sock, "POST", "/zeroday/chat", Some(&body))
+    let path = if endpoint.starts_with('/') { endpoint } else { "/zeroday/chat" };
+    let raw = http(sock, "POST", path, Some(&body))
         .await
         .ok_or_else(|| format!("plugin {} unreachable", sock.display()))?;
 
