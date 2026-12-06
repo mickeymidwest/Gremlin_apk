@@ -67,7 +67,11 @@ class DrillActivity : androidx.appcompat.app.AppCompatActivity() {
     private val PERM_ACTION = "com.gremlin.app.local.USB_PERMISSION"
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        Thread.setDefaultUncaughtExceptionHandler { _, e -> dumpCrash(e) }
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, e ->
+            dumpCrash(e)
+            prevHandler?.uncaughtException(thread, e)
+        }
         try {
             super.onCreate(savedInstanceState)
             buildUi()
@@ -180,14 +184,13 @@ class DrillActivity : androidx.appcompat.app.AppCompatActivity() {
 
     private fun dumpCrash(t: Throwable) {
         try {
-            val text = android.util.Log.getStackTraceString(t)
-            val values = android.content.ContentValues().apply {
-                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "zeroday_crash.txt")
-                put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain")
-                put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS)
+            val dir = java.io.File(applicationContext.cacheDir, "crashes").apply { mkdirs() }
+            val out = java.io.File(dir, "zeroday_crash_${System.currentTimeMillis()}.txt")
+            out.writeText(android.util.Log.getStackTraceString(t))
+            val files = dir.listFiles()?.sortedByDescending { it.lastModified() } ?: return
+            for (old in files.drop(3)) {
+                old.delete()
             }
-            val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            if (uri != null) contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) }
         } catch (_: Throwable) {}
     }
 
